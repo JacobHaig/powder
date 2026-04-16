@@ -1,5 +1,4 @@
-use rand::Rng;
-use sdl2::pixels::Color;
+use rand::RngExt;
 // use crate::map::_IMPL_NUM_FromPrimitive_FOR_ParticalType::_num_traits::Saturating;
 
 pub const WINDOW_WIDTH: usize = 1000 * 2;
@@ -52,37 +51,37 @@ fn color_lookup(p_type: &ParticalType) -> Vec<u8> {
     match p_type {
         ParticalType::Air => vec![255, 255, 255]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10..1i8)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10..1i8)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Sand => vec![192, 178, 128]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Rock => vec![135, 135, 135]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Water => vec![0, 50, 255]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Wood => vec![54, 38, 27]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Fire => vec![226, 88, 34]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
 
         ParticalType::Smoke => vec![115, 130, 118]
             .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::thread_rng().gen_range(-10i8..10)))
+            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
             .collect::<Vec<u8>>(),
     }
 }

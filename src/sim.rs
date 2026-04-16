@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 
 use crate::map::{self, ParticalType};
 
@@ -64,13 +64,13 @@ fn simulate_sand(grid: &mut map::Map, x: isize, y: isize) {
 
         match (is_occupied_down_left, is_occupied_down_right) {
             (true, false) => {
-                partical.velocity.vx += 1.0 * rand::thread_rng().gen_range(1..=3) as f32;
+                partical.velocity.vx += 1.0 * rand::rng().random_range(1..=3) as f32;
             }
             (false, true) => {
-                partical.velocity.vx += -1.0 * rand::thread_rng().gen_range(1..=3) as f32;
+                partical.velocity.vx += -1.0 * rand::rng().random_range(1..=3) as f32;
             }
             (false, false) => {
-                if rand::thread_rng().gen_bool(0.5) {
+                if rand::rng().random_bool(0.5) {
                     partical.velocity.vx += 1.0;
                 } else {
                     partical.velocity.vx += -1.0;
@@ -133,7 +133,7 @@ fn simulate_water(grid: &mut map::Map, x: isize, y: isize) {
             (false, true, true, false) => {
                 if partical.velocity.vx == 0.0 {
 
-                    if rand::thread_rng().gen_bool(0.5) {
+                    if rand::rng().random_bool(0.5) {
                         partical.velocity.vx += 1.0;
                     } else {
                         partical.velocity.vx += -1.0;
@@ -142,24 +142,24 @@ fn simulate_water(grid: &mut map::Map, x: isize, y: isize) {
             }
 
             (false, true, true, true) => {
-                partical.velocity.vx += -1.0 * rand::thread_rng().gen_range(1..=2) as f32;
+                partical.velocity.vx += -1.0 * rand::rng().random_range(1..=2) as f32;
             }
             (true, true, true, false) => {
-                partical.velocity.vx += 1.0 * rand::thread_rng().gen_range(1..=2) as f32;
+                partical.velocity.vx += 1.0 * rand::rng().random_range(1..=2) as f32;
             }
 
             (_, false, false, _) => {
-                if rand::thread_rng().gen_bool(0.5) {
+                if rand::rng().random_bool(0.5) {
                     partical.velocity.vx += 1.0;
                 } else {
                     partical.velocity.vx += -1.0;
                 }
             }
             (_, true, false, _) => {
-                partical.velocity.vx = 1.0 * rand::thread_rng().gen_range(1..=2) as f32;
+                partical.velocity.vx = 1.0 * rand::rng().random_range(1..=2) as f32;
             }
             (_, false, true, _) => {
-                partical.velocity.vx = -1.0 * rand::thread_rng().gen_range(1..=2) as f32;
+                partical.velocity.vx = -1.0 * rand::rng().random_range(1..=2) as f32;
             }
 
 
@@ -199,8 +199,7 @@ fn simulate_water(grid: &mut map::Map, x: isize, y: isize) {
 fn simulate_smoke(_grid: &mut map::Map, _x: isize, _y: isize) {}
 
 fn simulate_fire(_grid: &mut map::Map, _x: isize, _y: isize) {
-    let mut gen = rand::thread_rng();
-    if gen.gen_bool(0.01) {}
+    if rand::rng().random_bool(0.01) {}
 }
 
 pub fn get_neighbors(width: isize, height: isize, include_center: bool) -> Vec<(isize, isize)> {

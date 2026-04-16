@@ -1,5 +1,3 @@
-#![feature(slice_group_by)]
-
 use map::{Partical, ParticalType};
 use sdl2::pixels::Color;
 
