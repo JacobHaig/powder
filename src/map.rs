@@ -30,59 +30,70 @@ pub struct Velocity {
 #[derive(Debug, Default, Clone)]
 pub struct Partical {
     pub partical_type: ParticalType,
-    // pub lifetime
     pub velocity: Velocity,
     pub is_updated: bool,
-    pub color: Vec<u8>,
+    pub color: [u8; 3],
+    pub lifetime: u32,
 }
 
 impl Partical {
     pub fn new(p_type: ParticalType) -> Partical {
+        let lifetime = match p_type {
+            ParticalType::Fire => rand::rng().random_range(100u32..=300),
+            ParticalType::Smoke => rand::rng().random_range(50u32..=150),
+            _ => 0,
+        };
         Partical {
             is_updated: false,
             color: color_lookup(&p_type),
             partical_type: p_type,
             velocity: Velocity::default(),
+            lifetime,
         }
     }
 }
 
-fn color_lookup(p_type: &ParticalType) -> Vec<u8> {
+fn color_lookup(p_type: &ParticalType) -> [u8; 3] {
+    let mut rng = rand::rng();
     match p_type {
-        ParticalType::Air => vec![255, 255, 255]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10..1i8)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Sand => vec![192, 178, 128]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Rock => vec![135, 135, 135]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Water => vec![0, 50, 255]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Wood => vec![54, 38, 27]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Fire => vec![226, 88, 34]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
-
-        ParticalType::Smoke => vec![115, 130, 118]
-            .into_iter()
-            .map(|value: u8| value.saturating_add_signed(rand::rng().random_range(-10i8..10)))
-            .collect::<Vec<u8>>(),
+        ParticalType::Air => {
+            let v: i8 = rng.random_range(-10..1i8);
+            [
+                (255u8).saturating_add_signed(v),
+                (255u8).saturating_add_signed(v),
+                (255u8).saturating_add_signed(v),
+            ]
+        }
+        ParticalType::Sand => [
+            (192u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (178u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (128u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        ParticalType::Rock => [
+            (135u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (135u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (135u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        ParticalType::Water => [
+            (0u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (50u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (255u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        ParticalType::Wood => [
+            (54u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (38u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (27u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        ParticalType::Fire => [
+            (226u8).saturating_add_signed(rng.random_range(-20i8..20)),
+            (88u8).saturating_add_signed(rng.random_range(-20i8..20)),
+            34,
+        ],
+        ParticalType::Smoke => [
+            (115u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (130u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (118u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
     }
 }
 

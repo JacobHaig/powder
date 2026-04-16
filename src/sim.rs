@@ -2,6 +2,8 @@ use rand::RngExt;
 
 use crate::map::{self, ParticalType};
 
+const MAX_VELOCITY: f32 = 10.0;
+
 // Bresenham's line algorithm - only integer arithmetic
 fn line(x0: isize, y0: isize, x1: isize, y1: isize) -> Vec<(isize, isize)> {
     let mut result = Vec::with_capacity(16);
@@ -43,6 +45,8 @@ fn apply_force(grid: &mut map::Map, x: isize, y: isize) -> Vec<(isize, isize)> {
     const GRAVITY: f32 = 1.0;
 
     partical.velocity.vy -= GRAVITY;
+    partical.velocity.vy = partical.velocity.vy.clamp(-MAX_VELOCITY, MAX_VELOCITY);
+    partical.velocity.vx = partical.velocity.vx.clamp(-MAX_VELOCITY, MAX_VELOCITY);
 
     let dest_x = x + partical.velocity.vx as isize;
     let dest_y = y + partical.velocity.vy as isize;
@@ -76,7 +80,11 @@ fn simulate_sand(grid: &mut map::Map, x: isize, y: isize) {
                     partical.velocity.vx += -1.0;
                 }
             }
-            (true, true) => return,
+            (true, true) => {
+                partical.velocity.vx = 0.0;
+                partical.velocity.vy = 0.0;
+                return;
+            }
         };
     }
 
@@ -163,7 +171,11 @@ fn simulate_water(grid: &mut map::Map, x: isize, y: isize) {
             }
 
 
-            (true, true, true, true) => return,
+            (true, true, true, true) => {
+                partical.velocity.vx = 0.0;
+                partical.velocity.vy = 0.0;
+                return;
+            }
         };
     }
 
@@ -196,10 +208,101 @@ fn simulate_water(grid: &mut map::Map, x: isize, y: isize) {
     }
 }
 
-fn simulate_smoke(_grid: &mut map::Map, _x: isize, _y: isize) {}
+fn simulate_smoke(grid: &mut map::Map, x: isize, y: isize) {
+    // 1. Lifetime decay
+    {
+        let p = grid.get_mut_at(x, y).unwrap();
+        if p.lifetime == 0 {
+            *p = map::Partical::new(ParticalType::Air);
+            return;
+        }
+        p.lifetime -= 1;
+        if p.lifetime == 0 {
+            *p = map::Partical::new(ParticalType::Air);
+            return;
+        }
+    }
 
-fn simulate_fire(_grid: &mut map::Map, _x: isize, _y: isize) {
-    if rand::rng().random_bool(0.01) {}
+    // 2. Colour fade toward white
+    if let Some(p) = grid.get_mut_at(x, y) {
+        p.color = [
+            p.color[0].saturating_add(1),
+            p.color[1].saturating_add(1),
+            p.color[2].saturating_add(1),
+        ];
+    }
+
+    // 3. Rise: try (x, y+1), then (x±1, y+1) in random order, then sideways
+    let above = (x, y + 1);
+    let diags = if rand::rng().random_bool(0.5) {
+        [(x - 1, y + 1), (x + 1, y + 1)]
+    } else {
+        [(x + 1, y + 1), (x - 1, y + 1)]
+    };
+
+    if grid.is_avalible(above.0, above.1) {
+        grid.swap_checked(x, y, above.0, above.1);
+        return;
+    }
+    for (dx, dy) in diags {
+        if grid.is_avalible(dx, dy) {
+            grid.swap_checked(x, y, dx, dy);
+            return;
+        }
+    }
+    // Sideways drift — 30% chance each direction
+    if rand::rng().random_bool(0.3) {
+        let side = if rand::rng().random_bool(0.5) { x - 1 } else { x + 1 };
+        if grid.is_avalible(side, y) {
+            grid.swap_checked(x, y, side, y);
+        }
+    }
+}
+
+fn simulate_fire(grid: &mut map::Map, x: isize, y: isize) {
+    // 1. Lifetime decay
+    {
+        let p = grid.get_mut_at(x, y).unwrap();
+        if p.lifetime == 0 {
+            *p = map::Partical::new(ParticalType::Air);
+            return;
+        }
+        p.lifetime -= 1;
+        if p.lifetime == 0 {
+            *p = map::Partical::new(ParticalType::Air);
+            return;
+        }
+    }
+
+    // 2. Spread to adjacent wood (4 cardinal neighbours)
+    let neighbours = [(x, y + 1), (x, y - 1), (x - 1, y), (x + 1, y)];
+    for (nx, ny) in neighbours {
+        let is_wood = grid.get_at(nx, ny)
+            .map(|n| n.partical_type == ParticalType::Wood)
+            .unwrap_or(false);
+        if is_wood && rand::rng().random_bool(0.02) {
+            grid.set_at(nx, ny, map::Partical::new(ParticalType::Fire));
+        }
+    }
+
+    // 3. Produce smoke above (y + 1 = up, since y=0 is grid bottom)
+    let above_is_air = grid.get_at(x, y + 1)
+        .map(|a| a.partical_type == ParticalType::Air)
+        .unwrap_or(false);
+    if above_is_air && rand::rng().random_bool(0.15) {
+        let mut smoke = map::Partical::new(ParticalType::Smoke);
+        smoke.is_updated = true;
+        grid.set_at(x, y + 1, smoke);
+    }
+
+    // 4. Colour flicker — re-randomise each tick
+    if let Some(p) = grid.get_mut_at(x, y) {
+        p.color = [
+            (226u8).saturating_add_signed(rand::rng().random_range(-20i8..20)),
+            (88u8).saturating_add_signed(rand::rng().random_range(-20i8..20)),
+            34,
+        ];
+    }
 }
 
 pub fn get_neighbors(width: isize, height: isize, include_center: bool) -> Vec<(isize, isize)> {
@@ -302,4 +405,75 @@ fn line_test_left_down() {
     let test = line(0, -1, -5, -3);
     let exp = vec![(0, -1), (-1, -1), (-2, -2), (-3, -2), (-4, -3), (-5, -3)];
     assert_eq!(test, exp);
+}
+
+#[test]
+fn fire_with_lifetime_1_becomes_air_after_update() {
+    use crate::map::{Map, Partical, ParticalType, GRID_WIDTH, GRID_HEIGHT};
+
+    let mut map = Map {
+        grid: vec![vec![Partical::new(ParticalType::Air); GRID_WIDTH]; GRID_HEIGHT],
+    };
+
+    let x = (GRID_WIDTH / 2) as isize;
+    let y = (GRID_HEIGHT / 2) as isize;
+
+    let mut fire = Partical::new(ParticalType::Fire);
+    fire.lifetime = 1;
+    map.set_at(x, y, fire);
+
+    update(&mut map);
+
+    let result = map.get_at(x, y).unwrap();
+    assert_eq!(result.partical_type, ParticalType::Air);
+}
+
+#[test]
+fn smoke_with_lifetime_1_becomes_air_after_update() {
+    use crate::map::{Map, Partical, ParticalType, GRID_WIDTH, GRID_HEIGHT};
+
+    let mut map = Map {
+        grid: vec![vec![Partical::new(ParticalType::Air); GRID_WIDTH]; GRID_HEIGHT],
+    };
+
+    let x = (GRID_WIDTH / 2) as isize;
+    let y = (GRID_HEIGHT / 2) as isize;
+
+    let mut smoke = Partical::new(ParticalType::Smoke);
+    smoke.lifetime = 1;
+    map.set_at(x, y, smoke);
+
+    update(&mut map);
+
+    // lifetime hit 0 → converted to Air before movement code runs
+    let result = map.get_at(x, y).unwrap();
+    assert_eq!(result.partical_type, ParticalType::Air);
+}
+
+#[test]
+fn velocity_is_clamped_by_apply_force() {
+    use crate::map::{Map, Partical, ParticalType, GRID_WIDTH, GRID_HEIGHT};
+
+    let mut map = Map {
+        grid: vec![vec![Partical::new(ParticalType::Air); GRID_WIDTH]; GRID_HEIGHT],
+    };
+
+    let x = (GRID_WIDTH / 2) as isize;
+    let y = (GRID_HEIGHT / 2) as isize;
+
+    // Place sand with extreme velocity
+    let mut p = Partical::new(ParticalType::Sand);
+    p.velocity.vx = 9999.0;
+    p.velocity.vy = 9999.0;
+    map.set_at(x, y, p);
+
+    // apply_force clamps velocity before computing destination
+    let path = apply_force(&mut map, x, y);
+
+    // destination must not be further than MAX_VELOCITY steps away in each axis
+    let last = path.last().unwrap();
+    let dx = (last.0 - x).abs();
+    let dy = (last.1 - y).abs();
+    assert!(dx <= MAX_VELOCITY as isize, "vx not clamped: dx={}", dx);
+    assert!(dy <= MAX_VELOCITY as isize, "vy not clamped: dy={}", dy);
 }

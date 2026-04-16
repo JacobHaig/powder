@@ -1,5 +1,4 @@
 use sdl2::pixels::Color;
-use sdl2::pixels::PixelFormatEnum;
 use sdl2::rect::Point;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
@@ -39,29 +38,14 @@ fn grid_to_pixels(grid: &Map) -> Vec<u8> {
     pixel
 }
 
-pub fn draw_texture(canvas: &mut Canvas<Window>, grid: &Map) {
-    let texture_creator = canvas.texture_creator();
-
-    let mut texture = texture_creator
-        .create_texture(
-            PixelFormatEnum::BGR888,
-            sdl2::render::TextureAccess::Target,
-            map::GRID_WIDTH as u32,
-            map::GRID_HEIGHT as u32,
-        )
-        .unwrap();
-
-    // &[255,255,0,255].repeat(WIDTH * HEIGHT)
-
-    // let now = std::time::Instant::now();
+pub fn draw_texture(canvas: &mut Canvas<Window>, texture: &mut sdl2::render::Texture, grid: &Map) {
     let pixels = grid_to_pixels(grid);
-    // println!("{:.8?},", now.elapsed().as_secs_f32());
 
     texture
-        .update(None, &pixels, map::GRID_WIDTH * 4)
+        .update(None, &pixels, map::GRID_WIDTH * COLORS)
         .expect("Error Updating texture");
 
     canvas
-        .copy(&texture, None, None)
+        .copy(texture, None, None)
         .expect("Error Copying texture");
 }
