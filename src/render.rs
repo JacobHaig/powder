@@ -1,51 +1,45 @@
-use sdl2::pixels::Color;
-use sdl2::rect::Point;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
-use std::usize;
 
 use crate::map;
-use crate::map::Map;
-
-fn draw_pixel(canvas: &mut Canvas<Window>, x: i32, y: i32) {
-    canvas.set_draw_color(Color::RGB(255, 255, 255));
-    canvas
-        .draw_point(Point::new(x, map::GRID_HEIGHT as i32 - y - 1))
-        .unwrap();
-}
+use crate::world::World;
 
 const COLORS: usize = 4;
-const SIZE: usize = map::GRID_WIDTH * map::GRID_HEIGHT * COLORS;
 
-fn grid_to_pixels(grid: &Map) -> Vec<u8> {
-    let mut pixel = vec![0; SIZE];
+fn world_to_pixels(world: &World) -> Vec<u8> {
+    let width = map::GRID_WIDTH;
+    let height = map::GRID_HEIGHT;
+    let mut pixel = vec![0u8; width * height * COLORS];
 
-    for (index, colors) in grid
-        .grid
-        .iter()
-        .rev()
-        .flatten()
-        .map(|b_partical| &b_partical.color)
-        .enumerate()
-    {
-        let step = index * COLORS;
+    let cam_x = world.camera.x as i32;
+    let cam_y = world.camera.y as i32;
 
-        pixel[step + 0] = colors[0]; // RED
-        pixel[step + 1] = colors[1]; // GREEN
-        pixel[step + 2] = colors[2]; // BLUE
+    for screen_y in 0..height {
+        for screen_x in 0..width {
+            // screen_y=0 is top; world y increases upward, so flip.
+            let wx = cam_x + screen_x as i32;
+            let wy = cam_y + (height - 1 - screen_y) as i32;
+
+            let color = world.get_at(wx, wy).map(|p| p.color).unwrap_or([0, 0, 0]);
+
+            let idx = (screen_x + screen_y * width) * COLORS;
+            pixel[idx] = color[0];
+            pixel[idx + 1] = color[1];
+            pixel[idx + 2] = color[2];
+        }
     }
 
     pixel
 }
 
-pub fn draw_texture(canvas: &mut Canvas<Window>, texture: &mut sdl2::render::Texture, grid: &Map) {
-    let pixels = grid_to_pixels(grid);
-
+pub fn draw_texture(
+    canvas: &mut Canvas<Window>,
+    texture: &mut sdl2::render::Texture,
+    world: &World,
+) {
+    let pixels = world_to_pixels(world);
     texture
         .update(None, &pixels, map::GRID_WIDTH * COLORS)
-        .expect("Error Updating texture");
-
-    canvas
-        .copy(texture, None, None)
-        .expect("Error Copying texture");
+        .expect("Error updating texture");
+    canvas.copy(texture, None, None).expect("Error copying texture");
 }

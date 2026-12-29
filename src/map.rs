@@ -1,4 +1,5 @@
 use rand::RngExt;
+use serde::{Deserialize, Serialize};
 // use crate::map::_IMPL_NUM_FromPrimitive_FOR_ParticalType::_num_traits::Saturating;
 
 pub const WINDOW_WIDTH: usize = 1000 * 2;
@@ -9,7 +10,7 @@ const A: usize = 1;
 pub const GRID_WIDTH: usize = 500 * A;
 pub const GRID_HEIGHT: usize = 250 * A;
 
-#[derive(Debug, Clone, PartialEq, PartialOrd, FromPrimitive, Default)]
+#[derive(Debug, Clone, PartialEq, PartialOrd, FromPrimitive, Default, Serialize, Deserialize)]
 pub enum ParticalType {
     #[default]
     Air,
@@ -21,13 +22,13 @@ pub enum ParticalType {
     Smoke,
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Velocity {
     pub vx: f32,
     pub vy: f32,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Partical {
     pub partical_type: ParticalType,
     pub velocity: Velocity,

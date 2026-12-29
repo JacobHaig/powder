@@ -26,6 +26,7 @@ pub fn get_mouse_event(event_pump: &mut sdl2::EventPump, input: &mut Input) {
             Event::KeyDown { keycode, .. } => {
                 input.keys = vec![keycode.unwrap()]; // Todo: change push keys
             }
+
             Event::KeyUp { .. } => {
                 input.keys = vec![]; // Todo: change push keys
             }

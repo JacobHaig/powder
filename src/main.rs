@@ -5,10 +5,12 @@ use std::time::Duration;
 
 use crate::event::Input;
 
+mod chunk;
 mod event;
 mod map;
 mod render;
 mod sim;
+mod world;
 
 #[macro_use]
 extern crate num_derive;
@@ -52,11 +54,8 @@ pub fn main() {
 
     let mut event_pump = sdl_context.event_pump().unwrap();
 
-    // const INIT: Box<Partical> = None;
-
-    let mut map = map::Map {
-        grid: vec![vec![Partical::new(ParticalType::Air); map::GRID_WIDTH]; map::GRID_HEIGHT],
-    };
+    let mut world = world::World::new();
+    world.update_active_chunks();
 
     let mut selected_type: u32 = 1;
 
@@ -69,26 +68,37 @@ pub fn main() {
                 cursur_pos: Some(pos),
                 mouse_down: true,
                 ..
-            } => circle_partical(&mut map, pos.x, map::GRID_HEIGHT as i32 - pos.y, selected_type),
+            } => {
+                let wx = world.camera.x as i32 + pos.x;
+                let wy = world.camera.y as i32 + (map::GRID_HEIGHT as i32 - pos.y);
+                circle_partical(&mut world, wx, wy, selected_type);
+            }
             _ => {}
         }
 
         for key in &input.keys {
-            if key.to_string() == "1" {
-                selected_type += 1;
-                // cycle back to 0 (Air) if past the last valid variant
-                if num::FromPrimitive::from_u32(selected_type).map(|_: map::ParticalType| ()).is_none() {
-                    selected_type = 0;
+            match key.to_string().as_str() {
+                "1" => {
+                    selected_type += 1;
+                    if num::FromPrimitive::from_u32(selected_type)
+                        .map(|_: map::ParticalType| ())
+                        .is_none()
+                    {
+                        selected_type = 0;
+                    }
                 }
+                "Left" => world.camera.x -= 10.0,
+                "Right" => world.camera.x += 10.0,
+                "Up" => world.camera.y += 10.0,
+                "Down" => world.camera.y -= 10.0,
+                _ => {}
             }
         }
         input.keys.clear();
 
-        sim::update(&mut map);
-
-        // let now = std::time::Instant::now();
-        // println!("Elapsed: {:.8?}", now.elapsed().as_secs_f32());
-        render::draw_texture(&mut canvas, &mut texture, &map);
+        world.update_active_chunks();
+        sim::update(&mut world);
+        render::draw_texture(&mut canvas, &mut texture, &world);
 
         canvas.present();
 
@@ -96,19 +106,19 @@ pub fn main() {
     }
 }
 
-fn circle_partical(grid: &mut map::Map, x: i32, y: i32, selected_type: u32) {
-    let radius = 10;
-
+fn circle_partical(world: &mut world::World, wx: i32, wy: i32, selected_type: u32) {
+    let radius = 10i32;
     for yy in -radius..radius {
         for xx in -radius..radius {
             if xx * xx + yy * yy < radius * radius {
-                if let Some(p) = grid.get_at((x + xx) as isize, (y + yy) as isize) {
-                    let partical_type = partical_from_u32(selected_type);
-                    let partical = Partical::new(partical_type);
-
-                    if p.partical_type == ParticalType::Air {
-                        grid.set_at((x + xx) as isize, (y + yy) as isize, partical);
-                    }
+                let tx = wx + xx;
+                let ty = wy + yy;
+                if world
+                    .get_at(tx, ty)
+                    .map(|p| p.partical_type == ParticalType::Air)
+                    .unwrap_or(false)
+                {
+                    world.set_at(tx, ty, Partical::new(partical_from_u32(selected_type)));
                 }
             }
         }
@@ -116,8 +126,7 @@ fn circle_partical(grid: &mut map::Map, x: i32, y: i32, selected_type: u32) {
 }
 
 fn partical_from_u32(value: u32) -> map::ParticalType {
-    let element = num::FromPrimitive::from_u32(value);
-    match element {
+    match num::FromPrimitive::from_u32(value) {
         Some(e) => e,
         None => map::ParticalType::Air,
     }
