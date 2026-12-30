@@ -1,3 +1,46 @@
+//! # powder — a falling-sand game simulation engine
+//!
+//! `powder` is an engine for massive-cell particle simulations: an unbounded,
+//! chunked world of falling-sand-style particles (sand, water, rock, wood, fire,
+//! smoke) simulated in parallel across CPU cores. It is designed to be embedded
+//! as a library — the simulation core has no rendering or windowing dependency,
+//! so a front-end (SDL, web, headless benchmark, …) can drive it independently.
+//!
+//! ## Module map
+//!
+//! * [`map`] — the particle vocabulary: [`map::Partical`], [`map::ParticalType`],
+//!   [`map::Velocity`], colour lookup, and the viewport/grid constants.
+//! * [`chunk`] — [`chunk::Chunk`], a fixed 32×32 cell tile of the world, plus the
+//!   active-particle bitmap that drives the dirty-chunk optimisation.
+//! * [`world`] — [`world::World`], the chunked world: camera-driven load/unload,
+//!   cell accessors, bincode persistence to `world/chunks/`, and the iteration
+//!   helpers a renderer can use.
+//! * [`sim`] — [`sim::update`], the simulation step: a 4-pass checkerboard rayon
+//!   sweep over chunks, cross-chunk move queueing, and the per-type particle
+//!   physics (sand, water, fire, smoke).
+//!
+//! ## A tick
+//!
+//! The engine advances in discrete ticks. Call [`sim::update`] once per tick (for
+//! example from a fixed-timestep accumulator); each call simulates every loaded
+//! chunk exactly once. [`world::World::update_active_chunks`] streams chunks in
+//! and out around the camera and should be called once per frame from the
+//! front-end. See [`sim::update`] for the determinism bounds of the parallel
+//! sweep.
+//!
+//! ## Performance design
+//!
+//! Two ideas keep large worlds cheap to simulate:
+//!
+//! * **Dirty-chunk skip** — a chunk whose cells are all inert (Air/Rock/Wood) is
+//!   not simulated at all. See [`chunk::Chunk::active`].
+//! * **Active-cell iteration** — simulation of a chunk visits only its active
+//!   cells (via the chunk's bitmap) rather than all [`chunk::CHUNK_SIZE`]<sup>2</sup>
+//!   cells.
+//!
+//! The public API below is the stable contract for front-ends; changes are
+//! additive.
+
 #[macro_use]
 extern crate num_derive;
 

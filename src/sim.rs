@@ -540,6 +540,40 @@ fn simulate_chunk(
 // update — 4-pass checkerboard rayon parallelism
 // ---------------------------------------------------------------------------
 
+/// Advance the world by exactly one simulation tick.
+///
+/// # Tick semantics
+///
+/// One call to `update` is one tick. The tick is a 4-pass checkerboard: chunks
+/// are split into four parity classes and each class is simulated in its own
+/// pass with rayon, so same-pass chunks (never king's-adjacent, and therefore
+/// never able to interact within `MAX_VELOCITY < CHUNK_SIZE` cells) run in
+/// parallel while the other three classes sit idle and serve as read-only
+/// neighbours. Cross-chunk moves are queued during a pass and applied
+/// deterministically after it. The `is_updated` flag guarantees a particle is
+/// simulated at most once per tick, so there are no double-updates. Callers
+/// (e.g. a fixed-timestep accumulator) should call `update` once per tick.
+///
+/// # Determinism bounds
+///
+/// * **Cross-chunk move application is deterministic.** The per-pass chunk list
+///   is sorted by coord before the parallel sweep and `par_iter_mut` collects in
+///   input order, so outgoing moves are applied in a stable order given the same
+///   move set — independent of HashMap iteration order or rayon scheduling.
+/// * **Particle behaviour is not bit-reproducible run-to-run.** The simulators
+///   draw randomness from `rand::rng()` (a thread-local, auto-seeded generator)
+///   and from rayon-parallel chunk evaluation, so two runs from the same start
+///   state will diverge. The physics is statistically consistent, not seeded.
+///   Making ticks fully reproducible would require a seeded per-chunk/per-particle
+///   RNG plus a deterministic evaluation order; that was assessed as not cheap and
+///   of limited value while rayon nondeterminism remains, so it is left out.
+///
+/// # Performance notes
+///
+/// Chunks with no active particle (see [`ParticalType::is_active`]) are skipped
+/// entirely (dirty-chunk skip), and simulation visits only the active cells of a
+/// chunk via its bitmap rather than all `CHUNK_SIZE²` cells. The end-of-tick
+/// `is_updated` reset only visits chunks marked `touched` this tick.
 pub fn update(world: &mut World) {
     // Chunks whose `is_updated` flags may have been set this tick set their
     // `touched` flag: those that actually simulated, plus those that received a
@@ -566,6 +600,14 @@ pub fn update(world: &mut World) {
                 others.insert(coord, chunk);
             }
         }
+
+        // Deterministic drain order: `par_iter_mut` collects results in input
+        // order, and the outgoing moves are applied in that order below. Sorting
+        // the pass list by chunk coord makes that application order depend only on
+        // the move set, not on HashMap iteration order. (Chunk simulation itself is
+        // order-independent — same-pass chunks are never king's-adjacent — so this
+        // only firms up cross-chunk move application, it does not change physics.)
+        pass_vec.sort_by_key(|(coord, _)| *coord);
 
         // Parallel: each pass chunk simulates independently, reads idle chunks.
         // Inert chunks are skipped inside simulate_chunk; chunks that really
@@ -769,6 +811,7 @@ fn line_test_left_down() {
 
 /// Total count of `Sand` + `Water` cells anywhere in the world. These types never
 /// expire, so the count is a conservation invariant under simulation.
+#[cfg(test)]
 fn count_sand_water(world: &World) -> usize {
     world
         .chunks
@@ -886,6 +929,7 @@ fn sand_and_water_conserved_across_chunk_boundaries() {
 }
 
 /// Positions of every Sand cell in the world.
+#[cfg(test)]
 fn sand_positions(world: &World) -> Vec<(i32, i32)> {
     let mut out = Vec::new();
     for (coord, chunk) in &world.chunks {
@@ -959,8 +1003,10 @@ fn particle_entering_empty_chunk_is_still_simulated() {
 // ---------------------------------------------------------------------------
 
 /// Deterministic LCG for reproducible synthetic worlds.
+#[cfg(test)]
 struct BenchRng(u64);
 
+#[cfg(test)]
 impl BenchRng {
     fn new(seed: u64) -> Self {
         BenchRng(seed)
@@ -1060,6 +1106,16 @@ fn perf_bench_busy_world() {
         "perf_bench_busy_world: {:.3} ms/tick over {} ticks ({:.2?} total)",
         ms_per_tick, TICKS, elapsed
     );
+
+    // Coarse regression tripwire (this test is #[ignore], run manually). The bound
+    // is deliberately loose — a quiet PC does ~0.7-0.9 ms/tick here — so it only
+    // fires on a gross regression (e.g. re-introducing a full-cell scan without the
+    // dirty-chunk skip), not on ordinary run-to-run or machine-load noise.
+    assert!(
+        ms_per_tick < 10.0,
+        "busy-world tick regressed past the coarse guard: {:.3} ms/tick",
+        ms_per_tick
+    );
 }
 
 /// Empty-world overhead: 208 all-Air chunks. Measures the pure per-chunk
@@ -1099,5 +1155,14 @@ fn perf_bench_empty_world() {
     eprintln!(
         "perf_bench_empty_world: {:.3} ms/tick over {} ticks ({:.2?} total)",
         ms_per_tick, TICKS, elapsed
+    );
+
+    // Coarse regression tripwire (see the busy-world bench). A quiet PC does
+    // ~0.15-0.2 ms/tick here thanks to the dirty-chunk skip; this bound only fires
+    // on a gross regression.
+    assert!(
+        ms_per_tick < 2.0,
+        "empty-world tick regressed past the coarse guard: {:.3} ms/tick",
+        ms_per_tick
     );
 }
