@@ -1,9 +1,41 @@
-use powder::map::{self, Partical, ParticalType};
+//! powder — the game shell: window, fixed-timestep loop, input, HUD, modes.
+//!
+//! The `powder` lib crate owns the simulation; this bin owns the game around
+//! it: the SDL window + render loop, input handling ([`event`]), HUD drawing
+//! ([`render`]), and the mode state machine (this file), following game plan
+//! §4.5:
+//!
+//! ```text
+//! Menu → LevelSelect → Playing → (WinOverlay | LoseOverlay) → Retry/Next/Menu
+//!       ↘ Sandbox (unlimited, no goals, Esc → Menu)
+//! ```
+//!
+//! Campaign rules (§4.2–§4.7): levels load from `levels/*.json` (sorted by
+//! chapter/name), painting decrements per-element quotas (blocked at 0),
+//! right-click erase refunds quota in campaign (free in sandbox), goals are
+//! evaluated every 10 ticks via the engine's [`powder::game::goals`], wins and
+//! losses freeze the sim behind an overlay, and stars/best-ticks/unlocks
+//! persist to `%APPDATA%/powder/save.json` (corrupt or missing ⇒ fresh start).
+//!
+//! Input rebinds (§4.8): number keys 1–9/0/-/= select palette elements
+//! directly, Tab cycles, the wheel cycles brush size (4/8/12/20 cells), R
+//! restarts, Space pauses (skips ticks, keeps rendering), Esc toggles the
+//! menu, Enter advances.
+//!
+//! The fixed 100 Hz timestep loop underneath all modes is unchanged: sim ticks
+//! are driven by a real-time accumulator capped at [`MAX_TICKS_PER_FRAME`],
+//! rendering happens every frame, and the loop paces itself to ~100 Hz.
+
+use powder::game::goals::{GoalEvaluator, GoalOutcome, StarThresholds};
+use powder::game::levels::{apply_level, load_level, Level};
+use powder::map::{self, ParticalType};
 use powder::{sim, world};
 use sdl3::keyboard::Keycode;
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::TextureAccess;
 
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::event::Input;
@@ -15,6 +47,400 @@ mod render;
 const TICK_SECS: f32 = 1.0 / 100.0;
 /// Cap catch-up ticks per frame so a slow frame cannot trigger a death spiral.
 const MAX_TICKS_PER_FRAME: usize = 5;
+
+/// Evaluate goals every N sim ticks (game plan §6: "goal evaluation every 10
+/// ticks via GoalEvaluator").
+const GOAL_EVAL_EVERY: u64 = 10;
+
+// ---------------------------------------------------------------------------
+// View state for the HUD (B2). The draw functions live in render.rs.
+// ---------------------------------------------------------------------------
+
+/// One element chip in the bottom bar.
+pub struct ChipInfo {
+    /// Hotkey label shown on the chip ("1".."9", "0", "-", "=").
+    pub hotkey: &'static str,
+    /// Element name ("Water", …).
+    pub name: &'static str,
+    /// Representative swatch colour.
+    pub color: [u8; 3],
+    /// Remaining quota in campaign levels; `None` = unlimited (sandbox).
+    pub quota: Option<i32>,
+}
+
+/// A goal zone: a world-space rect (y-up) for the tinted overlay. The tint is
+/// chosen by [`render::draw_zones`] (cycled by zone index), so zones carry no
+/// colour of their own.
+pub struct ZoneRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Per-frame HUD view state, consumed by the draw functions in render.rs.
+pub struct HudState<'a> {
+    pub level_name: &'a str,
+    /// Goal sentence (campaign); empty = no goal line (sandbox).
+    pub goal_text: &'a str,
+    pub tick: u64,
+    pub par_ticks: Option<u64>,
+    pub chips: &'a [ChipInfo],
+    pub selected: usize,
+    pub zones: &'a [ZoneRect],
+    /// World coords of the viewport bottom-left (the camera).
+    pub camera: (i32, i32),
+    pub paused: bool,
+    pub brush_radius: i32,
+}
+
+/// View state for the win/lose overlay panel.
+pub struct OverlayState<'a> {
+    pub won: bool,
+    pub level_name: &'a str,
+    pub ticks: u64,
+    pub par_ticks: Option<u64>,
+    /// Stars earned, 0..=3.
+    pub stars: u8,
+    pub best_ticks: Option<u64>,
+    /// Lose reason from the goal engine (empty when won).
+    pub reason: &'a str,
+}
+
+// ---------------------------------------------------------------------------
+// Input / palette constants (B3, game plan §4.8)
+// ---------------------------------------------------------------------------
+
+/// Brush radii in cells, cycled with the mouse wheel.
+const BRUSH_SIZES: [i32; 4] = [4, 8, 12, 20];
+/// Default brush index (radius 8).
+const DEFAULT_BRUSH: usize = 1;
+
+/// Palette hotkeys in order: 1–9, 0, -, = (up to 12 elements — the v1 cap).
+const HOTKEYS: [Keycode; 12] = [
+    Keycode::_1,
+    Keycode::_2,
+    Keycode::_3,
+    Keycode::_4,
+    Keycode::_5,
+    Keycode::_6,
+    Keycode::_7,
+    Keycode::_8,
+    Keycode::_9,
+    Keycode::_0,
+    Keycode::Minus,
+    Keycode::Equals,
+];
+const HOTKEY_LABELS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+
+/// Sandbox palette: all current elements with unlimited paint. Air is kept in
+/// the list (the original element cycle contained it); painting Air erases,
+/// though right-click erase now covers that too.
+const SANDBOX_PALETTE: [ParticalType; 7] = [
+    ParticalType::Sand,
+    ParticalType::Rock,
+    ParticalType::Water,
+    ParticalType::Wood,
+    ParticalType::Fire,
+    ParticalType::Smoke,
+    ParticalType::Air,
+];
+
+/// Representative swatch colour for an element — calmer than the
+/// per-particle jittered sim colours.
+fn swatch_for(t: &ParticalType) -> [u8; 3] {
+    match t {
+        ParticalType::Air => [225, 225, 225],
+        ParticalType::Sand => [192, 178, 128],
+        ParticalType::Rock => [135, 135, 135],
+        ParticalType::Water => [0, 50, 255],
+        ParticalType::Wood => [54, 38, 27],
+        ParticalType::Fire => [226, 88, 34],
+        ParticalType::Smoke => [115, 130, 118],
+    }
+}
+
+/// Menu entries, in order.
+const MENU_ITEMS: [&str; 3] = ["CAMPAIGN", "SANDBOX", "QUIT"];
+
+/// Camera pan speed in cells per frame while an arrow key is held (~200
+/// cells/s at the 100 Hz loop — comparable to the old auto-repeat panning).
+const PAN_CELLS_PER_FRAME: f32 = 2.0;
+
+/// Game mode state machine (game plan §4.5).
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Menu,
+    LevelSelect,
+    /// Campaign play: sim + quotas + goal evaluation + HUD.
+    Playing,
+    /// Win overlay: sim frozen, overlay drawn, stars recorded.
+    WinOverlay,
+    /// Lose overlay: sim frozen, overlay drawn with the goal's reason.
+    LoseOverlay,
+    Sandbox,
+}
+
+// ---------------------------------------------------------------------------
+// B4: campaign — levels, quotas, goals, stars, save (game plan §4.2–§4.7)
+// ---------------------------------------------------------------------------
+
+/// Per-level progress record persisted in the save file.
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct LevelRecord {
+    /// Whether the level has ever been won (separate from `best_ticks`,
+    /// which can legitimately be 0 for an instant win).
+    #[serde(default)]
+    won: bool,
+    /// Best (fewest) ticks to win (valid once `won`).
+    #[serde(default)]
+    best_ticks: u64,
+    /// Best star rating earned, 0..=3.
+    #[serde(default)]
+    stars: u8,
+}
+
+/// Persistent save (`%APPDATA%/powder/save.json`). Corrupt or missing ⇒
+/// fresh start, never a crash (§4.7).
+#[derive(Serialize, Deserialize, Clone)]
+struct SaveData {
+    /// Highest unlocked level index (0-based). Winning level `i` unlocks
+    /// `i + 1`, capped at `levels.len() - 1`.
+    #[serde(default)]
+    unlocked: usize,
+    /// Per-level records, indexed by sorted level order. (Index-keyed per the
+    /// B4 spec; a re-shuffled or re-named level set orphans old records —
+    /// acceptable for v1, save hardening is a Phase 3 task.)
+    #[serde(default)]
+    levels: Vec<LevelRecord>,
+    /// Brush size index into [`BRUSH_SIZES`].
+    #[serde(default)]
+    brush: usize,
+}
+
+impl Default for SaveData {
+    fn default() -> Self {
+        SaveData {
+            unlocked: 0,
+            levels: Vec::new(),
+            brush: DEFAULT_BRUSH,
+        }
+    }
+}
+
+/// One in-flight campaign attempt.
+struct Campaign {
+    /// Index into the sorted level list.
+    index: usize,
+    /// Remaining quota per palette entry (painting is blocked at 0; refunds
+    /// are capped at the initial quota, so this never goes negative).
+    quota: Vec<i32>,
+    /// Initial quota per palette entry — erase refunds cap here.
+    initial_quota: Vec<u32>,
+    /// Total quota across the palette (star slack rule, see [`award_stars`]).
+    total_quota: u32,
+    /// Goal evaluator for this attempt (rebuilt on start).
+    evaluator: GoalEvaluator,
+    /// Latest `InProgress` progress string — the HUD goal line.
+    goal_text: String,
+    /// Latest `Lost` reason — the lose overlay line.
+    lose_reason: String,
+}
+
+/// Save file location: `%APPDATA%/powder/save.json`, falling back to
+/// `<home>/.powder/save.json` when APPDATA is unset. `None` only when no home
+/// directory can be determined — persistence is then skipped, never fatal.
+fn save_path() -> Option<PathBuf> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("powder").join("save.json"));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".powder").join("save.json"))
+}
+
+/// Read the save file; missing/corrupt ⇒ [`SaveData::default`] (fresh start).
+fn load_save() -> SaveData {
+    save_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<SaveData>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Write the save file; IO/serialisation errors are ignored (persistence is
+/// best-effort — the game must never crash on save, §4.7).
+fn write_save(save: &SaveData) {
+    let Some(p) = save_path() else { return };
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    if let Ok(json) = serde_json::to_string_pretty(save) {
+        std::fs::write(p, json).ok();
+    }
+}
+
+/// Scan `levels/*.json`, load and validate each, sort by (chapter, name).
+///
+/// Unreadable or invalid files are skipped rather than bricking the campaign;
+/// the skipped count is surfaced on the level-select screen. Returns the
+/// sorted levels plus the number of files that failed to load.
+fn load_campaign() -> (Vec<Level>, usize) {
+    let mut loaded: Vec<(u32, String, Level)> = Vec::new();
+    let mut skipped = 0usize;
+    if let Ok(entries) = std::fs::read_dir("levels") {
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match load_level(&path) {
+                Ok(level) => loaded.push((level.chapter, level.name.clone(), level)),
+                Err(e) => {
+                    eprintln!("skipping level {:?}: {}", path, e);
+                    skipped += 1;
+                }
+            }
+        }
+    }
+    loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    (loaded.into_iter().map(|(_, _, l)| l).collect(), skipped)
+}
+
+/// Star rule (game plan §4.3 + B4 spec): 3★ requires finishing at or below
+/// `stars.three` ticks AND leaving at least 10 % of the total palette quota
+/// unspent. The slack rule is a documented design choice: it rewards solving
+/// the level with material to spare, not just fast ticks (a speedrun that
+/// burns every grain of sand earns 2★ at best). 2★/1★ come from the `two`/
+/// `one` tick thresholds alone; every win earns at least 1★.
+fn award_stars(ticks: u64, stars: &StarThresholds, total_quota: u32, spent: u32) -> u8 {
+    let slack_ok = total_quota.saturating_sub(spent) * 10 >= total_quota;
+    if ticks <= stars.three as u64 && slack_ok {
+        3
+    } else if ticks <= stars.two as u64 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Start campaign level `idx`: fresh deterministic board from the level data,
+/// quotas reset, tick counter reset, goal evaluator built.
+///
+/// `world/chunks/` is cleared first: [`apply_level`] only pre-creates chunks
+/// inside the level rect, and [`world::World::update_active_chunks`] would
+/// otherwise reload stale sandbox chunks from disk at the viewport margin —
+/// they could flow into the level (see the levels.rs docs).
+///
+/// Returns `None` if the level index is out of range or the level fails to
+/// apply (validated at load, so this should not happen for loaded levels).
+fn start_level(world: &mut world::World, levels: &[Level], idx: usize) -> Option<Campaign> {
+    let level = levels.get(idx)?;
+    let _ = std::fs::remove_dir_all("world/chunks");
+    if apply_level(world, level).is_err() {
+        eprintln!("level {} failed to apply", level.name);
+        return None;
+    }
+    // Levels fit one viewport: park the camera at the level origin.
+    world.camera.x = 0.0;
+    world.camera.y = 0.0;
+    world.update_active_chunks();
+
+    let quota: Vec<i32> = level.palette.iter().map(|p| p.quota as i32).collect();
+    let initial_quota: Vec<u32> = level.palette.iter().map(|p| p.quota).collect();
+    let total_quota: u32 = initial_quota.iter().sum();
+    let evaluator = GoalEvaluator::new(&level.goal, &level.zones);
+    Some(Campaign {
+        index: idx,
+        quota,
+        initial_quota,
+        total_quota,
+        evaluator,
+        goal_text: String::new(),
+        lose_reason: String::new(),
+    })
+}
+
+/// Evaluate the campaign goal once. Returns `None` while the goal is in
+/// progress (the HUD goal line is refreshed), `Some(true)` on Won (stars
+/// computed, best ticks/unlock recorded in the save), `Some(false)` on Lost
+/// (the goal's reason is stored for the lose overlay).
+fn evaluate_goal(
+    camp: &mut Campaign,
+    world: &world::World,
+    tick: u64,
+    levels: &[Level],
+    save: &mut SaveData,
+) -> Option<bool> {
+    let outcome = camp.evaluator.evaluate(world, tick.min(u32::MAX as u64) as u32);
+    match outcome {
+        GoalOutcome::InProgress { progress } => {
+            camp.goal_text = progress;
+            None
+        }
+        GoalOutcome::Won => {
+            let level = levels.get(camp.index)?;
+            let ticks = tick;
+            // Quota spent = initial - remaining, per entry.
+            let spent: u32 = camp
+                .initial_quota
+                .iter()
+                .zip(camp.quota.iter())
+                .map(|(init, rem)| (*init as i32 - *rem).max(0) as u32)
+                .sum();
+            let earned = award_stars(ticks, &level.stars, camp.total_quota, spent);
+            // Record: unlock the next level, keep best ticks + best stars.
+            save.unlocked = save
+                .unlocked
+                .max(camp.index + 1)
+                .min(levels.len().saturating_sub(1));
+            while save.levels.len() <= camp.index {
+                save.levels.push(LevelRecord::default());
+            }
+            let rec = &mut save.levels[camp.index];
+            if !rec.won || ticks < rec.best_ticks {
+                rec.won = true;
+                rec.best_ticks = ticks;
+            }
+            rec.stars = rec.stars.max(earned);
+            write_save(save);
+            Some(true)
+        }
+        GoalOutcome::Lost { reason } => {
+            camp.lose_reason = reason;
+            Some(false)
+        }
+    }
+}
+
+/// Start (or restart) level `idx`: fresh board, quotas and ticks, then prime
+/// the goal line with an immediate evaluation. Returns the resulting mode —
+/// `Playing`, or a win/lose overlay when the goal settles immediately (e.g.
+/// a trivially-satisfiable test level). Falls back to `LevelSelect` if the
+/// level could not be started.
+fn begin_level(
+    world: &mut world::World,
+    levels: &[Level],
+    save: &mut SaveData,
+    campaign: &mut Option<Campaign>,
+    tick: &mut u64,
+    selected: &mut usize,
+    idx: usize,
+) -> Mode {
+    let mut camp = match start_level(world, levels, idx) {
+        Some(camp) => camp,
+        None => return Mode::LevelSelect,
+    };
+    *tick = 0;
+    *selected = (*selected).min(levels[idx].palette.len().saturating_sub(1));
+    let settled = evaluate_goal(&mut camp, world, *tick, levels, save);
+    *campaign = Some(camp);
+    match settled {
+        Some(true) => Mode::WinOverlay,
+        Some(false) => Mode::LoseOverlay,
+        None => Mode::Playing,
+    }
+}
 
 pub fn main() {
     let sdl_context = sdl3::init().unwrap();
@@ -48,19 +474,51 @@ pub fn main() {
         )
         .unwrap();
 
-    let mut input = Input {
-        cursur_pos: None,
-        mouse_down: false,
-        quit: false,
-        keys: vec![],
-    };
-
+    let mut input = Input::new();
     let mut event_pump = sdl_context.event_pump().unwrap();
 
     let mut world = world::World::new();
     world.update_active_chunks();
 
-    let mut selected_type: u32 = 1;
+    // --- session state ---
+    let (levels, skipped_levels) = load_campaign();
+    let mut save = load_save();
+    let mut mode = Mode::Menu;
+    let mut paused = false;
+    let mut brush = save.brush.min(BRUSH_SIZES.len() - 1);
+    let mut selected = 0usize;
+    let mut menu_sel = 0usize;
+    let mut level_sel = 0usize;
+    let mut tick: u64 = 0;
+    let mut campaign: Option<Campaign> = None;
+
+    // Smoke-test hooks (mirror the env-gated bench mode): used for integration
+    // checks and screenshot capture without driving the UI.
+    //   POWDER_SMOKE_LEVEL=<n>   start directly in campaign level <n>
+    //   POWDER_SMOKE_SANDBOX=1   start directly in sandbox mode
+    if let Ok(n) = std::env::var("POWDER_SMOKE_LEVEL") {
+        if let Ok(idx) = n.parse::<usize>() {
+            if idx < levels.len() {
+                mode = begin_level(
+                    &mut world,
+                    &levels,
+                    &mut save,
+                    &mut campaign,
+                    &mut tick,
+                    &mut selected,
+                    idx,
+                );
+            } else {
+                eprintln!(
+                    "POWDER_SMOKE_LEVEL={} out of range ({} levels loaded)",
+                    idx,
+                    levels.len()
+                );
+            }
+        }
+    } else if std::env::var_os("POWDER_SMOKE_SANDBOX").is_some() {
+        mode = Mode::Sandbox;
+    }
 
     // Fixed-timestep pacing: real elapsed time accumulates into sim ticks.
     let mut last = Instant::now();
@@ -69,64 +527,424 @@ pub fn main() {
     'running: loop {
         event::get_mouse_event(&mut event_pump, &mut input);
 
-        match input {
-            Input { quit: true, .. } => break 'running,
-            Input {
-                cursur_pos: Some(pos),
-                mouse_down: true,
-                ..
-            } => {
-                let wx = world.camera.x as i32 + pos.x;
-                let wy = world.camera.y as i32 + (map::GRID_HEIGHT as i32 - pos.y);
-                circle_partical(&mut world, wx, wy, selected_type);
-            }
-            _ => {}
+        if input.quit {
+            break 'running;
         }
 
+        // Palette size for the current mode (campaign palette when playing).
+        let palette_len = match mode {
+            Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay => campaign
+                .as_ref()
+                .and_then(|c| levels.get(c.index))
+                .map(|l| l.palette.len())
+                .unwrap_or(0),
+            Mode::Sandbox => SANDBOX_PALETTE.len(),
+            _ => 0,
+        };
+
+        // ---- keys (edge-triggered; auto-repeat filtered in event.rs) ----
         for key in &input.keys {
-            match key {
-                Keycode::_1 => {
-                    selected_type += 1;
-                    if num_traits::FromPrimitive::from_u32(selected_type)
-                        .map(|_: map::ParticalType| ())
-                        .is_none()
-                    {
-                        selected_type = 0;
+            match mode {
+                Mode::Menu => match key {
+                    Keycode::Up => menu_sel = menu_sel.saturating_sub(1),
+                    Keycode::Down => menu_sel = (menu_sel + 1) % MENU_ITEMS.len(),
+                    Keycode::Return => match menu_sel {
+                        0 => {
+                            // Campaign → level select.
+                            level_sel = level_sel.min(levels.len().saturating_sub(1));
+                            mode = Mode::LevelSelect;
+                        }
+                        1 => {
+                            mode = Mode::Sandbox;
+                            // Restart pacing so the menu duration doesn't cash
+                            // out as catch-up ticks.
+                            last = Instant::now();
+                            accumulator = 0.0;
+                        }
+                        _ => break 'running, // QUIT
+                    },
+                    _ => {}
+                },
+                Mode::LevelSelect => match key {
+                    Keycode::Up => level_sel = level_sel.saturating_sub(1),
+                    Keycode::Down => {
+                        if !levels.is_empty() {
+                            level_sel = (level_sel + 1).min(levels.len() - 1);
+                        }
+                    }
+                    Keycode::Return => {
+                        // Start the selected level if it exists and is unlocked.
+                        if level_sel < levels.len() && level_sel <= save.unlocked {
+                            mode = begin_level(
+                                &mut world,
+                                &levels,
+                                &mut save,
+                                &mut campaign,
+                                &mut tick,
+                                &mut selected,
+                                level_sel,
+                            );
+                            paused = false;
+                            last = Instant::now();
+                            accumulator = 0.0;
+                        }
+                    }
+                    _ => {}
+                },
+                Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay => match key {
+                    // Number keys select palette elements directly (§4.8);
+                    // cycling moved to Tab.
+                    k if HOTKEYS.contains(k) => {
+                        if mode == Mode::Playing {
+                            if let Some(idx) = HOTKEYS.iter().position(|h| h == k) {
+                                if idx < palette_len {
+                                    selected = idx;
+                                }
+                            }
+                        }
+                    }
+                    Keycode::Tab => {
+                        if mode == Mode::Playing && palette_len > 0 {
+                            selected = (selected + 1) % palette_len;
+                        }
+                    }
+                    Keycode::R => {
+                        // Restart: same level, fresh board + quotas + ticks.
+                        if let Some(idx) = campaign.as_ref().map(|c| c.index) {
+                            mode = begin_level(
+                                &mut world,
+                                &levels,
+                                &mut save,
+                                &mut campaign,
+                                &mut tick,
+                                &mut selected,
+                                idx,
+                            );
+                            paused = false;
+                        }
+                    }
+                    Keycode::Space => {
+                        if mode == Mode::Playing {
+                            paused = !paused;
+                        }
+                    }
+                    Keycode::Return => {
+                        // Win overlay → next level (or level select after the
+                        // last one); lose overlay → retry.
+                        match mode {
+                            Mode::WinOverlay => {
+                                if let Some(next) = campaign.as_ref().map(|c| c.index + 1) {
+                                    if next < levels.len() {
+                                        mode = begin_level(
+                                            &mut world,
+                                            &levels,
+                                            &mut save,
+                                            &mut campaign,
+                                            &mut tick,
+                                            &mut selected,
+                                            next,
+                                        );
+                                        paused = false;
+                                    } else {
+                                        mode = Mode::LevelSelect;
+                                    }
+                                }
+                            }
+                            Mode::LoseOverlay => {
+                                if let Some(idx) = campaign.as_ref().map(|c| c.index) {
+                                    mode = begin_level(
+                                        &mut world,
+                                        &levels,
+                                        &mut save,
+                                        &mut campaign,
+                                        &mut tick,
+                                        &mut selected,
+                                        idx,
+                                    );
+                                    paused = false;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Mode::Sandbox => match key {
+                    // Number keys select palette elements directly (§4.8).
+                    k if HOTKEYS.contains(k) => {
+                        if let Some(idx) = HOTKEYS.iter().position(|h| h == k) {
+                            if idx < SANDBOX_PALETTE.len() {
+                                selected = idx;
+                            }
+                        }
+                    }
+                    Keycode::Tab => selected = (selected + 1) % SANDBOX_PALETTE.len(),
+                    Keycode::R => {
+                        // Restart: fresh empty sandbox board.
+                        reset_sandbox(&mut world);
+                        tick = 0;
+                    }
+                    Keycode::Space => paused = !paused,
+                    _ => {}
+                },
+            }
+        }
+
+        // Esc: menu/pause toggle — leaves any mode for the menu (Menu ignores
+        // it; quitting is a menu item).
+        if input.keys.contains(&Keycode::Escape) && mode != Mode::Menu {
+            mode = Mode::Menu;
+            paused = false;
+            campaign = None;
+        }
+
+        // Mouse wheel cycles brush size (4/8/12/20 cells). Scroll away from
+        // the user = bigger brush. Persisted in the save file.
+        if input.wheel != 0 {
+            let mut steps = input.wheel.unsigned_abs().min(8);
+            while steps > 0 {
+                brush = if input.wheel > 0 {
+                    (brush + 1) % BRUSH_SIZES.len()
+                } else {
+                    (brush + BRUSH_SIZES.len() - 1) % BRUSH_SIZES.len()
+                };
+                steps -= 1;
+            }
+            save.brush = brush;
+            write_save(&save);
+        }
+
+        // Arrow-key panning stays (sandbox; campaign levels fit one viewport).
+        if mode == Mode::Sandbox {
+            if input.is_held(Keycode::Left) {
+                world.camera.x -= PAN_CELLS_PER_FRAME;
+            }
+            if input.is_held(Keycode::Right) {
+                world.camera.x += PAN_CELLS_PER_FRAME;
+            }
+            if input.is_held(Keycode::Up) {
+                world.camera.y += PAN_CELLS_PER_FRAME;
+            }
+            if input.is_held(Keycode::Down) {
+                world.camera.y -= PAN_CELLS_PER_FRAME;
+            }
+        }
+
+        // ---- painting / erasing ----
+        if let Some(pos) = input.cursur_pos {
+            let wx = world.camera.x as i32 + pos.x();
+            let wy = world.camera.y as i32 + (map::GRID_HEIGHT as i32 - pos.y());
+            let radius = BRUSH_SIZES[brush];
+            match mode {
+                Mode::Sandbox => {
+                    // Unlimited paint; erase is free.
+                    if input.mouse_left {
+                        paint_circle(
+                            &mut world,
+                            wx,
+                            wy,
+                            SANDBOX_PALETTE[selected.min(SANDBOX_PALETTE.len() - 1)].clone(),
+                            radius,
+                            None,
+                        );
+                    } else if input.mouse_right {
+                        erase_circle(&mut world, wx, wy, radius);
                     }
                 }
-                Keycode::Left => world.camera.x -= 10.0,
-                Keycode::Right => world.camera.x += 10.0,
-                Keycode::Up => world.camera.y += 10.0,
-                Keycode::Down => world.camera.y -= 10.0,
+                Mode::Playing => {
+                    if let Some(camp) = campaign.as_mut() {
+                        let palette = &levels[camp.index].palette;
+                        if input.mouse_left {
+                            // Paint costs quota; blocked at 0.
+                            if let Some(entry) = palette.get(selected) {
+                                let budget = camp.quota[selected].max(0) as u32;
+                                let painted = paint_circle(
+                                    &mut world,
+                                    wx,
+                                    wy,
+                                    entry.element.clone(),
+                                    radius,
+                                    Some(budget),
+                                );
+                                camp.quota[selected] -= painted as i32;
+                            }
+                        } else if input.mouse_right {
+                            // Erase refunds the painted quota: one unit per
+                            // erased palette element, capped at the initial
+                            // quota (so erasing terrain can never inflate a
+                            // quota past what the level granted). Non-palette
+                            // elements refund nothing.
+                            let erased = erase_circle(&mut world, wx, wy, radius);
+                            for t in erased {
+                                if let Some(i) = palette.iter().position(|p| p.element == t) {
+                                    camp.quota[i] =
+                                        (camp.quota[i] + 1).min(camp.initial_quota[i] as i32);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        input.keys.clear();
 
+        // ---- simulation: fixed 100 Hz timestep (unchanged underneath all
+        // modes); paused skips ticks but keeps rendering; win/lose overlays
+        // freeze the sim ----
+        let sim_active = (mode == Mode::Sandbox || mode == Mode::Playing) && !paused;
+        let mut behind = false;
         // Accumulate real time since the last frame, capped so that a long
         // stall cannot make us simulate a huge backlog in one go.
         let now = Instant::now();
-        accumulator += now.duration_since(last).as_secs_f32();
+        if sim_active {
+            accumulator += now.duration_since(last).as_secs_f32();
+            if accumulator > MAX_TICKS_PER_FRAME as f32 * TICK_SECS {
+                accumulator = MAX_TICKS_PER_FRAME as f32 * TICK_SECS;
+                behind = true;
+            }
+
+            // One sim tick per fixed 1/100 s of elapsed time; render every frame.
+            let mut ticks = 0;
+            while accumulator >= TICK_SECS && ticks < MAX_TICKS_PER_FRAME {
+                world.update_active_chunks();
+                sim::update(&mut world);
+                tick += 1;
+                accumulator -= TICK_SECS;
+                ticks += 1;
+
+                // Goal evaluation every 10 ticks (campaign only). A settled
+                // goal freezes the sim immediately (break) behind its overlay.
+                if mode == Mode::Playing && tick % GOAL_EVAL_EVERY == 0 {
+                    if let Some(camp) = campaign.as_mut() {
+                        match evaluate_goal(camp, &world, tick, &levels, &mut save) {
+                            Some(true) => {
+                                mode = Mode::WinOverlay;
+                                break;
+                            }
+                            Some(false) => {
+                                mode = Mode::LoseOverlay;
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
         last = now;
 
-        let mut behind = false;
-        if accumulator > MAX_TICKS_PER_FRAME as f32 * TICK_SECS {
-            accumulator = MAX_TICKS_PER_FRAME as f32 * TICK_SECS;
-            behind = true;
-        }
+        // ---- render ----
+        match mode {
+            Mode::Menu => render_menu(&mut canvas, menu_sel),
+            Mode::LevelSelect => {
+                render_level_select(&mut canvas, level_sel, &levels, &save, skipped_levels)
+            }
+            Mode::Sandbox => {
+                render::draw_texture(&mut canvas, &mut texture, &world);
 
-        // One sim tick per fixed 1/100 s of elapsed time; render every frame.
-        let mut ticks = 0;
-        while accumulator >= TICK_SECS && ticks < MAX_TICKS_PER_FRAME {
-            world.update_active_chunks();
-            sim::update(&mut world);
-            accumulator -= TICK_SECS;
-            ticks += 1;
-        }
+                let chips: Vec<ChipInfo> = SANDBOX_PALETTE
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| ChipInfo {
+                        hotkey: HOTKEY_LABELS[i],
+                        name: t.name(),
+                        color: swatch_for(t),
+                        quota: None, // sandbox: unlimited
+                    })
+                    .collect();
+                let zones: Vec<ZoneRect> = Vec::new();
+                let hud = HudState {
+                    level_name: "SANDBOX",
+                    goal_text: "", // no goal line in sandbox
+                    tick,
+                    par_ticks: None,
+                    chips: &chips,
+                    selected,
+                    zones: &zones,
+                    camera: (world.camera.x as i32, world.camera.y as i32),
+                    paused,
+                    brush_radius: BRUSH_SIZES[brush],
+                };
+                render::draw_zones(&mut canvas, &hud);
+                render::draw_hud_top(&mut canvas, &hud);
+                render::draw_hud_bottom(&mut canvas, &hud);
+            }
+            Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay => {
+                render::draw_texture(&mut canvas, &mut texture, &world);
+                if let Some(camp) = &campaign {
+                    if let Some(level) = levels.get(camp.index) {
+                        let zones: Vec<ZoneRect> = level
+                            .zones
+                            .iter()
+                            .map(|z| ZoneRect {
+                                x: z.x,
+                                y: z.y,
+                                w: z.w,
+                                h: z.h,
+                            })
+                            .collect();
+                        let chips: Vec<ChipInfo> = level
+                            .palette
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| ChipInfo {
+                                hotkey: HOTKEY_LABELS.get(i).copied().unwrap_or("?"),
+                                name: p.element.name(),
+                                color: swatch_for(&p.element),
+                                quota: Some(camp.quota[i]),
+                            })
+                            .collect();
+                        let hud = HudState {
+                            level_name: &level.name,
+                            goal_text: &camp.goal_text,
+                            tick,
+                            par_ticks: Some(level.par_ticks as u64),
+                            chips: &chips,
+                            selected,
+                            zones: &zones,
+                            camera: (world.camera.x as i32, world.camera.y as i32),
+                            paused,
+                            brush_radius: BRUSH_SIZES[brush],
+                        };
+                        render::draw_zones(&mut canvas, &hud);
+                        render::draw_hud_top(&mut canvas, &hud);
+                        render::draw_hud_bottom(&mut canvas, &hud);
 
-        render::draw_texture(&mut canvas, &mut texture, &world);
+                        if mode == Mode::WinOverlay || mode == Mode::LoseOverlay {
+                            let rec = save.levels.get(camp.index);
+                            let won = mode == Mode::WinOverlay;
+                            render::draw_overlay(
+                                &mut canvas,
+                                &OverlayState {
+                                    won,
+                                    level_name: &level.name,
+                                    ticks: tick,
+                                    par_ticks: Some(level.par_ticks as u64),
+                                    stars: if won {
+                                        rec.map(|r| r.stars).unwrap_or(0)
+                                    } else {
+                                        0
+                                    },
+                                    best_ticks: rec.and_then(|r| {
+                                        if r.won {
+                                            Some(r.best_ticks)
+                                        } else {
+                                            None
+                                        }
+                                    }),
+                                    reason: if won { "" } else { &camp.lose_reason },
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
 
         canvas.present();
+
+        input.keys.clear();
+        input.wheel = 0;
 
         // If we were behind, loop immediately to catch up; otherwise sleep
         // out the remainder of the tick so the loop runs at ~100 Hz.
@@ -138,28 +956,249 @@ pub fn main() {
     }
 }
 
-fn circle_partical(world: &mut world::World, wx: i32, wy: i32, selected_type: u32) {
-    let radius = 10i32;
+/// Menu screen: title, decorative stars, selectable items, hint line.
+fn render_menu<T: sdl3::render::RenderTarget>(
+    canvas: &mut sdl3::render::Canvas<T>,
+    sel: usize,
+) {
+    canvas.set_draw_color(Color::RGB(10, 10, 16));
+    let _ = canvas.clear();
+
+    let title = "POWDER";
+    let tw = render::text_width(title, 6);
+    render::draw_text(
+        canvas,
+        title,
+        (map::WINDOW_WIDTH as i32 - tw) / 2,
+        200,
+        Color::RGB(240, 240, 240),
+        6,
+    );
+    // Decorative stars above the title (also exercises draw_star).
+    for i in 0..3i32 {
+        render::draw_star(
+            canvas,
+            map::WINDOW_WIDTH as i32 / 2 + (i - 1) * 90,
+            140,
+            2,
+            true,
+            Color::RGB(255, 215, 0),
+        );
+    }
+
+    for (i, item) in MENU_ITEMS.iter().enumerate() {
+        let selected = i == sel;
+        let label = if selected {
+            format!("> {} <", item)
+        } else {
+            format!("  {}  ", item)
+        };
+        let lw = render::text_width(&label, 3);
+        render::draw_text(
+            canvas,
+            &label,
+            (map::WINDOW_WIDTH as i32 - lw) / 2,
+            420 + i as i32 * 64,
+            if selected {
+                Color::RGB(255, 215, 0)
+            } else {
+                Color::RGB(160, 160, 160)
+            },
+            3,
+        );
+    }
+
+    let hint = "UP/DOWN SELECT   ENTER CONFIRM";
+    let hw = render::text_width(hint, 2);
+    render::draw_text(
+        canvas,
+        hint,
+        (map::WINDOW_WIDTH as i32 - hw) / 2,
+        map::WINDOW_HEIGHT as i32 - 80,
+        Color::RGB(110, 110, 110),
+        2,
+    );
+}
+
+/// Level-select screen: numbered levels with best stars and lock state.
+fn render_level_select<T: sdl3::render::RenderTarget>(
+    canvas: &mut sdl3::render::Canvas<T>,
+    sel: usize,
+    levels: &[Level],
+    save: &SaveData,
+    skipped: usize,
+) {
+    canvas.set_draw_color(Color::RGB(10, 10, 16));
+    let _ = canvas.clear();
+
+    let title = "SELECT LEVEL";
+    let tw = render::text_width(title, 4);
+    render::draw_text(
+        canvas,
+        title,
+        (map::WINDOW_WIDTH as i32 - tw) / 2,
+        80,
+        Color::RGB(240, 240, 240),
+        4,
+    );
+
+    if levels.is_empty() {
+        let empty = "NO LEVELS FOUND - PLACE LEVELS IN levels/*.json";
+        let ew = render::text_width(empty, 2);
+        render::draw_text(
+            canvas,
+            empty,
+            (map::WINDOW_WIDTH as i32 - ew) / 2,
+            300,
+            Color::RGB(150, 150, 150),
+            2,
+        );
+    } else {
+        // Up to 14 rows fit the screen at 48 px each.
+        for (i, level) in levels.iter().enumerate().take(14) {
+            let y = 200 + i as i32 * 48;
+            let locked = i > save.unlocked;
+            let rec = save.levels.get(i);
+            let stars = rec.map(|r| r.stars).unwrap_or(0);
+
+            let mut label = format!("{}. {}", i + 1, level.name);
+            if locked {
+                label.push_str("   [LOCKED]");
+            }
+            let color = if locked {
+                Color::RGB(90, 90, 90)
+            } else if i == sel {
+                Color::RGB(255, 215, 0)
+            } else {
+                Color::RGB(200, 200, 200)
+            };
+            let marker = if i == sel && !locked { "> " } else { "  " };
+            render::draw_text(
+                canvas,
+                &format!("{}{}", marker, label),
+                300,
+                y,
+                color,
+                2,
+            );
+
+            // Best ticks + star shapes on the right.
+            if let Some(r) = rec {
+                if r.won {
+                    let bline = format!("BEST {}", r.best_ticks);
+                    render::draw_text(canvas, &bline, 1300, y, Color::RGB(150, 150, 150), 2);
+                }
+            }
+            for s in 0..3i32 {
+                let earned = s < stars as i32 && !locked;
+                render::draw_star(
+                    canvas,
+                    1650 + s * 40,
+                    y + 8,
+                    1,
+                    earned,
+                    if earned {
+                        Color::RGB(255, 215, 0)
+                    } else {
+                        Color::RGB(80, 80, 80)
+                    },
+                );
+            }
+        }
+        if skipped > 0 {
+            let note = format!("{} LEVEL FILE(S) SKIPPED - SEE CONSOLE", skipped);
+            render::draw_text(
+                canvas,
+                &note,
+                300,
+                map::WINDOW_HEIGHT as i32 - 140,
+                Color::RGB(200, 120, 120),
+                2,
+            );
+        }
+    }
+
+    let hint = "UP/DOWN SELECT   ENTER PLAY   ESC BACK";
+    let hw = render::text_width(hint, 2);
+    render::draw_text(
+        canvas,
+        hint,
+        (map::WINDOW_WIDTH as i32 - hw) / 2,
+        map::WINDOW_HEIGHT as i32 - 80,
+        Color::RGB(110, 110, 110),
+        2,
+    );
+}
+
+/// Reset the sandbox world to a fresh empty board.
+///
+/// Chunks persist to `world/chunks/` and are reloaded by
+/// [`world::World::update_active_chunks`], so a true reset must drop the files
+/// too (gitignored game state — never committed). The world is then cleared
+/// and reseeded from its current seed for a deterministic spawn stream.
+fn reset_sandbox(world: &mut world::World) {
+    let _ = std::fs::remove_dir_all("world/chunks");
+    world.clear();
+    world.reseed(world.seed);
+    world.update_active_chunks();
+}
+
+/// Paint a filled disc of `p_type` into Air cells around (`wx`, `wy`).
+///
+/// Scan order is deterministic (rows top-to-bottom, columns left-to-right).
+/// Spawns go through [`world::World::spawn_at`] so particle colours/lifetimes
+/// draw from the world's seeded spawn stream (replay determinism, §4.3).
+///
+/// `budget` caps how many cells may be painted (campaign quota); `None` means
+/// unlimited (sandbox). Returns the number of cells actually painted.
+fn paint_circle(
+    world: &mut world::World,
+    wx: i32,
+    wy: i32,
+    p_type: ParticalType,
+    radius: i32,
+    budget: Option<u32>,
+) -> u32 {
+    let mut painted = 0u32;
+    for yy in -radius..radius {
+        for xx in -radius..radius {
+            if xx * xx + yy * yy < radius * radius {
+                if let Some(b) = budget {
+                    if painted >= b {
+                        return painted;
+                    }
+                }
+                let tx = wx + xx;
+                let ty = wy + yy;
+                if world.is_available(tx, ty) {
+                    world.spawn_at(tx, ty, p_type.clone());
+                    painted += 1;
+                }
+            }
+        }
+    }
+    painted
+}
+
+/// Erase: set every non-Air cell in the disc around (`wx`, `wy`) back to Air.
+///
+/// Returns the erased element types in deterministic scan order — campaign
+/// levels refund quota per type (capped at initial); sandbox erases free.
+fn erase_circle(world: &mut world::World, wx: i32, wy: i32, radius: i32) -> Vec<ParticalType> {
+    let mut erased = Vec::new();
     for yy in -radius..radius {
         for xx in -radius..radius {
             if xx * xx + yy * yy < radius * radius {
                 let tx = wx + xx;
                 let ty = wy + yy;
-                if world
-                    .get_at(tx, ty)
-                    .map(|p| p.partical_type == ParticalType::Air)
-                    .unwrap_or(false)
-                {
-                    world.set_at(tx, ty, Partical::new(partical_from_u32(selected_type)));
+                if let Some(p) = world.get_at(tx, ty) {
+                    if p.partical_type != ParticalType::Air {
+                        erased.push(p.partical_type.clone());
+                        world.spawn_at(tx, ty, ParticalType::Air);
+                    }
                 }
             }
         }
     }
-}
-
-fn partical_from_u32(value: u32) -> map::ParticalType {
-    match num_traits::FromPrimitive::from_u32(value) {
-        Some(e) => e,
-        None => map::ParticalType::Air,
-    }
+    erased
 }
