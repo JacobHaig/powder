@@ -473,6 +473,32 @@ fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 }
 
 fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // 0. Water extinguishes fire: any 4-neighbour Water snuffs this cell into
+    //    Air and leaves one smoke puff above it (if that cell is Air). Water
+    //    itself is unaffected — this is the firefighting counter-play the
+    //    KeepAlive/Contain goals build on.
+    let water_adjacent = [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)]
+        .into_iter()
+        .any(|(nx, ny)| {
+            ctx.get_at(nx, ny)
+                .map(|n| n.partical_type == ParticalType::Water)
+                .unwrap_or(false)
+        });
+    if water_adjacent {
+        let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+        ctx.set_at(wx, wy, air);
+        let above_is_air = ctx
+            .get_at(wx, wy + 1)
+            .map(|a| a.partical_type == ParticalType::Air)
+            .unwrap_or(false);
+        if above_is_air {
+            let mut smoke = Partical::new_with_rng(ParticalType::Smoke, &mut ctx.rng);
+            smoke.is_updated = true; // prevent double-simulation on birth tick
+            ctx.set_at(wx, wy + 1, smoke);
+        }
+        return;
+    }
+
     // 1. Lifetime decay
     if decay_lifetime(ctx, wx, wy) {
         return;
@@ -1050,6 +1076,85 @@ fn particle_entering_empty_chunk_is_still_simulated() {
         before[0], after[0],
         "sand that entered an empty chunk must continue to be simulated (move), stuck at {:?}",
         after[0]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Water extinguishes fire (A2)
+// ---------------------------------------------------------------------------
+
+/// Fire with an adjacent Water cell is snuffed on the next tick: the fire
+/// becomes Air and leaves one smoke puff above (that cell being Air).
+#[test]
+fn water_extinguishes_adjacent_fire() {
+    use crate::chunk::CHUNK_SIZE;
+    use crate::map::{Partical, ParticalType};
+    use crate::world::World;
+
+    let mut world = World::with_seed(7);
+    world.chunks.insert((0, 0), crate::chunk::Chunk::new_empty());
+
+    let wx = (CHUNK_SIZE / 2) as i32;
+    let wy = (CHUNK_SIZE / 2) as i32;
+
+    // Water at (wx-1, wy) ringed by Rock so it cannot flow away before the
+    // fire (higher cell index, simulated after the water) checks its neighbours.
+    world.set_at(wx - 1, wy, Partical::new(ParticalType::Water));
+    for (rx, ry) in [(wx - 2, wy - 1), (wx - 2, wy), (wx - 1, wy - 1), (wx, wy - 1)] {
+        world.set_at(rx, ry, Partical::new(ParticalType::Rock));
+    }
+    world.set_at(wx, wy, Partical::new(ParticalType::Fire));
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(wx, wy).unwrap().partical_type,
+        ParticalType::Air,
+        "fire adjacent to water must be extinguished"
+    );
+    assert_eq!(
+        world.get_at(wx, wy + 1).unwrap().partical_type,
+        ParticalType::Smoke,
+        "extinguishing fire should leave one smoke puff above"
+    );
+    assert_eq!(
+        world.get_at(wx - 1, wy).unwrap().partical_type,
+        ParticalType::Water,
+        "water itself must be unaffected"
+    );
+}
+
+/// Same extinguish rule, but the cell above the fire is not Air (Rock): the
+/// fire still becomes Air, and no smoke spawns.
+#[test]
+fn water_extinguishes_fire_with_blocked_above() {
+    use crate::chunk::CHUNK_SIZE;
+    use crate::map::{Partical, ParticalType};
+    use crate::world::World;
+
+    let mut world = World::with_seed(7);
+    world.chunks.insert((0, 0), crate::chunk::Chunk::new_empty());
+
+    let wx = (CHUNK_SIZE / 2) as i32;
+    let wy = (CHUNK_SIZE / 2) as i32;
+
+    world.set_at(wx - 1, wy, Partical::new(ParticalType::Water));
+    for (rx, ry) in [(wx - 2, wy - 1), (wx - 2, wy), (wx - 1, wy - 1), (wx, wy - 1)] {
+        world.set_at(rx, ry, Partical::new(ParticalType::Rock));
+    }
+    world.set_at(wx, wy, Partical::new(ParticalType::Fire));
+    world.set_at(wx, wy + 1, Partical::new(ParticalType::Rock)); // block the smoke puff
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(wx, wy).unwrap().partical_type,
+        ParticalType::Air
+    );
+    assert_eq!(
+        world.get_at(wx, wy + 1).unwrap().partical_type,
+        ParticalType::Rock,
+        "blocked above: no smoke should spawn"
     );
 }
 
