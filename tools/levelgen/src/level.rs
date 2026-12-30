@@ -1,0 +1,359 @@
+//! Level JSON schema (the Phase 1 contract), the RLE terrain codec, and
+//! by-construction validation.
+//!
+//! The schema is the contract the engine worker implements
+//! `powder::game::levels::load_level` against (game-plan §4.4 + the Phase 1
+//! task brief). Until that loader lands, `validate` checks the JSON against
+//! the schema by construction; once it lands, validation also round-trips
+//! through the engine loader.
+//!
+//! Coordinate conventions: world space, **y UP**, origin bottom-left. A zone
+//! rect covers `x in [x, x+w)`, `y in [y, y+h)`. RLE terrain decodes
+//! row-major from y=0 (bottom): the first run fills `(0,0), (1,0), …`, then
+//! `(0,1), …`.
+
+use powder::map::ParticalType;
+use serde::{Deserialize, Serialize};
+
+/// Element names allowed in Phase 1 level files (the engine's `ParticalType`
+/// variants). Phase 2 adds Plant/Lava/Oil/Gunpowder/Acid — not yet.
+pub const PHASE1_ELEMENTS: [&str; 7] = ["Air", "Sand", "Rock", "Water", "Wood", "Fire", "Smoke"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelFile {
+    pub name: String,
+    pub chapter: u32,
+    /// `[width, height]` in cells. Chapter 1 levels fit one 500×250 viewport.
+    pub size: [u32; 2],
+    pub seed: u64,
+    pub terrain: Terrain,
+    pub zones: Vec<Zone>,
+    pub goal: Goal,
+    pub palette: Vec<PaletteEntry>,
+    pub par_ticks: u64,
+    pub stars: Stars,
+}
+
+/// `{"Rle": [["Sand", 120], ["Air", 380], …]}` — row-major from y=0 (bottom).
+/// Adjacent same-type cells are merged into one run by the generator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Terrain {
+    Rle(Vec<(String, u64)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Zone {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Externally tagged goal variants: `{"ZoneFill": {"zone": …, …}}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Goal {
+    ZoneFill {
+        zone: String,
+        element: String,
+        need: u32,
+    },
+    KeepAlive {
+        protect: String,
+        min_count: u32,
+        until_tick: u64,
+    },
+    EraseAll {
+        element: String,
+    },
+    Contain {
+        element: String,
+        zone: String,
+        until_tick: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaletteEntry {
+    pub element: String,
+    pub quota: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stars {
+    pub one: u64,
+    pub two: u64,
+    pub three: u64,
+}
+
+impl PaletteEntry {
+    pub fn new(element: &str, quota: u32) -> Self {
+        PaletteEntry {
+            element: element.to_string(),
+            quota,
+        }
+    }
+}
+
+/// Map a schema element name to the engine particle type.
+pub fn element_from_name(name: &str) -> Option<ParticalType> {
+    match name {
+        "Air" => Some(ParticalType::Air),
+        "Sand" => Some(ParticalType::Sand),
+        "Rock" => Some(ParticalType::Rock),
+        "Water" => Some(ParticalType::Water),
+        "Wood" => Some(ParticalType::Wood),
+        "Fire" => Some(ParticalType::Fire),
+        "Smoke" => Some(ParticalType::Smoke),
+        _ => None,
+    }
+}
+
+/// Map an engine particle type back to its schema name.
+pub fn element_name(t: &ParticalType) -> &'static str {
+    match t {
+        ParticalType::Air => "Air",
+        ParticalType::Sand => "Sand",
+        ParticalType::Rock => "Rock",
+        ParticalType::Water => "Water",
+        ParticalType::Wood => "Wood",
+        ParticalType::Fire => "Fire",
+        ParticalType::Smoke => "Smoke",
+    }
+}
+
+/// Decode the RLE terrain into a flat grid indexed `x + y * width` (y up,
+/// row-major from y=0). Errors if runs do not cover exactly `size.0 * size.1`
+/// cells or name an unknown element.
+pub fn decode_rle(level: &LevelFile) -> Result<Vec<ParticalType>, String> {
+    let w = level.size[0] as usize;
+    let h = level.size[1] as usize;
+    let total = w * h;
+    let runs = match &level.terrain {
+        Terrain::Rle(r) => r,
+    };
+    let sum: u64 = runs.iter().map(|(_, c)| *c).sum();
+    if sum as usize != total {
+        return Err(format!(
+            "RLE runs cover {} cells but size {}x{} needs {}",
+            sum, w, h, total
+        ));
+    }
+    let mut cells = vec![ParticalType::Air; total];
+    let mut i = 0usize;
+    for (name, count) in runs {
+        let t = element_from_name(name)
+            .ok_or_else(|| format!("unknown terrain element '{}'", name))?;
+        for _ in 0..*count {
+            if i >= total {
+                return Err(format!(
+                    "RLE run of {} '{}' overruns the {}-cell grid",
+                    count, name, total
+                ));
+            }
+            cells[i] = t.clone();
+            i += 1;
+        }
+    }
+    Ok(cells)
+}
+
+/// Encode a flat grid (row-major, y up) into merged `[name, count]` RLE runs.
+pub fn encode_rle_runs(cells: &[ParticalType]) -> Vec<(String, u64)> {
+    let mut runs: Vec<(String, u64)> = Vec::new();
+    for c in cells {
+        let name = element_name(c).to_string();
+        if let Some((last, count)) = runs.last_mut() {
+            if *last == name {
+                *count += 1;
+                continue;
+            }
+        }
+        runs.push((name, 1));
+    }
+    runs
+}
+
+#[derive(Debug, Default)]
+pub struct ValidationReport {
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl ValidationReport {
+    pub fn ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Validate a level file against the schema by construction: run coverage,
+/// element names, zone/goal/palette cross-references, star ordering.
+pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
+    let mut r = ValidationReport::default();
+    let err = |r: &mut ValidationReport, m: String| r.errors.push(format!("{}: {}", source, m));
+    let warn = |r: &mut ValidationReport, m: String| r.warnings.push(format!("{}: {}", source, m));
+
+    if level.name.trim().is_empty() {
+        err(&mut r, "name is empty".into());
+    }
+    if level.chapter < 1 {
+        err(&mut r, "chapter must be >= 1".into());
+    }
+    let (w, h) = (level.size[0], level.size[1]);
+    if w == 0 || h == 0 {
+        err(&mut r, "size components must be > 0".into());
+        return r;
+    }
+    if w > 500 || h > 250 {
+        warn(
+            &mut r,
+            format!("size {}x{} exceeds the 500x250 chapter-1 viewport", w, h),
+        );
+    }
+
+    // Terrain coverage + element names.
+    match &level.terrain {
+        Terrain::Rle(runs) => {
+            if runs.is_empty() {
+                err(&mut r, "terrain has no runs".into());
+            }
+            let sum: u64 = runs.iter().map(|(_, c)| *c).sum();
+            if sum as usize != (w as usize) * (h as usize) {
+                err(
+                    &mut r,
+                    format!(
+                        "RLE runs cover {} cells, size needs {}",
+                        sum,
+                        (w as usize) * (h as usize)
+                    ),
+                );
+            }
+            for (i, (name, count)) in runs.iter().enumerate() {
+                if element_from_name(name).is_none() {
+                    err(&mut r, format!("run {}: unknown element '{}'", i, name));
+                }
+                if *count == 0 {
+                    err(&mut r, format!("run {}: zero-length run", i));
+                }
+            }
+        }
+    }
+
+    // Zones: unique ids, positive extents, inside the world.
+    let mut zone_ids: Vec<&str> = Vec::new();
+    for z in &level.zones {
+        if z.id.is_empty() {
+            err(&mut r, "zone with empty id".into());
+        }
+        if zone_ids.contains(&z.id.as_str()) {
+            err(&mut r, format!("duplicate zone id '{}'", z.id));
+        }
+        zone_ids.push(&z.id);
+        if z.w <= 0 || z.h <= 0 {
+            err(&mut r, format!("zone '{}': w/h must be > 0", z.id));
+        }
+        if z.x < 0 || z.y < 0 || z.x + z.w > w as i32 || z.y + z.h > h as i32 {
+            err(
+                &mut r,
+                format!(
+                    "zone '{}': rect ({},{},{}x{}) outside world {}x{}",
+                    z.id, z.x, z.y, z.w, z.h, w, h
+                ),
+            );
+        }
+    }
+
+    // Goal cross-references.
+    match &level.goal {
+        Goal::ZoneFill {
+            zone,
+            element,
+            need,
+        } => {
+            if !zone_ids.contains(&zone.as_str()) {
+                err(&mut r, format!("goal ZoneFill references unknown zone '{}'", zone));
+            }
+            if element_from_name(element).is_none() {
+                err(&mut r, format!("goal ZoneFill: unknown element '{}'", element));
+            }
+            if *need == 0 {
+                err(&mut r, "goal ZoneFill: need must be > 0".into());
+            }
+        }
+        Goal::KeepAlive {
+            protect,
+            min_count,
+            until_tick,
+        } => {
+            if element_from_name(protect).is_none() {
+                err(&mut r, format!("goal KeepAlive: unknown element '{}'", protect));
+            }
+            if *min_count == 0 {
+                err(&mut r, "goal KeepAlive: min_count must be > 0".into());
+            }
+            if *until_tick == 0 {
+                err(&mut r, "goal KeepAlive: until_tick must be > 0".into());
+            }
+        }
+        Goal::EraseAll { element } => {
+            if element_from_name(element).is_none() {
+                err(&mut r, format!("goal EraseAll: unknown element '{}'", element));
+            }
+        }
+        Goal::Contain {
+            element,
+            zone,
+            until_tick,
+        } => {
+            if element_from_name(element).is_none() {
+                err(&mut r, format!("goal Contain: unknown element '{}'", element));
+            }
+            if !zone_ids.contains(&zone.as_str()) {
+                err(&mut r, format!("goal Contain references unknown zone '{}'", zone));
+            }
+            if *until_tick == 0 {
+                err(&mut r, "goal Contain: until_tick must be > 0".into());
+            }
+        }
+    }
+
+    // Palette: known elements, no duplicates, sane quotas.
+    let mut palette_elements: Vec<&str> = Vec::new();
+    for p in &level.palette {
+        if element_from_name(&p.element).is_none() {
+            err(&mut r, format!("palette: unknown element '{}'", p.element));
+        }
+        if palette_elements.contains(&p.element.as_str()) {
+            err(&mut r, format!("palette: duplicate element '{}'", p.element));
+        }
+        palette_elements.push(&p.element);
+        if p.quota == 0 {
+            warn(&mut r, format!("palette: '{}' quota 0 (element disabled)", p.element));
+        }
+    }
+
+    // Stars: strictly descending thresholds, three-star at/below par.
+    if !(level.stars.one > level.stars.two && level.stars.two > level.stars.three) {
+        err(
+            &mut r,
+            format!(
+                "stars must satisfy one > two > three (got {} / {} / {})",
+                level.stars.one, level.stars.two, level.stars.three
+            ),
+        );
+    }
+    if level.stars.three > level.par_ticks {
+        warn(
+            &mut r,
+            format!(
+                "three-star threshold {} is above par {}",
+                level.stars.three, level.par_ticks
+            ),
+        );
+    }
+    if level.par_ticks == 0 {
+        err(&mut r, "par_ticks must be > 0".into());
+    }
+
+    r
+}
