@@ -496,6 +496,7 @@ pub fn main() {
     // checks and screenshot capture without driving the UI.
     //   POWDER_SMOKE_LEVEL=<n>   start directly in campaign level <n>
     //   POWDER_SMOKE_SANDBOX=1   start directly in sandbox mode
+    //   POWDER_SMOKE_LEVELSELECT=1  start directly in the level-select screen
     if let Ok(n) = std::env::var("POWDER_SMOKE_LEVEL") {
         if let Ok(idx) = n.parse::<usize>() {
             if idx < levels.len() {
@@ -518,6 +519,8 @@ pub fn main() {
         }
     } else if std::env::var_os("POWDER_SMOKE_SANDBOX").is_some() {
         mode = Mode::Sandbox;
+    } else if std::env::var_os("POWDER_SMOKE_LEVELSELECT").is_some() {
+        mode = Mode::LevelSelect;
     }
 
     // Fixed-timestep pacing: real elapsed time accumulates into sim ticks.
