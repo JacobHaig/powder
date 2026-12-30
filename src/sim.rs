@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rand::RngExt;
 use rayon::prelude::*;
 
-use crate::chunk::{Chunk, CHUNK_SIZE};
+use crate::chunk::{cell_index, Chunk, ACTIVE_WORDS, CHUNK_SIZE};
 use crate::map::{Partical, ParticalType};
 use crate::world::World;
 
@@ -162,10 +162,18 @@ impl<'a> ChunkCtx<'a> {
         // clones and no outgoing bookkeeping. This is the common case for
         // within-chunk moves on the hot path.
         if c1 == self.coord && c2 == self.coord {
-            let i1 = lx1 as usize + ly1 as usize * CHUNK_SIZE;
-            let i2 = lx2 as usize + ly2 as usize * CHUNK_SIZE;
+            let i1 = cell_index(lx1 as usize, ly1 as usize);
+            let i2 = cell_index(lx2 as usize, ly2 as usize);
             if i1 < self.chunk.cells.len() && i2 < self.chunk.cells.len() {
+                // A swap exchanges contents, so each cell's active bit may flip.
+                // Read both activities first, swap, then fix up the bits.
+                let a1 = self.chunk.cells[i1].partical_type.is_active();
+                let a2 = self.chunk.cells[i2].partical_type.is_active();
                 self.chunk.cells.swap(i1, i2);
+                if a1 != a2 {
+                    self.chunk.set_active_bit(i1, a2);
+                    self.chunk.set_active_bit(i2, a1);
+                }
                 return Some(());
             }
             return None;
@@ -356,8 +364,9 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 /// particle expired this tick (its cell was turned into Air).
 ///
 /// The particle is always in the chunk we own (the simulators only run on
-/// own-chunk cells), so expiry decrements that chunk's `active_count` — this
-/// is what lets a chunk whose last fire/smoke died become skip-able.
+/// own-chunk cells), so expiry clears that cell's bit in the chunk's active
+/// bitmap — this is what lets a chunk whose last fire/smoke died become
+/// skip-able.
 fn decay_lifetime(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> bool {
     let (coord, lx, ly) = ChunkCtx::chunk_of(wx, wy);
     debug_assert_eq!(coord, ctx.coord);
@@ -372,8 +381,8 @@ fn decay_lifetime(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> bool {
         }
     };
     if died {
-        ctx.chunk.cells[idx] = Partical::new(ParticalType::Air);
-        ctx.chunk.active_count = ctx.chunk.active_count.saturating_sub(1);
+        // set_cell keeps the active bitmap in sync (Fire/Smoke -> Air clears the bit).
+        ctx.chunk.set_cell(idx, Partical::new(ParticalType::Air));
     }
     died
 }
@@ -482,26 +491,44 @@ fn simulate_chunk(
         outgoing_view: HashMap::new(),
     };
 
-    for ly in 0..CHUNK_SIZE {
-        for lx in 0..CHUNK_SIZE {
-            let wx = coord.0 * CHUNK_SIZE as i32 + lx as i32;
-            let wy = coord.1 * CHUNK_SIZE as i32 + ly as i32;
+    // Visit only the active cells (the set bits of the bitmap) in index order,
+    // instead of all CHUNK_SIZE*CHUNK_SIZE cells. `remaining` holds the bits of
+    // the current word not yet processed. Simulation can set new bits (a particle
+    // moving onto a formerly inert cell), so after each simulation we merge in the
+    // newly-set bits *above* the current position; bits below it have already been
+    // passed and are deliberately not revisited. That reproduces the old full-cell
+    // sweep exactly: a particle that lands on an already-passed cell is not
+    // re-simulated this tick, and one that lands on a not-yet-reached cell is.
+    let base_x = coord.0 * CHUNK_SIZE as i32;
+    let base_y = coord.1 * CHUNK_SIZE as i32;
 
-            let idx = lx + ly * CHUNK_SIZE;
-            let ptype = ctx.chunk.cells[idx].partical_type.clone();
-            let is_updated = ctx.chunk.cells[idx].is_updated;
+    for word in 0..ACTIVE_WORDS {
+        let mut remaining = ctx.chunk.active[word];
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros() as usize;
+            let idx = word * 64 + bit;
+            remaining &= remaining - 1; // retire this bit
 
-            if is_updated {
+            if ctx.chunk.cells[idx].is_updated {
                 continue;
             }
             ctx.chunk.cells[idx].is_updated = true;
 
+            let wx = base_x + (idx % CHUNK_SIZE) as i32;
+            let wy = base_y + (idx / CHUNK_SIZE) as i32;
+
+            let ptype = ctx.chunk.cells[idx].partical_type.clone();
             match ptype {
                 ParticalType::Air | ParticalType::Rock | ParticalType::Wood => {}
                 ParticalType::Sand => simulate_sand(&mut ctx, wx, wy),
                 ParticalType::Water => simulate_water(&mut ctx, wx, wy),
                 ParticalType::Fire => simulate_fire(&mut ctx, wx, wy),
                 ParticalType::Smoke => simulate_smoke(&mut ctx, wx, wy),
+            }
+
+            // Pick up bits set above the current position during the simulation.
+            if bit < 63 {
+                remaining |= ctx.chunk.active[word] & (!0u64 << (bit + 1));
             }
         }
     }
@@ -514,12 +541,12 @@ fn simulate_chunk(
 // ---------------------------------------------------------------------------
 
 pub fn update(world: &mut World) {
-    // Coordinates of chunks whose `is_updated` flags may have been set this tick:
-    // those that actually simulated, plus those that received a cross-chunk
-    // incoming particle carrying `is_updated = true`. Only these need the
-    // end-of-tick reset; every other chunk never had a flag set, so skipping
-    // them is what makes large empty regions nearly free to tick.
-    let mut touched: HashSet<(i32, i32)> = HashSet::new();
+    // Chunks whose `is_updated` flags may have been set this tick set their
+    // `touched` flag: those that actually simulated, plus those that received a
+    // cross-chunk incoming particle carrying `is_updated = true`. Only touched
+    // chunks are visited by the end-of-tick reset, so empty regions never pay for
+    // a reset sweep. Marking is a single bool store per chunk, so the bookkeeping
+    // stays O(1) even when thousands of particles cross chunk boundaries.
 
     for pass in 0..4u8 {
         let pass_col = (pass & 1) as i32;
@@ -541,33 +568,28 @@ pub fn update(world: &mut World) {
         }
 
         // Parallel: each pass chunk simulates independently, reads idle chunks.
-        // Inert chunks are skipped inside simulate_chunk; we record which chunks
-        // really simulated so the reset below can skip the rest.
-        let results: Vec<((i32, i32), Vec<((i32, i32), u16, u16, Partical)>, bool)> = pass_vec
+        // Inert chunks are skipped inside simulate_chunk; chunks that really
+        // simulate set their `touched` flag so the reset below visits them.
+        let results: Vec<((i32, i32), Vec<((i32, i32), u16, u16, Partical)>)> = pass_vec
             .par_iter_mut()
             .map(|(coord, chunk)| {
-                let simulated = chunk.has_active();
-                let outgoing = if simulated {
+                let outgoing = if chunk.has_active() {
+                    chunk.touched = true;
                     simulate_chunk(chunk, *coord, &others)
                 } else {
                     Vec::new()
                 };
-                (*coord, outgoing, simulated)
+                (*coord, outgoing)
             })
             .collect();
 
-        // Merge pass chunks back into others, remembering the simulated coords.
+        // Merge pass chunks back into others.
         for (coord, chunk) in pass_vec {
             others.insert(coord, chunk);
         }
-        for (coord, _, simulated) in results.iter() {
-            if *simulated {
-                touched.insert(*coord);
-            }
-        }
 
         // Apply cross-chunk moves. Only write to Air cells to avoid particle duplication.
-        for (target, lx, ly, p) in results.into_iter().flat_map(|(_, outgoing, _)| outgoing) {
+        for (target, lx, ly, p) in results.into_iter().flat_map(|(_, outgoing)| outgoing) {
             if let Some(chunk) = others.get_mut(&target) {
                 let is_air = chunk
                     .get_at(lx, ly)
@@ -575,9 +597,10 @@ pub fn update(world: &mut World) {
                     .unwrap_or(false);
                 if is_air {
                     // An incoming particle that was already simulated carries
-                    // is_updated = true; its new cell must be reset at end of tick.
+                    // is_updated = true; its new cell must be reset at end of tick,
+                    // so mark the target chunk even if it did not simulate itself.
                     if p.is_updated {
-                        touched.insert(target);
+                        chunk.touched = true;
                     }
                     chunk.incoming.push((lx, ly, p));
                 }
@@ -586,14 +609,20 @@ pub fn update(world: &mut World) {
 
         for chunk in others.values_mut() {
             for (lx, ly, p) in chunk.incoming.drain(..) {
-                let idx = lx as usize + ly as usize * CHUNK_SIZE;
+                // Keep the active bitmap in sync for arriving particles. We touch
+                // `cells` and `active` directly (disjoint from the `incoming` borrow
+                // held by `drain`) instead of calling `set_cell`.
+                let idx = cell_index(lx as usize, ly as usize);
                 let was_active = chunk.cells[idx].partical_type.is_active();
                 let now_active = p.partical_type.is_active();
                 chunk.cells[idx] = p;
-                if now_active && !was_active {
-                    chunk.active_count += 1;
-                } else if was_active && !now_active {
-                    chunk.active_count = chunk.active_count.saturating_sub(1);
+                if now_active != was_active {
+                    let (word, bit) = (idx / 64, idx % 64);
+                    if now_active {
+                        chunk.active[word] |= 1u64 << bit;
+                    } else {
+                        chunk.active[word] &= !(1u64 << bit);
+                    }
                 }
             }
         }
@@ -602,11 +631,12 @@ pub fn update(world: &mut World) {
     }
 
     // Reset is_updated flags for the next tick — only for chunks we touched.
-    for coord in touched {
-        if let Some(chunk) = world.chunks.get_mut(&coord) {
+    for chunk in world.chunks.values_mut() {
+        if chunk.touched {
             for p in chunk.cells.iter_mut() {
                 p.is_updated = false;
             }
+            chunk.touched = false;
         }
     }
 }
@@ -731,6 +761,191 @@ fn line_test_left_down() {
     let test = line(0, -1, -5, -3);
     let exp = vec![(0, -1), (-1, -1), (-2, -2), (-3, -2), (-4, -3), (-5, -3)];
     assert_eq!(test, exp);
+}
+
+// ---------------------------------------------------------------------------
+// Correctness tests for the dirty-chunk / active-count machinery
+// ---------------------------------------------------------------------------
+
+/// Total count of `Sand` + `Water` cells anywhere in the world. These types never
+/// expire, so the count is a conservation invariant under simulation.
+fn count_sand_water(world: &World) -> usize {
+    world
+        .chunks
+        .values()
+        .flat_map(|c| c.cells.iter())
+        .filter(|p| {
+            p.partical_type == ParticalType::Sand || p.partical_type == ParticalType::Water
+        })
+        .count()
+}
+
+/// The incremental active bitmap must always match a full recount of the grid.
+/// Catches any write site that forgets to update the bitmap (which would make
+/// the dirty-chunk skip freeze particles or strand active cells).
+#[test]
+fn active_bitmap_stays_in_sync_with_grid() {
+    let mut world = World::new();
+    let mut rng = BenchRng::new(0xC0FFEE);
+
+    for cx in 0..6i32 {
+        for cy in 0..6i32 {
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+            let bx = cx * CHUNK_SIZE as i32;
+            let by = cy * CHUNK_SIZE as i32;
+            for ly in 0..8u16 {
+                for lx in 0..CHUNK_SIZE as u16 {
+                    let t = if ly < 4 {
+                        ParticalType::Sand
+                    } else {
+                        ParticalType::Water
+                    };
+                    world.set_at(bx + lx as i32, by + ly as i32, Partical::new(t));
+                }
+            }
+            for _ in 0..20 {
+                let lx = rng.range(0, 31) as i32;
+                let ly = rng.range(8, 31) as i32;
+                let t = if rng.bool() {
+                    ParticalType::Fire
+                } else {
+                    ParticalType::Smoke
+                };
+                let mut p = Partical::new(t);
+                p.lifetime = 50;
+                world.set_at(bx + lx, by + ly, p);
+            }
+        }
+    }
+
+    for tick in 0..30 {
+        update(&mut world);
+        for (coord, chunk) in &world.chunks {
+            let mut expected = [0u64; ACTIVE_WORDS];
+            for (idx, p) in chunk.cells.iter().enumerate() {
+                if p.partical_type.is_active() {
+                    expected[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+            assert_eq!(
+                chunk.active, expected,
+                "chunk {:?} active bitmap out of sync at tick {}",
+                coord, tick
+            );
+        }
+    }
+}
+
+/// Sand and water never expire, so churning them across chunk boundaries for many
+/// ticks must not duplicate or lose them.
+#[test]
+fn sand_and_water_conserved_across_chunk_boundaries() {
+    let mut world = World::new();
+
+    for cx in 0..5i32 {
+        for cy in 0..5i32 {
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+            let bx = cx * CHUNK_SIZE as i32;
+            let by = cy * CHUNK_SIZE as i32;
+            // Sand pillars straddling the chunk's vertical middle.
+            for lx in 14..18u16 {
+                for ly in 0..CHUNK_SIZE as u16 {
+                    world.set_at(
+                        bx + lx as i32,
+                        by + ly as i32,
+                        Partical::new(ParticalType::Sand),
+                    );
+                }
+            }
+            // Water pools near the top of each chunk.
+            for lx in 0..CHUNK_SIZE as u16 {
+                for ly in 24..30u16 {
+                    world.set_at(
+                        bx + lx as i32,
+                        by + ly as i32,
+                        Partical::new(ParticalType::Water),
+                    );
+                }
+            }
+        }
+    }
+
+    let initial = count_sand_water(&world);
+    assert!(initial > 1000, "expected a busy world, got {}", initial);
+
+    for _ in 0..40 {
+        update(&mut world);
+    }
+
+    let final_count = count_sand_water(&world);
+    assert_eq!(
+        initial, final_count,
+        "sand+water count changed across boundary churn: {} -> {}",
+        initial, final_count
+    );
+}
+
+/// Positions of every Sand cell in the world.
+fn sand_positions(world: &World) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    for (coord, chunk) in &world.chunks {
+        for ly in 0..CHUNK_SIZE {
+            for lx in 0..CHUNK_SIZE {
+                if chunk.cells[lx + ly * CHUNK_SIZE].partical_type == ParticalType::Sand {
+                    out.push((
+                        coord.0 * CHUNK_SIZE as i32 + lx as i32,
+                        coord.1 * CHUNK_SIZE as i32 + ly as i32,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A particle that crosses into an all-Air chunk (empty active bitmap, skipped by the
+/// dirty-chunk optimisation) must register as active on arrival and be simulated
+/// on subsequent ticks — it must not be stranded by the skip.
+#[test]
+fn particle_entering_empty_chunk_is_still_simulated() {
+    let mut world = World::new();
+    world.chunks.insert((0, 0), Chunk::new_empty());
+    world.chunks.insert((1, 0), Chunk::new_empty());
+
+    // Sand hugging the right edge of chunk (0,0) with rightward velocity so it
+    // crosses into the all-Air chunk (1,0).
+    let wx = CHUNK_SIZE as i32 - 1;
+    let wy = 20;
+    let mut sand = Partical::new(ParticalType::Sand);
+    sand.velocity.vx = 8.0;
+    world.set_at(wx, wy, sand);
+
+    assert!(!world.chunks[&(1, 0)].has_active());
+
+    // Tick 1: the sand crosses into (1,0), making that chunk active.
+    update(&mut world);
+    assert!(
+        world.chunks[&(1, 0)].has_active(),
+        "particle crossing into an empty chunk must mark it active"
+    );
+
+    let before = sand_positions(&world);
+    assert_eq!(before.len(), 1, "exactly one sand after the crossing");
+
+    // Further ticks: the sand now living in the formerly-empty chunk must keep
+    // being simulated (fall under gravity), proving the dirty-skip did not
+    // strand it.
+    for _ in 0..8 {
+        update(&mut world);
+    }
+
+    let after = sand_positions(&world);
+    assert_eq!(after.len(), 1, "exactly one sand survives (no loss/duplication)");
+    assert_ne!(
+        before[0], after[0],
+        "sand that entered an empty chunk must continue to be simulated (move), stuck at {:?}",
+        after[0]
+    );
 }
 
 // ---------------------------------------------------------------------------
