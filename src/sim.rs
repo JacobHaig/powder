@@ -1025,15 +1025,14 @@ impl BenchRng {
     }
 }
 
-/// Busy-world throughput: 208 chunks, ~52k particles (sand/water/fire/smoke).
-#[test]
-#[ignore]
-fn perf_bench_busy_world() {
-    use std::time::Instant;
-
+/// Builds the synthetic busy-world benchmark world: a 16×13 grid of chunks
+/// (208 total) carrying a sand floor, a water band, and scattered fire/smoke —
+/// roughly 52k particles. Returns the world and the particle count. Chunks are
+/// inserted directly (no disk access), so the world is fully deterministic.
+#[cfg(test)]
+fn build_busy_world() -> (World, usize) {
     const CHUNKS_X: i32 = 16;
-    const CHUNKS_Y: i32 = 13; // 208 chunks
-    const TICKS: u32 = 100;
+    const CHUNKS_Y: i32 = 13;
 
     let mut world = World::new();
     let mut rng = BenchRng::new(0x5EED);
@@ -1041,11 +1040,9 @@ fn perf_bench_busy_world() {
 
     for cx in 0..CHUNKS_X {
         for cy in 0..CHUNKS_Y {
-            // Insert directly: no disk access, fully deterministic.
             world.chunks.insert((cx, cy), Chunk::new_empty());
             let base_x = cx * CHUNK_SIZE as i32;
             let base_y = cy * CHUNK_SIZE as i32;
-            // Sand floor: bottom 4 rows.
             for ly in 0..4u16 {
                 for lx in 0..CHUNK_SIZE as u16 {
                     world.set_at(
@@ -1056,7 +1053,6 @@ fn perf_bench_busy_world() {
                     particle_count += 1;
                 }
             }
-            // Water band: rows 4..6.
             for ly in 4..6u16 {
                 for lx in 0..CHUNK_SIZE as u16 {
                     world.set_at(
@@ -1067,7 +1063,6 @@ fn perf_bench_busy_world() {
                     particle_count += 1;
                 }
             }
-            // Scattered fire/smoke with long lifetimes so the mix stays put.
             for _ in 0..60 {
                 let lx = rng.range(0, 31) as i32;
                 let ly = rng.range(6, 31) as i32;
@@ -1083,6 +1078,112 @@ fn perf_bench_busy_world() {
             }
         }
     }
+    (world, particle_count)
+}
+
+/// Baseline replica of the pre-optimisation engine tick, used only by the
+/// baseline benchmark for a same-machine, same-profile before/after figure.
+///
+/// It reproduces the original *structure*: a 4-pass checkerboard that scans
+/// **all** cells of every chunk (no active-bitmap iteration), has **no**
+/// dirty-chunk skip, and finishes with a **full** `is_updated` reset sweep over
+/// every chunk. It deliberately reuses the current per-type simulators, so the
+/// comparison isolates the structural changes (dirty skip, active-cell
+/// iteration, touched-only reset) rather than the per-particle micro-optimisations.
+#[cfg(test)]
+fn baseline_simulate_chunk(
+    chunk: &mut Chunk,
+    coord: (i32, i32),
+    others: &HashMap<(i32, i32), Chunk>,
+) -> Vec<((i32, i32), u16, u16, Partical)> {
+    let mut ctx = ChunkCtx {
+        chunk,
+        coord,
+        others,
+        outgoing: Vec::new(),
+        outgoing_view: HashMap::new(),
+    };
+    for ly in 0..CHUNK_SIZE {
+        for lx in 0..CHUNK_SIZE {
+            let wx = coord.0 * CHUNK_SIZE as i32 + lx as i32;
+            let wy = coord.1 * CHUNK_SIZE as i32 + ly as i32;
+            let idx = cell_index(lx, ly);
+            let ptype = ctx.chunk.cells[idx].partical_type.clone();
+            if ctx.chunk.cells[idx].is_updated {
+                continue;
+            }
+            ctx.chunk.cells[idx].is_updated = true;
+            match ptype {
+                ParticalType::Air | ParticalType::Rock | ParticalType::Wood => {}
+                ParticalType::Sand => simulate_sand(&mut ctx, wx, wy),
+                ParticalType::Water => simulate_water(&mut ctx, wx, wy),
+                ParticalType::Fire => simulate_fire(&mut ctx, wx, wy),
+                ParticalType::Smoke => simulate_smoke(&mut ctx, wx, wy),
+            }
+        }
+    }
+    ctx.outgoing
+}
+
+/// See [`baseline_simulate_chunk`]. The full pre-optimisation tick structure.
+#[cfg(test)]
+fn baseline_update(world: &mut World) {
+    for pass in 0..4u8 {
+        let pass_col = (pass & 1) as i32;
+        let pass_row = (pass >> 1) as i32;
+        let all_chunks = std::mem::take(&mut world.chunks);
+        let mut others: HashMap<(i32, i32), Chunk> = HashMap::new();
+        let mut pass_vec: Vec<((i32, i32), Chunk)> = Vec::new();
+        for (coord, chunk) in all_chunks {
+            if coord.0.rem_euclid(2) == pass_col && coord.1.rem_euclid(2) == pass_row {
+                pass_vec.push((coord, chunk));
+            } else {
+                others.insert(coord, chunk);
+            }
+        }
+        let all_outgoing: Vec<Vec<((i32, i32), u16, u16, Partical)>> = pass_vec
+            .par_iter_mut()
+            .map(|(coord, chunk)| baseline_simulate_chunk(chunk, *coord, &others))
+            .collect();
+        for (coord, chunk) in pass_vec {
+            others.insert(coord, chunk);
+        }
+        for (target, lx, ly, p) in all_outgoing.into_iter().flatten() {
+            if let Some(chunk) = others.get_mut(&target) {
+                let is_air = chunk
+                    .get_at(lx, ly)
+                    .map(|c| c.partical_type == ParticalType::Air)
+                    .unwrap_or(false);
+                if is_air {
+                    chunk.incoming.push((lx, ly, p));
+                }
+            }
+        }
+        for chunk in others.values_mut() {
+            for (lx, ly, p) in chunk.incoming.drain(..) {
+                chunk.cells[cell_index(lx as usize, ly as usize)] = p;
+            }
+        }
+        world.chunks = others;
+    }
+    for chunk in world.chunks.values_mut() {
+        for p in chunk.cells.iter_mut() {
+            p.is_updated = false;
+        }
+    }
+}
+
+/// Busy-world throughput: 208 chunks, ~52k particles (sand/water/fire/smoke).
+#[test]
+#[ignore]
+fn perf_bench_busy_world() {
+    use std::time::Instant;
+
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13; // 208 chunks
+    const TICKS: u32 = 100;
+
+    let (mut world, particle_count) = build_busy_world();
 
     eprintln!(
         "perf_bench_busy_world: {} chunks, {} particles",
@@ -1164,5 +1265,42 @@ fn perf_bench_empty_world() {
         ms_per_tick < 2.0,
         "empty-world tick regressed past the coarse guard: {:.3} ms/tick",
         ms_per_tick
+    );
+}
+
+/// Baseline busy-world throughput: the *same* world as `perf_bench_busy_world`,
+/// but ticked with the pre-optimisation `baseline_update` (full-cell scan, no
+/// dirty-chunk skip, full reset sweep). Run it alongside `perf_bench_busy_world`
+/// for a clean same-machine, same-profile before/after figure that isolates the
+/// structural optimisations.
+#[test]
+#[ignore]
+fn perf_bench_busy_baseline() {
+    use std::time::Instant;
+
+    const TICKS: u32 = 100;
+
+    let (mut world, particle_count) = build_busy_world();
+    eprintln!(
+        "perf_bench_busy_baseline: {} particles (pre-optimisation structure)",
+        particle_count
+    );
+
+    for _ in 0..5 {
+        baseline_update(&mut world);
+    }
+
+    let start = Instant::now();
+    for _ in 0..TICKS {
+        baseline_update(&mut world);
+    }
+    let elapsed = start.elapsed();
+
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
+    eprintln!(
+        "perf_bench_busy_baseline: {:.3} ms/tick over {} ticks ({:.2?} total)",
+        ms_per_tick,
+        TICKS,
+        elapsed
     );
 }
