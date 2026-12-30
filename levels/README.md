@@ -111,14 +111,17 @@ ordering (`one > two > three`, three-star ≤ par). Exit code 1 on any error.
 ./target/release/levelgen playtest              # all four levels
 ./target/release/levelgen playtest --level 3    # one level
 ./target/release/levelgen playtest --pyre-spec  # L3 spec-lattice baseline (see below)
+./target/release/levelgen playtest --dam-sweep  # sweep L4 conduit-mouth heights (tuning aid)
 ```
 
-Each level is rebuilt through the real engine (`World::with_seed(level.seed)`
-+ fresh in-memory chunks — never the on-disk `world/chunks/` state) and driven
-by scripted paints via `World::spawn_at` + `sim::update`. No SDL, no window.
-Because the world is seeded and every paint goes through the world's spawn
-stream, scenarios are **reproducible**: same level + same script ⇒ same
-result.
+Each level is loaded through the engine's own `powder::game::levels::load_level`
+and applied with `apply_level` (reseeds from `level.seed`, fresh in-memory
+chunks — never the on-disk `world/chunks/` state); win/lose is judged by the
+engine's `GoalEvaluator`, and scripted paints go through `World::spawn_at` +
+`sim::update`. No SDL, no window. Because the world is seeded and every paint
+goes through the world's spawn stream, scenarios are **reproducible**: same
+level + same script ⇒ same result (verified: consecutive runs produce
+identical output).
 
 Properties checked (see `tools/levelgen/src/playtest.rs`):
 
@@ -173,39 +176,65 @@ why:
   wood shell blocks it — so the level would be unwinnable even with the
   extinguish rule. Columns start at y 8 and the fire sits at y 7 directly
   beneath each base: still "at the base of the column", side-exposed so water
-  poured on the floor reaches it. Each threatened column also gets a **three-
-  cell fire line** across its base: a single fire has only a ~87 % chance to
-  catch the column within its 100–300 tick lifetime (2 %/tick spread), making
-  the lose condition probabilistic; a full base line makes it near-certain.
-- **L3 Pyre — lattice compacted to the spread rate.** The brief's lattice
+  painted beside it works. Each threatened column also gets a **three-cell
+  fire line** across its base: a single fire has only a ~87 % chance to catch
+  the column within its 100–300 tick lifetime (2 %/tick spread), making the
+  lose condition probabilistic; a full base line makes it near-certain.
+  Firefighting note (engine quirk found while tuning): water poured *in
+  isolation* freezes on a flat floor — a water cell with |vx|=1 gets a
+  diagonal destination the floor blocks, so it never flows; water only
+  spreads when crowded (|vx| ≥ 2 accumulates via the side-occupied arms).
+  Painting water *adjacent* to a fire still works perfectly (the extinguish
+  rule checks adjacency on the fire's own simulate tick), which is what the
+  playtest script and any player do: paint the fire line's flanks first, then
+  the cells the snuffed fires leave behind (adjacent to the centre fires).
+- **L3 Pyre — five compact pyre stacks, not a lattice.** The brief's lattice
   (beams x 40–360, posts every 80 cells, ~2200 wood cells on 320-cell beams)
-  cannot erase within par: fire spreads at 2 %/tick per wood neighbour, so a
-  burning frontier advances ~1 cell per 25–50 ticks along a beam — the brief's
-  geometry needs several thousand ticks. `levelgen playtest --pyre-spec`
-  reproduces the baseline (numbers below). The shipped lattice keeps the same
-  structure — three width-2 beams, vertical posts, base pile — at a scale the
-  chain reaches: beams x 170–330, posts every 20 cells, so every beam segment
-  is ≤ 20 cells and five fires on posts/pile cover everything within par.
-- **L4 The Dam — the lake wall got a breach.** The brief's lake is sealed by
-  full rock walls (x 20, x 150 up to y 44) with the water surface at y 40 —
-  nothing can leak, so `Contain` is won with zero action. The right wall now
-  carries a breach (open cells y 26–39) near the water line: the lake drains
-  through it onto the sand slope and creeps toward the protected zone; the
-  player spends the wood/rock quota on a dam wall before the water arrives.
-- **L1 First Rain** — shipped as briefed (see playtest numbers below for the
-  outlet-fill margin).
+  cannot erase at all: fire spreads at 2 %/tick per wood neighbour, single-file
+  wood chains advance ~1 cell per 25–50 ticks, and chains *stall* whenever a
+  fire expires before igniting the next cell. `levelgen playtest --pyre-spec`
+  reproduces the baseline: **1592 of 2201 cells still standing after 6000
+  ticks** — the burn flatlines at ~t1400. An intermediate compacted lattice
+  (beams x 170–330, posts every 20) also failed (465/1309 stranded after 2000
+  ticks). Single-file chains are unreliable in this engine, so the shipped
+  level is **five solid pyre stacks** (11×6 wood blocks at x centres
+  90/170/250/330/410, y 4–9): dense 2D spread burns each stack reliably from
+  its centre fire within par, and the five-fire quota still poses the coverage
+  puzzle — every stack needs a fire, misplace one and `EraseAll` fails.
+- **L4 The Dam — a rock conduit, not a slope-side dam.** The brief's lake is
+  sealed by full rock walls (x 20, x 150 up to y 44) with the water surface at
+  y 40 — nothing can leak, so `Contain` is won with zero action. Adding a
+  breach did not produce a "slow leak": a full lake (4773 cells, surface y 40)
+  floods any open terrain at ~4–7 cells/tick regardless of breach size or
+  position (`levelgen playtest --dam-sweep` measured 35–67 ticks to the zone
+  across ten breach geometries — no human reaction window), and any enclosure
+  tall enough to hold the lake back would never overflow. The shipped design
+  keeps the brief's lake/walls/zone and replaces the open slope with an
+  **enclosed rock conduit**: the lake drains through a mouth (y 4–28) in the
+  right wall into a tunnel (x 151–399, interior y 4–28, rock roof y 29–31).
+  The tunnel fills (~700 ticks), then overflows at x 400 onto the sand runout
+  into the protected zone. The player plugs the mouth (25 of the 30 rock
+  quota) or walls the tunnel before it fills; a partial plug leaks — water
+  pressure finds gaps. Mouth height is the tuning knob (sweep: y4-20 → zone at
+  785, y4-28 → 712, y4-32 → 667; smaller mouths never overflow within 800);
+  shipped at y 4–28 for an 88-tick losability margin and a ~7 s reaction
+  window.
+- **L1 First Rain** — shipped as briefed. Margin: the scripted pour peaks at
+  49/60 water in the outlet (need 40); the engine's `ZoneFill` wins at tick 66
+  (par 300), settled by tick 229.
 
 ## Playtest results (latest run)
 
-_Filled in from `levelgen playtest` after each tuning pass; update the table
-whenever a level's numbers change._
+From `levelgen playtest` (release build, engine A1–A3, seeded worlds —
+results are deterministic: consecutive runs produce identical output).
+Update this table whenever a level's numbers change.
 
 | Level | Scenario | Result | Key numbers |
 |---|---|---|---|
-| L1 | pour-into-basin | _pending first run_ | |
-| L2 | no-water (losable) | _pending_ | |
-| L2 | water-spent (winnable) | _pending_ | |
-| L3 | ignite-5-fires | _pending_ | |
-| L3 | spec-lattice baseline | _pending_ | |
-| L4 | no-dam (losable) | _pending_ | |
-| L4 | scripted-dam (winnable) | _pending_ | |
+| L1 | pour-into-basin | **PASS** | engine ZoneFill won tick 66 (par 300); settled tick 229; peak 49/60 water |
+| L2 | no-water (losable) | **PASS** | Lost tick 521 — wood 375 → 299 < 300 |
+| L2 | water-spent (winnable) | **PASS** | 16/25 water; Won tick 1000 — wood 375 → 375 (zero loss) |
+| L3 | ignite-5-fires | **PASS** | all 330 wood burned by tick 290 (par 800) |
+| L3 | spec-lattice baseline | report-only | 1592/2201 wood stranded after 6000 ticks — justifies the retune |
+| L4 | no-dam (losable) | **PASS** | Lost tick 712 — conduit overflow reached the zone (800 limit) |
+| L4 | scripted mouth plug (winnable) | **PASS** | Won tick 800 — water never entered the zone |
