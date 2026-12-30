@@ -1,6 +1,8 @@
 use powder::map::{self, Partical, ParticalType};
 use powder::{sim, world};
-use sdl2::pixels::Color;
+use sdl3::keyboard::Keycode;
+use sdl3::pixels::{Color, PixelFormat};
+use sdl3::render::TextureAccess;
 
 use std::time::Instant;
 
@@ -15,7 +17,7 @@ const TICK_SECS: f32 = 1.0 / 100.0;
 const MAX_TICKS_PER_FRAME: usize = 5;
 
 pub fn main() {
-    let sdl_context = sdl2::init().unwrap();
+    let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
 
     let window = video_subsystem
@@ -28,17 +30,19 @@ pub fn main() {
         .build()
         .unwrap();
 
-    let mut canvas = window.into_canvas().build().unwrap();
+    let mut canvas = window.into_canvas();
 
     canvas.set_draw_color(Color::RGB(0, 0, 0));
     canvas.clear();
     canvas.present();
 
     let texture_creator = canvas.texture_creator();
+    // XBGR8888: explicit 32-bit format, memory order R,G,B,X on little-endian —
+    // the same layout as SDL2's misleadingly-named "BGR888" (which was XBGR8888).
     let mut texture = texture_creator
         .create_texture(
-            sdl2::pixels::PixelFormatEnum::BGR888,
-            sdl2::render::TextureAccess::Streaming,
+            PixelFormat::XBGR8888,
+            TextureAccess::Streaming,
             map::GRID_WIDTH as u32,
             map::GRID_HEIGHT as u32,
         )
@@ -80,8 +84,8 @@ pub fn main() {
         }
 
         for key in &input.keys {
-            match key.to_string().as_str() {
-                "1" => {
+            match key {
+                Keycode::_1 => {
                     selected_type += 1;
                     if num_traits::FromPrimitive::from_u32(selected_type)
                         .map(|_: map::ParticalType| ())
@@ -90,10 +94,10 @@ pub fn main() {
                         selected_type = 0;
                     }
                 }
-                "Left" => world.camera.x -= 10.0,
-                "Right" => world.camera.x += 10.0,
-                "Up" => world.camera.y += 10.0,
-                "Down" => world.camera.y -= 10.0,
+                Keycode::Left => world.camera.x -= 10.0,
+                Keycode::Right => world.camera.x += 10.0,
+                Keycode::Up => world.camera.y += 10.0,
+                Keycode::Down => world.camera.y -= 10.0,
                 _ => {}
             }
         }

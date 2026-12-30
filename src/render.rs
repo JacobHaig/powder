@@ -1,7 +1,7 @@
 use powder::map;
 use powder::world::World;
-use sdl2::render::Canvas;
-use sdl2::video::Window;
+use sdl3::render::{Canvas, Texture};
+use sdl3::video::Window;
 
 const COLORS: usize = 4;
 
@@ -33,7 +33,7 @@ fn world_to_pixels(world: &World) -> Vec<u8> {
 
 pub fn draw_texture(
     canvas: &mut Canvas<Window>,
-    texture: &mut sdl2::render::Texture,
+    texture: &mut Texture<'_>,
     world: &World,
 ) {
     let pixels = world_to_pixels(world);
