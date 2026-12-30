@@ -230,14 +230,12 @@ fn scenario_grove_no_water(level: &LevelFile) -> Outcome {
                 wood_start, wood_end, until, min_count, traj.join(" ")
             ),
         }
-        } else {
+    } else {
         Outcome {
             status: Status::Fail,
             details: format!(
                 "no water: wood stayed {} ≥ {} — level is not losable [{}]",
-                wood_end,
-                min_count,
-                traj.join(" ")
+                wood_end, min_count, traj.join(" ")
             ),
         }
     }
@@ -305,19 +303,23 @@ fn scenario_grove_water(level: &LevelFile, extinguish_rule: bool) -> Outcome {
     }
 }
 
-/// L3: place the fire quota at the planned ignition points; every wood cell
-/// must burn away, and the report gives the tick it completes.
-fn scenario_pyre(fire_points: &[(i32, i32)], grid: &Grid, max_ticks: u64, par: u64) -> Outcome {
-    let mut world = build_world_from_grid(grid, 303);
-    let wood_start = count_type(&world, &ParticalType::Wood);
+/// L3 core: place fires at ignition points; every wood cell must burn away,
+/// and the report gives the tick it completes.
+fn erase_scenario(
+    world: &mut World,
+    fire_points: &[(i32, i32)],
+    max_ticks: u64,
+    par: u64,
+) -> Outcome {
+    let wood_start = count_type(world, &ParticalType::Wood);
     for (x, y) in fire_points {
         world.spawn_at(*x, *y, ParticalType::Fire);
     }
     let mut traj: Vec<String> = Vec::new();
     let mut burn_tick: Option<u64> = None;
     for tick in 0..=max_ticks {
-        update(&mut world);
-        let wood = count_type(&world, &ParticalType::Wood);
+        update(world);
+        let wood = count_type(world, &ParticalType::Wood);
         if tick % 200 == 0 {
             traj.push(format!("t{}:{}", tick, wood));
         }
@@ -351,6 +353,17 @@ fn scenario_pyre(fire_points: &[(i32, i32)], grid: &Grid, max_ticks: u64, par: u
             ),
         },
     }
+}
+
+/// L3 (shipped level): run the erase scenario against the level JSON itself.
+fn scenario_pyre(level: &LevelFile) -> Outcome {
+    let mut world = build_world_from_level(level);
+    erase_scenario(
+        &mut world,
+        &levels::PYRE_FIRE_POINTS,
+        2000,
+        level.par_ticks,
+    )
 }
 
 /// L4 lose condition: no dam — lake water draining through the breach must
@@ -469,9 +482,10 @@ pub fn run(args: &[String]) {
         println!("== L3 baseline: spec lattice (beams x 40–360, posts every 80) ==");
         let grid = levels::pyre_spec_grid();
         let wood = grid.count(&ParticalType::Wood);
-        let out = scenario_pyre(
+        let mut world = build_world_from_grid(&grid, 303);
+        let out = erase_scenario(
+            &mut world,
             &levels::PYRE_SPEC_FIRE_POINTS,
-            &grid,
             6000,
             u64::MAX, // report-only baseline: no par judgement
         );
@@ -523,15 +537,7 @@ pub fn run(args: &[String]) {
                     scenario_grove_water(&level, extinguish_rule),
                 ),
             ],
-            3 => vec![(
-                "ignite-5-fires",
-                scenario_pyre(
-                    &levels::PYRE_FIRE_POINTS,
-                    &levels::pyre_grid(),
-                    2000,
-                    level.par_ticks,
-                ),
-            )],
+            3 => vec![("ignite-5-fires", scenario_pyre(&level))],
             4 => vec![
                 ("no-dam (must be losable)", scenario_dam_no_dam(&level)),
                 ("scripted-dam (must be winnable)", scenario_dam_with_dam(&level)),
