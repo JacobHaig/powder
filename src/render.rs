@@ -1,8 +1,7 @@
+use powder::map;
+use powder::world::World;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
-
-use crate::map;
-use crate::world::World;
 
 const COLORS: usize = 4;
 

@@ -1,6 +1,5 @@
+use powder::map;
 use sdl2::{event::Event, rect::Point};
-
-use crate::map;
 
 pub struct Input {
     pub cursur_pos: Option<Point>,

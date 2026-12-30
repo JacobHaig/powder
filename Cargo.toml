@@ -10,16 +10,18 @@ edition = "2021"
 [dependencies.sdl2]
 version = "0.35.2"
 default-features = false
-#features = ["ttf","image","gfx","mixer"]
-features = ["ttf", "image", "mixer"]
 
 [dependencies]
-num = "0.4"
 num-derive = "0.4.2"
 num-traits = "0.2"
 rand = "0.10.1"
-itertools = "0.14.0"
 
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }
 bincode = "1"
+
+[profile.release]
+# Single codegen unit + thin LTO: better optimization across crates,
+# small one-off cost on clean builds (dependencies are cached).
+codegen-units = 1
+lto = "thin"

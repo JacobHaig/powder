@@ -1,19 +1,18 @@
-use map::{Partical, ParticalType};
+use powder::map::{self, Partical, ParticalType};
+use powder::{sim, world};
 use sdl2::pixels::Color;
 
-use std::time::Duration;
+use std::time::Instant;
 
 use crate::event::Input;
 
-mod chunk;
 mod event;
-mod map;
 mod render;
-mod sim;
-mod world;
 
-#[macro_use]
-extern crate num_derive;
+/// Simulation runs on a fixed 100 Hz timestep, independent of frame rate.
+const TICK_SECS: f32 = 1.0 / 100.0;
+/// Cap catch-up ticks per frame so a slow frame cannot trigger a death spiral.
+const MAX_TICKS_PER_FRAME: usize = 5;
 
 pub fn main() {
     let sdl_context = sdl2::init().unwrap();
@@ -59,6 +58,10 @@ pub fn main() {
 
     let mut selected_type: u32 = 1;
 
+    // Fixed-timestep pacing: real elapsed time accumulates into sim ticks.
+    let mut last = Instant::now();
+    let mut accumulator = 0.0f32;
+
     'running: loop {
         event::get_mouse_event(&mut event_pump, &mut input);
 
@@ -80,7 +83,7 @@ pub fn main() {
             match key.to_string().as_str() {
                 "1" => {
                     selected_type += 1;
-                    if num::FromPrimitive::from_u32(selected_type)
+                    if num_traits::FromPrimitive::from_u32(selected_type)
                         .map(|_: map::ParticalType| ())
                         .is_none()
                     {
@@ -96,13 +99,38 @@ pub fn main() {
         }
         input.keys.clear();
 
-        world.update_active_chunks();
-        sim::update(&mut world);
+        // Accumulate real time since the last frame, capped so that a long
+        // stall cannot make us simulate a huge backlog in one go.
+        let now = Instant::now();
+        accumulator += now.duration_since(last).as_secs_f32();
+        last = now;
+
+        let mut behind = false;
+        if accumulator > MAX_TICKS_PER_FRAME as f32 * TICK_SECS {
+            accumulator = MAX_TICKS_PER_FRAME as f32 * TICK_SECS;
+            behind = true;
+        }
+
+        // One sim tick per fixed 1/100 s of elapsed time; render every frame.
+        let mut ticks = 0;
+        while accumulator >= TICK_SECS && ticks < MAX_TICKS_PER_FRAME {
+            world.update_active_chunks();
+            sim::update(&mut world);
+            accumulator -= TICK_SECS;
+            ticks += 1;
+        }
+
         render::draw_texture(&mut canvas, &mut texture, &world);
 
         canvas.present();
 
-        std::thread::sleep(Duration::from_secs_f32(1.0 / 100.0));
+        // If we were behind, loop immediately to catch up; otherwise sleep
+        // out the remainder of the tick so the loop runs at ~100 Hz.
+        if !behind {
+            std::thread::sleep(std::time::Duration::from_secs_f32(
+                (TICK_SECS - accumulator).max(0.0),
+            ));
+        }
     }
 }
 
@@ -126,7 +154,7 @@ fn circle_partical(world: &mut world::World, wx: i32, wy: i32, selected_type: u3
 }
 
 fn partical_from_u32(value: u32) -> map::ParticalType {
-    match num::FromPrimitive::from_u32(value) {
+    match num_traits::FromPrimitive::from_u32(value) {
         Some(e) => e,
         None => map::ParticalType::Air,
     }
