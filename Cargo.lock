@@ -243,6 +243,7 @@ dependencies = [
  "rayon",
  "sdl3",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,496 @@
+//! Goal specs, zones, and the win/lose evaluator.
+//!
+//! A [`GoalSpec`] describes what the player must achieve; a [`GoalEvaluator`]
+//! is constructed once per level attempt (with the level's zones) and called
+//! once per evaluated tick by the front-end (which decides the cadence, e.g.
+//! every 10 ticks). Evaluation is read-only against the [`World`]: it counts
+//! cells via the additive iteration API ([`World::for_each_cell_in_rect`] for
+//! zones, direct chunk iteration for world-wide counts) and never mutates.
+//!
+//! Zones are axis-aligned rects in world coordinates (y UP). A zone covers
+//! cells `x in [x, x+w)`, `y in [y, y+h)`.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::map::ParticalType;
+use crate::world::World;
+
+/// An axis-aligned objective rectangle in world coordinates (y UP).
+///
+/// Covers cells `x in [x, x+w)`, `y in [y, y+h)`. Zones are referenced from
+/// [`GoalSpec`] variants by `id`; the level file defines them and the
+/// front-end draws a tinted overlay so the player sees the objective area.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Zone {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// What the player must achieve in a level.
+///
+/// Serialises as a tagged JSON object, e.g.
+/// `{"ZoneFill": {"zone": "outlet", "element": "Water", "need": 40}}`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GoalSpec {
+    /// Get at least `need` cells of `element` inside the zone `zone`.
+    ZoneFill {
+        zone: String,
+        element: ParticalType,
+        need: usize,
+    },
+    /// Keep at least `min_count` cells of `protect` alive until `until_tick`.
+    /// Losing a protected cell below the threshold loses the level immediately.
+    KeepAlive {
+        protect: ParticalType,
+        min_count: usize,
+        until_tick: u32,
+    },
+    /// Erase every cell of `element` from the world.
+    EraseAll { element: ParticalType },
+    /// Keep `element` out of the zone `zone` until `until_tick`. One cell
+    /// entering the zone loses the level immediately.
+    Contain {
+        element: ParticalType,
+        zone: String,
+        until_tick: u32,
+    },
+    /// Grow at least `need` cells of `element` (Phase 2 — Plant). Defined
+    /// now so the format is stable; unused by Phase 1 levels.
+    GrowTo { element: ParticalType, need: usize },
+    /// Create at least `need` cells of `target` (Phase 2 — transmutation).
+    /// Defined now so the format is stable; unused by Phase 1 levels.
+    Transform { target: ParticalType, need: usize },
+}
+
+/// Result of evaluating a goal at one tick.
+#[derive(Clone, Debug)]
+pub enum GoalOutcome {
+    /// Goal not yet settled; `progress` is a short human-readable status
+    /// (e.g. "23/40 Water in 'outlet'") for the HUD goal line.
+    InProgress { progress: String },
+    /// Goal achieved.
+    Won,
+    /// Goal failed; `reason` explains why (for the lose overlay).
+    Lost { reason: String },
+}
+
+/// Tick thresholds for the three star ratings. A level's stars are awarded by
+/// comparing ticks used against these (fewer ticks ⇒ more stars); the shell
+/// decides the exact award rule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StarThresholds {
+    pub one: u32,
+    pub two: u32,
+    pub three: u32,
+}
+
+/// Evaluates a [`GoalSpec`] against the world, once per evaluated tick.
+///
+/// Constructed once per level attempt with the goal and the level's zones:
+/// zone ids referenced by the goal are resolved to rects here. An id the goal
+/// references but that no zone provides makes [`GoalEvaluator::evaluate`]
+/// return [`GoalOutcome::Lost`] naming the id — it never panics.
+///
+/// Outcomes are sticky: once a goal has been Won or Lost, later `evaluate`
+/// calls keep returning that outcome (the front-end stops evaluating on win /
+/// lose anyway; stickiness keeps double-evaluation harmless).
+pub struct GoalEvaluator {
+    goal: GoalSpec,
+    /// Zone id -> rect, resolved at construction.
+    zones: HashMap<String, (i32, i32, i32, i32)>,
+    /// Sticky final outcome once settled.
+    settled: Option<GoalOutcome>,
+}
+
+impl GoalEvaluator {
+    /// Build an evaluator for `goal`, resolving zone ids against `zones`.
+    ///
+    /// Pass an empty slice for zoneless goals (KeepAlive, EraseAll, GrowTo,
+    /// Transform). Zone ids are resolved here; a zoneless-goal check happens
+    /// at evaluate time (unknown id ⇒ Lost, never panic).
+    pub fn new(goal: &GoalSpec, zones: &[Zone]) -> Self {
+        let zones = zones
+            .iter()
+            .map(|z| (z.id.clone(), (z.x, z.y, z.w, z.h)))
+            .collect();
+        GoalEvaluator {
+            goal: goal.clone(),
+            zones,
+            settled: None,
+        }
+    }
+
+    /// Evaluate the goal once. Call once per evaluated tick (the shell decides
+    /// the cadence, e.g. every 10 ticks).
+    ///
+    /// * `ZoneFill` / `GrowTo` / `Transform`: Won when the count reaches
+    ///   `need`.
+    /// * `EraseAll`: Won when the count reaches 0.
+    /// * `KeepAlive` / `Contain`: Lost immediately on violation; Won at
+    ///   `tick >= until_tick` if the condition held.
+    pub fn evaluate(&mut self, world: &World, tick: u32) -> GoalOutcome {
+        if let Some(outcome) = &self.settled {
+            return outcome.clone();
+        }
+        let outcome = self.evaluate_tick(world, tick);
+        if !matches!(outcome, GoalOutcome::InProgress { .. }) {
+            self.settled = Some(outcome.clone());
+        }
+        outcome
+    }
+
+    fn evaluate_tick(&self, world: &World, tick: u32) -> GoalOutcome {
+        match &self.goal {
+            GoalSpec::ZoneFill {
+                zone,
+                element,
+                need,
+            } => {
+                let Some(rect) = self.zone_rect(zone) else {
+                    return GoalOutcome::Lost {
+                        reason: format!("zone '{}' is not defined in the level", zone),
+                    };
+                };
+                let count = self.count_in_zone(world, rect, element);
+                if count >= *need {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!(
+                            "{}/{} {} in '{}'",
+                            count,
+                            need,
+                            element.name(),
+                            zone
+                        ),
+                    }
+                }
+            }
+            GoalSpec::KeepAlive {
+                protect,
+                min_count,
+                until_tick,
+            } => {
+                let count = self.count_world(world, protect);
+                if count < *min_count {
+                    GoalOutcome::Lost {
+                        reason: format!(
+                            "only {} {} cells left — {} needed to hold",
+                            count,
+                            protect.name(),
+                            min_count
+                        ),
+                    }
+                } else if tick >= *until_tick {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!(
+                            "{} {} cells held — {} ticks to go",
+                            count,
+                            protect.name(),
+                            until_tick.saturating_sub(tick)
+                        ),
+                    }
+                }
+            }
+            GoalSpec::EraseAll { element } => {
+                let count = self.count_world(world, element);
+                if count == 0 {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!("{} {} cells remain", count, element.name()),
+                    }
+                }
+            }
+            GoalSpec::Contain {
+                element,
+                zone,
+                until_tick,
+            } => {
+                let Some(rect) = self.zone_rect(zone) else {
+                    return GoalOutcome::Lost {
+                        reason: format!("zone '{}' is not defined in the level", zone),
+                    };
+                };
+                let count = self.count_in_zone(world, rect, element);
+                if count > 0 {
+                    GoalOutcome::Lost {
+                        reason: format!(
+                            "{} entered the protected zone '{}'",
+                            element.name(),
+                            zone
+                        ),
+                    }
+                } else if tick >= *until_tick {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!(
+                            "zone '{}' clean — {} ticks to go",
+                            zone,
+                            until_tick.saturating_sub(tick)
+                        ),
+                    }
+                }
+            }
+            GoalSpec::GrowTo { element, need } => {
+                let count = self.count_world(world, element);
+                if count >= *need {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!("{}/{} {}", count, need, element.name()),
+                    }
+                }
+            }
+            GoalSpec::Transform { target, need } => {
+                let count = self.count_world(world, target);
+                if count >= *need {
+                    GoalOutcome::Won
+                } else {
+                    GoalOutcome::InProgress {
+                        progress: format!("{}/{} {} created", count, need, target.name()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rect for a zone id, resolved at construction. `None` ⇒ unknown id.
+    fn zone_rect(&self, id: &str) -> Option<(i32, i32, i32, i32)> {
+        self.zones.get(id).copied()
+    }
+
+    /// Count cells of `element` inside a zone rect, via the additive
+    /// iteration API (unloaded chunks contribute nothing).
+    fn count_in_zone(
+        &self,
+        world: &World,
+        rect: (i32, i32, i32, i32),
+        element: &ParticalType,
+    ) -> usize {
+        let (x, y, w, h) = rect;
+        let mut count = 0usize;
+        world.for_each_cell_in_rect(x, y, w, h, |_wx, _wy, p| {
+            if &p.partical_type == element {
+                count += 1;
+            }
+        });
+        count
+    }
+
+    /// Count cells of `element` anywhere in the loaded world.
+    fn count_world(&self, world: &World, element: &ParticalType) -> usize {
+        world
+            .chunks
+            .values()
+            .flat_map(|chunk| chunk.cells.iter())
+            .filter(|p| &p.partical_type == element)
+            .count()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — small synthetic worlds, one case per goal variant
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::Chunk;
+    use crate::map::Partical;
+
+    /// Single-chunk synthetic world (fresh in-memory chunk, no disk).
+    fn test_world() -> World {
+        let mut world = World::with_seed(1);
+        world.chunks.insert((0, 0), Chunk::new_empty());
+        world
+    }
+
+    fn is_in_progress(outcome: &GoalOutcome) -> bool {
+        matches!(outcome, GoalOutcome::InProgress { .. })
+    }
+
+    #[test]
+    fn zone_fill_progress_then_win() {
+        let mut world = test_world();
+        let zones = vec![Zone {
+            id: "outlet".into(),
+            x: 4,
+            y: 4,
+            w: 4,
+            h: 4,
+        }];
+        let goal = GoalSpec::ZoneFill {
+            zone: "outlet".into(),
+            element: ParticalType::Water,
+            need: 2,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &zones);
+
+        // Empty zone: in progress.
+        assert!(is_in_progress(&ev.evaluate(&world, 0)));
+
+        // One water inside the zone rect [4,8)×[4,8): still in progress.
+        world.set_at(5, 5, Partical::new(ParticalType::Water));
+        assert!(is_in_progress(&ev.evaluate(&world, 0)));
+
+        // Water outside the zone does not count.
+        world.set_at(20, 20, Partical::new(ParticalType::Water));
+        assert!(is_in_progress(&ev.evaluate(&world, 0)));
+
+        // Second water inside: won.
+        world.set_at(6, 6, Partical::new(ParticalType::Water));
+        assert!(matches!(ev.evaluate(&world, 10), GoalOutcome::Won));
+    }
+
+    #[test]
+    fn zone_fill_unknown_zone_is_lost_not_panic() {
+        let world = test_world();
+        let goal = GoalSpec::ZoneFill {
+            zone: "missing".into(),
+            element: ParticalType::Water,
+            need: 1,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &[]);
+        match ev.evaluate(&world, 0) {
+            GoalOutcome::Lost { reason } => assert!(reason.contains("missing")),
+            other => panic!("expected Lost, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn keep_alive_wins_at_until_tick() {
+        let mut world = test_world();
+        world.set_at(2, 2, Partical::new(ParticalType::Wood));
+        world.set_at(3, 2, Partical::new(ParticalType::Wood));
+        let goal = GoalSpec::KeepAlive {
+            protect: ParticalType::Wood,
+            min_count: 2,
+            until_tick: 100,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &[]);
+
+        assert!(is_in_progress(&ev.evaluate(&world, 50)));
+        assert!(matches!(ev.evaluate(&world, 99), GoalOutcome::InProgress { .. }));
+        assert!(matches!(ev.evaluate(&world, 100), GoalOutcome::Won));
+        // Sticky: still won afterwards.
+        assert!(matches!(ev.evaluate(&world, 150), GoalOutcome::Won));
+    }
+
+    #[test]
+    fn keep_alive_loses_when_count_drops_below_min() {
+        let mut world = test_world();
+        world.set_at(2, 2, Partical::new(ParticalType::Wood));
+        world.set_at(3, 2, Partical::new(ParticalType::Wood));
+        let goal = GoalSpec::KeepAlive {
+            protect: ParticalType::Wood,
+            min_count: 2,
+            until_tick: 100,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &[]);
+
+        // One wood cell burns away before the deadline: immediate loss,
+        // even though the tick is still early.
+        world.set_at(3, 2, Partical::new(ParticalType::Air));
+        match ev.evaluate(&world, 10) {
+            GoalOutcome::Lost { reason } => assert!(reason.contains("1")),
+            other => panic!("expected Lost, got {:?}", other),
+        }
+        // Sticky.
+        assert!(matches!(ev.evaluate(&world, 20), GoalOutcome::Lost { .. }));
+    }
+
+    #[test]
+    fn erase_all_wins_when_element_gone() {
+        let mut world = test_world();
+        let goal = GoalSpec::EraseAll {
+            element: ParticalType::Fire,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &[]);
+
+        world.set_at(8, 8, Partical::new(ParticalType::Fire));
+        assert!(is_in_progress(&ev.evaluate(&world, 0)));
+
+        world.set_at(8, 8, Partical::new(ParticalType::Air));
+        assert!(matches!(ev.evaluate(&world, 1), GoalOutcome::Won));
+    }
+
+    #[test]
+    fn contain_wins_if_never_violated() {
+        let world = test_world();
+        let zones = vec![Zone {
+            id: "home".into(),
+            x: 10,
+            y: 10,
+            w: 3,
+            h: 3,
+        }];
+        let goal = GoalSpec::Contain {
+            element: ParticalType::Water,
+            zone: "home".into(),
+            until_tick: 50,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &zones);
+
+        assert!(is_in_progress(&ev.evaluate(&world, 49)));
+        assert!(matches!(ev.evaluate(&world, 50), GoalOutcome::Won));
+    }
+
+    #[test]
+    fn contain_loses_when_element_enters_zone() {
+        let mut world = test_world();
+        let zones = vec![Zone {
+            id: "home".into(),
+            x: 10,
+            y: 10,
+            w: 3,
+            h: 3,
+        }];
+        let goal = GoalSpec::Contain {
+            element: ParticalType::Water,
+            zone: "home".into(),
+            until_tick: 50,
+        };
+        let mut ev = GoalEvaluator::new(&goal, &zones);
+
+        world.set_at(11, 11, Partical::new(ParticalType::Water));
+        match ev.evaluate(&world, 0) {
+            GoalOutcome::Lost { reason } => assert!(reason.contains("home")),
+            other => panic!("expected Lost, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn grow_to_and_transform_count_world_cells() {
+        let mut world = test_world();
+
+        // GrowTo (Phase 2 — defined now, exercised with Sand).
+        let grow = GoalSpec::GrowTo {
+            element: ParticalType::Sand,
+            need: 2,
+        };
+        let mut ev = GoalEvaluator::new(&grow, &[]);
+        world.set_at(1, 1, Partical::new(ParticalType::Sand));
+        assert!(is_in_progress(&ev.evaluate(&world, 0)));
+        world.set_at(2, 1, Partical::new(ParticalType::Sand));
+        assert!(matches!(ev.evaluate(&world, 0), GoalOutcome::Won));
+
+        // Transform (Phase 2 — defined now, exercised with Rock).
+        let transform = GoalSpec::Transform {
+            target: ParticalType::Rock,
+            need: 1,
+        };
+        let mut ev2 = GoalEvaluator::new(&transform, &[]);
+        assert!(is_in_progress(&ev2.evaluate(&world, 0))); // no rock yet
+        world.set_at(3, 1, Partical::new(ParticalType::Rock));
+        assert!(matches!(ev2.evaluate(&world, 0), GoalOutcome::Won));
+    }
+}

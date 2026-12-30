@@ -35,6 +35,20 @@ impl ParticalType {
             ParticalType::Sand | ParticalType::Water | ParticalType::Fire | ParticalType::Smoke
         )
     }
+
+    /// Human-readable name ("Water", "Sand", …) for HUD text, goal progress
+    /// strings, and level-file error messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            ParticalType::Air => "Air",
+            ParticalType::Sand => "Sand",
+            ParticalType::Rock => "Rock",
+            ParticalType::Water => "Water",
+            ParticalType::Wood => "Wood",
+            ParticalType::Fire => "Fire",
+            ParticalType::Smoke => "Smoke",
+        }
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
