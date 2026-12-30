@@ -193,48 +193,42 @@ pub fn the_grove() -> LevelFile {
 // L3 — Pyre (erase_all): fire spreads to adjacent wood; plan ignition points
 // so the chain reaches everything; 5 fires must cover the lattice.
 //
-// Design note (tuned vs. the brief): the brief's lattice (beams x 40–360,
-// posts every 80 cells) is ~2200 wood cells strung on 320-cell single-file
+// Design note (tuned vs. the brief, twice): the brief's lattice (beams
+// x 40–360, posts every 80) is ~2200 wood cells strung on 320-cell single-file
 // beams. Fire spreads at 2 %/tick per wood neighbour, so a burning frontier
-// advances ~1 cell per 25–50 ticks along a beam: the brief's geometry needs
-// several thousand ticks to erase, far outside par. The lattice here keeps the
-// same structure — three width-2 beams, vertical posts, a base pile — but at a
-// scale the chain can actually reach: beams x 170–330, posts every 20 cells.
-// Every beam segment is ≤ 20 cells, so five fires placed on posts/pile cover
-// the whole lattice within par. `pyre_spec_grid` keeps the brief's original
-// geometry for the playtest baseline that documents why it was retuned.
+// advances ~1 cell per 25–50 ticks along a beam — and chains *stall* whenever
+// a fire expires before igniting the next cell: the first compacted lattice
+// (beams x 170–330, posts every 20) still stranded 465 of 1309 cells after
+// 2000 ticks in headless playtest. Single-file wood chains are unreliable in
+// this engine, so the shipped level is five solid pyre stacks (11×6 each):
+// dense 2D spread burns each stack reliably from its centre fire within par,
+// and the five-fire quota still poses the coverage puzzle (every stack needs
+// a fire; misplace one and EraseAll fails). `pyre_spec_grid` keeps the brief's
+// original geometry for the `--pyre-spec` baseline that documents the retune.
 // ---------------------------------------------------------------------------
 
-pub const PYRE_BEAM_YS: [i32; 3] = [10, 16, 22];
-pub const PYRE_X0: i32 = 170;
-pub const PYRE_X1: i32 = 330;
-/// Suggested ignition points for the playtest script (posts between beams,
-/// plus one in the pile): mimics a player who planned coverage.
+/// Five pyre stack centres (x). Each stack is a solid wood block 11 wide ×
+/// 6 tall (y 4–9) — dense enough that fire spreads through it in 2D within
+/// par (single-file wood chains at 2 %/tick cannot be relied on — see the
+/// design notes in levels/README.md).
+pub const PYRE_STACK_CENTRES: [i32; 5] = [90, 170, 250, 330, 410];
+/// Ignition points for the playtest script: the centre of each stack — one
+/// fire per pyre, which is exactly the coverage puzzle (misplace a fire and
+/// that pyre survives).
 pub const PYRE_FIRE_POINTS: [(i32, i32); 5] = [
-    (170, 12),
-    (210, 12),
+    (90, 6),
+    (170, 6),
     (250, 6),
-    (290, 12),
-    (330, 12),
+    (330, 6),
+    (410, 6),
 ];
 
 pub fn pyre_grid() -> Grid {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
-    // Three horizontal wood beams (width 2), x 170–330.
-    for y in PYRE_BEAM_YS {
-        g.fill_rect(PYRE_X0, y, PYRE_X1 - PYRE_X0 + 1, 2, ParticalType::Wood);
+    for cx in PYRE_STACK_CENTRES {
+        g.fill_rect(cx - 5, 4, 11, 6, ParticalType::Wood);
     }
-    // Vertical wood posts every 20 cells, y 4–26.
-    let mut x = PYRE_X0;
-    while x <= PYRE_X1 {
-        for y in 4..=26 {
-            g.set(x, y, ParticalType::Wood);
-        }
-        x += 20;
-    }
-    // Wood pile at the base (x 230–270, y 4–8).
-    g.fill_rect(230, 4, 41, 5, ParticalType::Wood);
     g
 }
 
@@ -265,7 +259,7 @@ pub fn pyre() -> LevelFile {
 pub fn pyre_spec_grid() -> Grid {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
-    for y in PYRE_BEAM_YS {
+    for y in [10, 16, 22] {
         g.fill_rect(40, y, 321, 2, ParticalType::Wood);
     }
     for x in [40, 120, 200, 280, 360] {
@@ -298,8 +292,14 @@ pub const PYRE_SPEC_FIRE_POINTS: [(i32, i32); 5] = [
 // player spends the wood/rock quota on a dam wall before the water arrives.
 // ---------------------------------------------------------------------------
 
-pub const DAM_BREACH_Y0: i32 = 26;
-pub const DAM_BREACH_Y1: i32 = 39;
+/// Conduit mouth in the lake's right wall (the only leak). Height is the
+/// tuning knob: tall enough that the conduit holds most of the lake (fill
+/// time = the player's reaction window), short enough that the lake overflows
+/// it and reaches the zone inside `until_tick`.
+pub const DAM_MOUTH_Y0: i32 = 4;
+pub const DAM_MOUTH_Y1: i32 = 28;
+/// Conduit: x 151–399, interior y 4–28, rock roof y 29–31.
+pub const DAM_TUNNEL_X1: i32 = 399;
 
 pub fn the_dam() -> LevelFile {
     let mut g = Grid::new(500, 250);
@@ -309,22 +309,36 @@ pub fn the_dam() -> LevelFile {
     for y in 0..=44 {
         g.set(20, y, ParticalType::Rock);
     }
-    // Right lake wall with a breach at y 26–39 (the leak the player must dam).
-    for y in 0..DAM_BREACH_Y0 {
+    // Right lake wall with the conduit mouth (y 4–28) — the only leak.
+    for y in 0..DAM_MOUTH_Y0 {
         g.set(150, y, ParticalType::Rock);
     }
-    for y in DAM_BREACH_Y1 + 1..=44 {
+    for y in DAM_MOUTH_Y1 + 1..=44 {
         g.set(150, y, ParticalType::Rock);
     }
     // Lake: x 21–149 filled with water y 4–40.
     g.fill_rect(21, 4, 129, 37, ParticalType::Water);
 
-    // Gentle sand slope from x 150 to x 480: height falls from 22 at x 151 to
-    // 2 at x 479 (surface y 26 → y 6), so water leaving the breach flows right
-    // and down toward the protected zone.
-    for x in 151..=479i32 {
-        let h = 2 + (((479 - x) * 20 + 164) / 328);
-        for y in 4..=3 + h {
+    // Rock conduit (tuned design — see levels/README.md): the lake drains
+    // through the mouth into an enclosed tunnel (interior y 4–20, rock roof
+    // y 21–23, x 151–399). A full lake floods any open terrain at ~5 cells/tick
+    // no matter how small the breach (measured by `levelgen playtest
+    // --dam-sweep`), and any enclosure tall enough to hold the lake would never
+    // overflow — so the conduit gives the Contain goal real semantics: the
+    // tunnel fills, then overflows at x 400 toward the protected zone. The
+    // player plugs the mouth (or walls the tunnel) before it fills; water
+    // pressure finds gaps in a partial plug.
+    for y in DAM_MOUTH_Y1 + 1..=DAM_MOUTH_Y1 + 3 {
+        for x in 151..=DAM_TUNNEL_X1 {
+            g.set(x, y, ParticalType::Rock);
+        }
+    }
+
+    // Gentle sand runout x 400–479 (h 4 → 2, surface y 8 → 6) under the
+    // protected zone: conduit overflow lands here and spreads into the zone.
+    for x in 400..=479i32 {
+        let h = 4 - ((x - 400) * 2) / 79;
+        for y in 4..=3 + h.max(2) {
             g.set(x, y, ParticalType::Sand);
         }
     }

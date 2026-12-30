@@ -135,24 +135,35 @@ fn validate_cmd(args: &[String]) {
     for path in &files {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
+        // 1. Authoring-side schema check (star ordering, palette sanity, …).
         match serde_json::from_str::<LevelFile>(&text) {
             Ok(level) => {
                 parsed += 1;
                 let mut r = validate(&level, &path.display().to_string());
                 report.errors.append(&mut r.errors);
                 report.warnings.append(&mut r.warnings);
-                println!("parsed {}", path.display());
             }
-            Err(e) => report.errors.push(format!("{}: does not parse: {}", path.display(), e)),
+            Err(e) => report
+                .errors
+                .push(format!("{}: does not parse: {}", path.display(), e)),
+        }
+        // 2. Engine round-trip: the exact loader the game uses (task A3) —
+        //    size, exact RLE coverage, zone ids, goal↔zone references.
+        match powder::game::levels::load_level(path) {
+            Ok(engine_level) => println!(
+                "validated {} — engine loader OK ({})",
+                path.display(),
+                engine_level.name
+            ),
+            Err(e) => report
+                .errors
+                .push(format!("{}: engine loader rejected: {}", path.display(), e)),
         }
     }
 
-    // NOTE: once the engine's `powder::game::levels::load_level` (task A3)
-    // lands, validation should additionally round-trip every level through
-    // the engine loader so the playtest and the game share one code path.
     println!(
-        "\nnote: validating by construction against the schema; engine loader \
-         integration (powder::game::levels::load_level) pending A3."
+        "\nnote: every level round-trips through powder::game::levels::load_level \
+         (engine A3) plus the authoring-side schema checks."
     );
 
     for w in &report.warnings {
