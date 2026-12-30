@@ -1236,7 +1236,7 @@ fn perf_bench_busy_world() {
 
     const CHUNKS_X: i32 = 16;
     const CHUNKS_Y: i32 = 13; // 208 chunks
-    const TICKS: u32 = 100;
+    const TICKS: u32 = 5000;
 
     let (mut world, particle_count) = build_busy_world();
 
@@ -1262,6 +1262,11 @@ fn perf_bench_busy_world() {
         "perf_bench_busy_world: {:.3} ms/tick over {} ticks ({:.2?} total)",
         ms_per_tick, TICKS, elapsed
     );
+    eprintln!(
+        "perf_bench_busy_world end-state: sand+water={} (initial {})",
+        count_sand_water(&world),
+        particle_count
+    );
 
     // Coarse regression tripwire (this test is #[ignore], run manually). The bound
     // is deliberately loose — a quiet PC does ~0.7-0.9 ms/tick here — so it only
@@ -1284,7 +1289,7 @@ fn perf_bench_empty_world() {
 
     const CHUNKS_X: i32 = 16;
     const CHUNKS_Y: i32 = 13;
-    const TICKS: u32 = 100;
+    const TICKS: u32 = 5000;
 
     let mut world = World::new();
     for cx in 0..CHUNKS_X {
@@ -1335,7 +1340,7 @@ fn perf_bench_busy_baseline() {
     eprintln!("power throttling disabled: {}", disable_power_throttling());
     use std::time::Instant;
 
-    const TICKS: u32 = 100;
+    const TICKS: u32 = 5000;
 
     let (mut world, particle_count) = build_busy_world();
     eprintln!(
@@ -1360,6 +1365,11 @@ fn perf_bench_busy_baseline() {
         TICKS,
         elapsed
     );
+    eprintln!(
+        "perf_bench_busy_baseline end-state: sand+water={} (initial {})",
+        count_sand_water(&world),
+        particle_count
+    );
 }
 
 /// Baseline empty-world overhead: the *same* all-Air world as
@@ -1376,7 +1386,7 @@ fn perf_bench_empty_baseline() {
 
     const CHUNKS_X: i32 = 16;
     const CHUNKS_Y: i32 = 13;
-    const TICKS: u32 = 100;
+    const TICKS: u32 = 5000;
 
     let mut world = World::new();
     for cx in 0..CHUNKS_X {
