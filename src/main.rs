@@ -32,7 +32,7 @@ use powder::map::{self, ParticalType};
 use powder::{sim, world};
 use sdl3::keyboard::Keycode;
 use sdl3::pixels::{Color, PixelFormat};
-use sdl3::render::TextureAccess;
+use sdl3::render::{ScaleMode, TextureAccess};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -473,6 +473,10 @@ pub fn main() {
             map::GRID_HEIGHT as u32,
         )
         .unwrap();
+    // The world is a 500x250 pixel buffer upscaled 4x onto the 2000x1000
+    // window. Nearest keeps every cell a crisp 4x4 block; the default linear
+    // filter interpolates between pixels and makes the whole screen blurry.
+    texture.set_scale_mode(ScaleMode::Nearest);
 
     let mut input = Input::new();
     let mut event_pump = sdl_context.event_pump().unwrap();
