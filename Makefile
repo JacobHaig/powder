@@ -114,17 +114,20 @@ bench-baseline-busy:
 bench-baseline-empty:
 	$(CARGO) test $(PROFILE) --lib -j $(JOBS) perf_bench_empty_baseline -- --ignored --nocapture
 
+# The level tools live in their own cargo workspace but build into the root
+# target/ (via CARGO_TARGET_DIR) so they reuse the engine's cached build
+# instead of recompiling the engine and SDL3 from scratch.
 levels-generate:
-	cd tools/levelgen && $(CARGO) run $(PROFILE) -j $(JOBS) -- generate
+	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- generate
 
 levels-validate:
-	cd tools/levelgen && $(CARGO) run $(PROFILE) -j $(JOBS) -- validate
+	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- validate
 
 levels-playtest:
-	cd tools/levelgen && $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest
+	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest
 
 pyre-spec:
-	cd tools/levelgen && $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest --pyre-spec
+	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest --pyre-spec
 
 clean:
 	$(CARGO) clean
