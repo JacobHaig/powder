@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::map::{Partical, ParticalType};
+use crate::map::{air_color, Partical, ParticalType, Velocity};
 
 /// Number of cells per chunk edge. Must be > MAX_VELOCITY (20) for 4-pass safety.
 pub const CHUNK_SIZE: usize = 32;
@@ -65,7 +65,16 @@ impl Chunk {
     pub fn new_empty() -> Self {
         Chunk {
             cells: (0..CHUNK_SIZE * CHUNK_SIZE)
-                .map(|_| Partical::new(ParticalType::Air))
+                .map(|idx| Partical {
+                    partical_type: ParticalType::Air,
+                    velocity: Velocity::default(),
+                    is_updated: false,
+                    // Deterministic background jitter — chunk creation must not
+                    // touch the thread rng, or fresh chunks would differ between
+                    // runs and break seeded replays (see map::air_color).
+                    color: air_color(idx),
+                    lifetime: 0,
+                })
                 .collect(),
             incoming: Vec::new(),
             active: [0; ACTIVE_WORDS],

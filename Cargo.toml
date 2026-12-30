@@ -19,7 +19,9 @@ features = ["build-from-source-static"]
 [dependencies]
 num-derive = "0.4.2"
 num-traits = "0.2"
-rand = "0.10.1"
+# `chacha` feature re-exports ChaCha8Rng/12/20 (via the chacha20 crate) for the
+# seeded per-(chunk, tick) simulation streams (Phase 1 determinism work).
+rand = { version = "0.10.1", features = ["chacha"] }
 
 rayon = "1.12"
 serde = { version = "1", features = ["derive"] }

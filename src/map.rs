@@ -1,4 +1,4 @@
-use rand::RngExt;
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 // use crate::map::_IMPL_NUM_FromPrimitive_FOR_ParticalType::_num_traits::Saturating;
 
@@ -53,15 +53,31 @@ pub struct Partical {
 }
 
 impl Partical {
+    /// Non-deterministic constructor: draws lifetime and colour jitter from the
+    /// thread-local rng (`rand::rng()`).
+    ///
+    /// Kept for sandbox / back-compat contexts. Deterministic paths (the
+    /// simulation, seeded spawns, level terrain) must use
+    /// [`Partical::new_with_rng`] with a seeded stream instead.
     pub fn new(p_type: ParticalType) -> Partical {
+        Partical::new_with_rng(p_type, &mut rand::rng())
+    }
+
+    /// Deterministic constructor: draws lifetime and colour jitter from `rng`.
+    ///
+    /// Given the same rng state, always produces the same particle. The rng
+    /// parameter is where Fire/Smoke lifetime rolls and all colour jitter come
+    /// from, so routing every spawn through a seeded stream (per-(chunk, tick)
+    /// sim streams, or the world-level paint stream) makes results reproducible.
+    pub fn new_with_rng(p_type: ParticalType, rng: &mut impl Rng) -> Partical {
         let lifetime = match p_type {
-            ParticalType::Fire => rand::rng().random_range(100u32..=300),
-            ParticalType::Smoke => rand::rng().random_range(50u32..=150),
+            ParticalType::Fire => rng.random_range(100u32..=300),
+            ParticalType::Smoke => rng.random_range(50u32..=150),
             _ => 0,
         };
         Partical {
             is_updated: false,
-            color: color_lookup(&p_type),
+            color: color_lookup_with_rng(&p_type, rng),
             partical_type: p_type,
             velocity: Velocity::default(),
             lifetime,
@@ -69,8 +85,7 @@ impl Partical {
     }
 }
 
-fn color_lookup(p_type: &ParticalType) -> [u8; 3] {
-    let mut rng = rand::rng();
+fn color_lookup_with_rng(p_type: &ParticalType, rng: &mut impl Rng) -> [u8; 3] {
     match p_type {
         ParticalType::Air => {
             let v: i8 = rng.random_range(-10..1i8);
@@ -111,6 +126,21 @@ fn color_lookup(p_type: &ParticalType) -> [u8; 3] {
             (118u8).saturating_add_signed(rng.random_range(-10i8..10)),
         ],
     }
+}
+
+/// Deterministic background colour for an Air cell at flat chunk index `idx`.
+///
+/// [`Partical::new`] jitters Air from the thread rng; bulk chunk creation must
+/// not touch the thread rng — that would leak non-determinism into freshly
+/// created chunks and break seeded replays (`World::hash_deterministic` mixes
+/// every cell's colour). This derives the same jitter band from the cell index
+/// instead, so every run produces bit-identical fresh chunks.
+pub(crate) fn air_color(idx: usize) -> [u8; 3] {
+    // Knuth multiplicative hash over the flat index, mapped into the same
+    // 245..=255 white band color_lookup_with_rng uses for Air.
+    let v = (((idx as u64).wrapping_mul(2654435761) >> 25) % 11) as i8 - 10;
+    let c = 255u8.saturating_add_signed(v);
+    [c, c, c]
 }
 
 // type Grid = [[u32; GRID_WIDTH]; GRID_HEIGHT];

@@ -28,6 +28,18 @@
 //! front-end. See [`sim::update`] for the determinism bounds of the parallel
 //! sweep.
 //!
+//! ## Determinism
+//!
+//! A [`world::World`] created with [`world::World::with_seed`] is fully
+//! reproducible: every chunk draws its simulation randomness from a per-
+//! (chunk, tick) ChaCha8 stream seeded by the world seed, the chunk coordinate,
+//! and the tick, so same seed + same spawn script ⇒ identical result no matter
+//! how rayon schedules chunks. [`world::World::hash_deterministic`] hashes the
+//! whole world state for replay verification; spawns from the main loop should
+//! go through [`world::World::spawn_at`] (the world-level deterministic spawn
+//! stream) rather than [`map::Partical::new`], which draws from the unseeded
+//! thread rng.
+//!
 //! ## Performance design
 //!
 //! Two ideas keep large worlds cheap to simulate:

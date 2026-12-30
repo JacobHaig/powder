@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 
 use crate::chunk::{cell_index, Chunk, ACTIVE_WORDS, CHUNK_SIZE};
@@ -8,6 +9,32 @@ use crate::map::{Partical, ParticalType};
 use crate::world::World;
 
 const MAX_VELOCITY: f32 = 20.0;
+
+// ---------------------------------------------------------------------------
+// Deterministic RNG streams
+// ---------------------------------------------------------------------------
+
+/// splitmix64 finalizer — mixes a 64-bit input into a well-distributed output.
+/// Used to fold world seed / chunk coords / tick into stream seeds.
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Seed for a chunk's RNG stream during `tick`:
+/// `world_seed ⊕ hash(chunk_coord) ⊕ tick`, mixed.
+///
+/// Every (chunk, tick) pair gets an independent, reproducible ChaCha8 stream,
+/// so rayon-parallel chunk simulation is deterministic regardless of worker
+/// scheduling: a chunk's randomness depends only on the world seed, its own
+/// coordinate, and the tick — never on which worker runs it or in what order.
+fn chunk_stream_seed(world_seed: u64, coord: (i32, i32), tick: u64) -> u64 {
+    let packed = (coord.0 as u32 as u64) | ((coord.1 as u32 as u64) << 32);
+    mix64(world_seed ^ mix64(packed) ^ mix64(tick))
+}
 
 // ---------------------------------------------------------------------------
 // Bresenham line — integer only, no floating point
@@ -101,6 +128,12 @@ struct ChunkCtx<'a> {
     /// pending outgoing writes so Bresenham steps across chunk boundaries see
     /// the moved particle rather than the stale Air in `others`.
     outgoing_view: HashMap<(i32, i32), Partical>,
+    /// Per-(chunk, tick) deterministic RNG stream for this chunk's simulation
+    /// this tick, seeded by [`chunk_stream_seed`]. All simulation randomness
+    /// (velocity rolls, spread/explosion probabilities, colour jitter, particle
+    /// lifetimes) draws from here — never from the global thread rng — so a
+    /// seeded world replays identically no matter how rayon schedules chunks.
+    rng: ChaCha8Rng,
 }
 
 impl<'a> ChunkCtx<'a> {
@@ -216,18 +249,23 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
     let is_occupied_down_right = !ctx.is_available(wx + 1, wy - 1);
 
     {
-        let p = ctx.get_mut_at(wx, wy).unwrap();
+        // Direct cell access (the cell is always in the chunk we own): borrows
+        // `ctx.chunk` only, so `ctx.rng` draws below stay disjoint borrows.
+        let (coord, lx, ly) = ChunkCtx::chunk_of(wx, wy);
+        debug_assert_eq!(coord, ctx.coord);
+        let idx = lx as usize + ly as usize * CHUNK_SIZE;
+        let p = &mut ctx.chunk.cells[idx];
         if is_occupied_down {
             p.velocity.vy = 0.0;
             match (is_occupied_down_left, is_occupied_down_right) {
                 (true, false) => {
-                    p.velocity.vx += 1.0 * rand::rng().random_range(1..=3) as f32;
+                    p.velocity.vx += 1.0 * ctx.rng.random_range(1..=3) as f32;
                 }
                 (false, true) => {
-                    p.velocity.vx += -1.0 * rand::rng().random_range(1..=3) as f32;
+                    p.velocity.vx += -1.0 * ctx.rng.random_range(1..=3) as f32;
                 }
                 (false, false) => {
-                    if rand::rng().random_bool(0.5) {
+                    if ctx.rng.random_bool(0.5) {
                         p.velocity.vx += 1.0;
                     } else {
                         p.velocity.vx += -1.0;
@@ -282,7 +320,12 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
     let is_occupied_right = !ctx.is_available(wx + 1, wy);
 
     {
-        let p = ctx.get_mut_at(wx, wy).unwrap();
+        // Direct cell access (the cell is always in the chunk we own): borrows
+        // `ctx.chunk` only, so `ctx.rng` draws below stay disjoint borrows.
+        let (coord, lx, ly) = ChunkCtx::chunk_of(wx, wy);
+        debug_assert_eq!(coord, ctx.coord);
+        let idx = lx as usize + ly as usize * CHUNK_SIZE;
+        let p = &mut ctx.chunk.cells[idx];
         if is_occupied_down {
             p.velocity.vy = 0.0;
             match (
@@ -293,7 +336,7 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
             ) {
                 (false, true, true, false) => {
                     if p.velocity.vx == 0.0 {
-                        if rand::rng().random_bool(0.5) {
+                        if ctx.rng.random_bool(0.5) {
                             p.velocity.vx += 1.0;
                         } else {
                             p.velocity.vx += -1.0;
@@ -301,23 +344,23 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
                     }
                 }
                 (false, true, true, true) => {
-                    p.velocity.vx += -1.0 * rand::rng().random_range(1..=2) as f32;
+                    p.velocity.vx += -1.0 * ctx.rng.random_range(1..=2) as f32;
                 }
                 (true, true, true, false) => {
-                    p.velocity.vx += 1.0 * rand::rng().random_range(1..=2) as f32;
+                    p.velocity.vx += 1.0 * ctx.rng.random_range(1..=2) as f32;
                 }
                 (_, false, false, _) => {
-                    if rand::rng().random_bool(0.5) {
+                    if ctx.rng.random_bool(0.5) {
                         p.velocity.vx += 1.0;
                     } else {
                         p.velocity.vx += -1.0;
                     }
                 }
                 (_, true, false, _) => {
-                    p.velocity.vx = 1.0 * rand::rng().random_range(1..=2) as f32;
+                    p.velocity.vx = 1.0 * ctx.rng.random_range(1..=2) as f32;
                 }
                 (_, false, true, _) => {
-                    p.velocity.vx = -1.0 * rand::rng().random_range(1..=2) as f32;
+                    p.velocity.vx = -1.0 * ctx.rng.random_range(1..=2) as f32;
                 }
                 (true, true, true, true) => {
                     p.velocity.vx = 0.0;
@@ -382,7 +425,8 @@ fn decay_lifetime(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> bool {
     };
     if died {
         // set_cell keeps the active bitmap in sync (Fire/Smoke -> Air clears the bit).
-        ctx.chunk.set_cell(idx, Partical::new(ParticalType::Air));
+        let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+        ctx.chunk.set_cell(idx, air);
     }
     died
 }
@@ -404,7 +448,7 @@ fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 
     // 3. Rise: try above, then diagonals, then sideways
     let above = (wx, wy + 1);
-    let diags = if rand::rng().random_bool(0.5) {
+    let diags = if ctx.rng.random_bool(0.5) {
         [(wx - 1, wy + 1), (wx + 1, wy + 1)]
     } else {
         [(wx + 1, wy + 1), (wx - 1, wy + 1)]
@@ -420,8 +464,8 @@ fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
             return;
         }
     }
-    if rand::rng().random_bool(0.3) {
-        let side = if rand::rng().random_bool(0.5) { wx - 1 } else { wx + 1 };
+    if ctx.rng.random_bool(0.3) {
+        let side = if ctx.rng.random_bool(0.5) { wx - 1 } else { wx + 1 };
         if ctx.is_available(side, wy) {
             ctx.swap_checked(wx, wy, side, wy);
         }
@@ -440,8 +484,9 @@ fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
             .get_at(nx, ny)
             .map(|n| n.partical_type == ParticalType::Wood)
             .unwrap_or(false);
-        if is_wood && rand::rng().random_bool(0.02) {
-            ctx.set_at(nx, ny, Partical::new(ParticalType::Fire));
+        if is_wood && ctx.rng.random_bool(0.02) {
+            let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+            ctx.set_at(nx, ny, fire);
         }
     }
 
@@ -450,17 +495,19 @@ fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         .get_at(wx, wy + 1)
         .map(|a| a.partical_type == ParticalType::Air)
         .unwrap_or(false);
-    if above_is_air && rand::rng().random_bool(0.15) {
-        let mut smoke = Partical::new(ParticalType::Smoke);
+    if above_is_air && ctx.rng.random_bool(0.15) {
+        let mut smoke = Partical::new_with_rng(ParticalType::Smoke, &mut ctx.rng);
         smoke.is_updated = true; // prevent double-simulation on birth tick
         ctx.set_at(wx, wy + 1, smoke);
     }
 
-    // 4. Colour flicker
+    // 4. Colour flicker (drawn before the mutable borrow of the cell)
+    let flicker_r = ctx.rng.random_range(-20i8..20);
+    let flicker_g = ctx.rng.random_range(-20i8..20);
     if let Some(p) = ctx.get_mut_at(wx, wy) {
         p.color = [
-            (226u8).saturating_add_signed(rand::rng().random_range(-20i8..20)),
-            (88u8).saturating_add_signed(rand::rng().random_range(-20i8..20)),
+            (226u8).saturating_add_signed(flicker_r),
+            (88u8).saturating_add_signed(flicker_g),
             34,
         ];
     }
@@ -474,6 +521,8 @@ fn simulate_chunk(
     chunk: &mut Chunk,
     coord: (i32, i32),
     others: &HashMap<(i32, i32), Chunk>,
+    world_seed: u64,
+    tick: u64,
 ) -> Vec<((i32, i32), u16, u16, Partical)> {
     // Dirty-chunk skip: a chunk with no Sand/Water/Fire/Smoke has nothing for
     // the simulators to act on (Air/Rock/Wood are inert), so we can return
@@ -489,6 +538,7 @@ fn simulate_chunk(
         others,
         outgoing: Vec::new(),
         outgoing_view: HashMap::new(),
+        rng: ChaCha8Rng::seed_from_u64(chunk_stream_seed(world_seed, coord, tick)),
     };
 
     // Visit only the active cells (the set bits of the bitmap) in index order,
@@ -560,13 +610,17 @@ fn simulate_chunk(
 ///   is sorted by coord before the parallel sweep and `par_iter_mut` collects in
 ///   input order, so outgoing moves are applied in a stable order given the same
 ///   move set — independent of HashMap iteration order or rayon scheduling.
-/// * **Particle behaviour is not bit-reproducible run-to-run.** The simulators
-///   draw randomness from `rand::rng()` (a thread-local, auto-seeded generator)
-///   and from rayon-parallel chunk evaluation, so two runs from the same start
-///   state will diverge. The physics is statistically consistent, not seeded.
-///   Making ticks fully reproducible would require a seeded per-chunk/per-particle
-///   RNG plus a deterministic evaluation order; that was assessed as not cheap and
-///   of limited value while rayon nondeterminism remains, so it is left out.
+/// * **Particle behaviour is seeded and reproducible.** Every chunk draws its
+///   simulation randomness from a per-(chunk, tick) `ChaCha8Rng` stream seeded
+///   by `world_seed ⊕ hash(chunk_coord) ⊕ tick` (see [`chunk_stream_seed`]),
+///   and cell iteration order within a chunk is fixed by the active bitmap.
+///   So a world created with [`World::with_seed`] and given the same spawn
+///   script replays identically, regardless of rayon scheduling. Verify with
+///   [`World::hash_deterministic`]; the replay test in this module's tests
+///   guards it.
+///
+/// Each call increments [`World::tick`], which is mixed into every chunk's
+/// stream seed — the same (chunk, tick) pair always gets the same stream.
 ///
 /// # Performance notes
 ///
@@ -575,6 +629,12 @@ fn simulate_chunk(
 /// chunk via its bitmap rather than all `CHUNK_SIZE²` cells. The end-of-tick
 /// `is_updated` reset only visits chunks marked `touched` this tick.
 pub fn update(world: &mut World) {
+    // Advance the tick counter *before* the passes: it is mixed into every
+    // chunk's per-tick RNG stream seed, so each tick gets a fresh stream.
+    world.tick = world.tick.wrapping_add(1);
+    let world_seed = world.seed;
+    let tick = world.tick;
+
     // Chunks whose `is_updated` flags may have been set this tick set their
     // `touched` flag: those that actually simulated, plus those that received a
     // cross-chunk incoming particle carrying `is_updated = true`. Only touched
@@ -617,7 +677,7 @@ pub fn update(world: &mut World) {
             .map(|(coord, chunk)| {
                 let outgoing = if chunk.has_active() {
                     chunk.touched = true;
-                    simulate_chunk(chunk, *coord, &others)
+                    simulate_chunk(chunk, *coord, &others, world_seed, tick)
                 } else {
                     Vec::new()
                 };
@@ -758,6 +818,7 @@ fn velocity_is_clamped_by_apply_force() {
         others: &others,
         outgoing: Vec::new(),
         outgoing_view: HashMap::new(),
+        rng: ChaCha8Rng::seed_from_u64(0xBEEF),
     };
 
     let path = apply_force(&mut ctx, wx, wy);
@@ -993,6 +1054,77 @@ fn particle_entering_empty_chunk_is_still_simulated() {
 }
 
 // ---------------------------------------------------------------------------
+// Determinism: seeded replay test
+// ---------------------------------------------------------------------------
+
+/// Paint a filled disc of `t` centred on (cx, cy) with radius r, via the
+/// world's deterministic spawn stream. Fixed iteration order, fixed coords —
+/// no input timing involved.
+#[cfg(test)]
+fn paint_disc(world: &mut World, cx: i32, cy: i32, r: i32, t: ParticalType) {
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r {
+                world.spawn_at(cx + dx, cy + dy, t.clone());
+            }
+        }
+    }
+}
+
+/// The Phase 1 determinism gate: two worlds with the same seed and the same
+/// scripted paint must converge to identical state after N ticks.
+///
+/// The script is pure `set_at`/`spawn_at` at fixed coords (no input timing):
+/// sand and water discs that fall and churn across chunk boundaries, a wood
+/// column with fire on top (spread + expiry + smoke), and a water disc beside
+/// the column (the extinguish interaction). Everything the sim draws from RNG
+/// — velocities, spread rolls, lifetimes, colour jitter — comes from the seeded
+/// per-(chunk, tick) streams, so the final [`World::hash_deterministic`] must
+/// match exactly.
+#[test]
+fn seeded_replay_produces_identical_world_hash() {
+    fn run(seed: u64) -> u64 {
+        let mut world = World::with_seed(seed);
+        // Fresh in-memory chunks only — never touch the on-disk world state.
+        for cx in 0..3i32 {
+            for cy in 0..3i32 {
+                world.chunks.insert((cx, cy), crate::chunk::Chunk::new_empty());
+            }
+        }
+
+        // Scripted paint (fixed coords, fixed order).
+        paint_disc(&mut world, 20, 60, 6, ParticalType::Sand);
+        paint_disc(&mut world, 70, 50, 8, ParticalType::Water);
+        for y in 10..30 {
+            world.spawn_at(50, y, ParticalType::Wood);
+        }
+        world.spawn_at(50, 31, ParticalType::Fire);
+        world.spawn_at(51, 31, ParticalType::Fire);
+        paint_disc(&mut world, 45, 20, 4, ParticalType::Water);
+
+        for _ in 0..150 {
+            update(&mut world);
+        }
+        world.hash_deterministic()
+    }
+
+    let a = run(0x5EED_C0FF_E00D_F00D);
+    let b = run(0x5EED_C0FF_E00D_F00D);
+    assert_eq!(
+        a, b,
+        "same seed + same paint script must produce an identical world hash"
+    );
+
+    // A different seed must diverge — catches a seed that silently fails to
+    // reach the sim streams (e.g. a stream wired to a constant).
+    let c = run(0x1234_5678_9ABC_DEF0);
+    assert_ne!(
+        a, c,
+        "different seeds should diverge; a stream may not be seeded from the world"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Development benchmarks (not part of the normal test run)
 //
 //   cargo test --release --lib -- --ignored --nocapture
@@ -1156,6 +1288,9 @@ fn baseline_simulate_chunk(
         others,
         outgoing: Vec::new(),
         outgoing_view: HashMap::new(),
+        // Fixed seed: the baseline bench measures structure, not randomness;
+        // a constant stream keeps its runs comparable.
+        rng: ChaCha8Rng::seed_from_u64(0xBA5E11),
     };
     for ly in 0..CHUNK_SIZE {
         for lx in 0..CHUNK_SIZE {

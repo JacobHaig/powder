@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use rand::rngs::ChaCha8Rng;
+use rand::{RngExt, SeedableRng};
+
 use crate::chunk::{cell_index, Chunk, CHUNK_SIZE};
 use crate::map::{Partical, ParticalType};
 
@@ -26,15 +29,108 @@ pub struct World {
     /// cost in loaded chunks, memory, and per-tick CPU. The dirty-chunk skip in
     /// [`sim::update`] keeps the extra inactive chunks cheap.
     pub margin_chunks: i32,
+
+    /// Seed for all deterministic simulation streams.
+    ///
+    /// Per-(chunk, tick) sim RNG streams are seeded from this value (mixed with
+    /// the chunk coordinate and the tick), and the world-level spawn stream is
+    /// seeded from it directly. Same seed + same spawn script ⇒ identical
+    /// result (see [`World::hash_deterministic`]).
+    pub seed: u64,
+
+    /// Number of simulation ticks applied since creation or the last
+    /// [`World::clear`]. Incremented by [`crate::sim::update`] and mixed into
+    /// every chunk's per-tick RNG stream seed.
+    pub tick: u64,
+
+    /// World-level RNG for single-threaded spawns (player paint, scripted
+    /// level edits). Advanced once per spawn; seeded from [`World::seed`].
+    /// Simulation randomness does *not* come from here — each chunk draws from
+    /// its own per-(chunk, tick) stream inside [`crate::sim::update`].
+    spawn_rng: ChaCha8Rng,
 }
 
 impl World {
+    /// Sandbox / back-compat constructor: the seed comes from OS entropy, so
+    /// runs are *not* reproducible. Use [`World::with_seed`] for deterministic
+    /// worlds (replays, daily challenges, levels).
     pub fn new() -> Self {
+        World::with_seed(rand::rng().random::<u64>())
+    }
+
+    /// Deterministic constructor: same seed ⇒ same RNG streams ⇒ reproducible
+    /// simulation given the same spawn script.
+    pub fn with_seed(seed: u64) -> Self {
         World {
             chunks: HashMap::new(),
             camera: Camera { x: 0.0, y: 0.0 },
             margin_chunks: 1,
+            seed,
+            tick: 0,
+            spawn_rng: ChaCha8Rng::seed_from_u64(seed),
         }
+    }
+
+    /// Reseed the world's deterministic streams (spawn stream + the base of
+    /// every per-(chunk, tick) sim stream). Does not clear chunks or reset the
+    /// tick; [`World::clear`] + [`World::reseed`] together give a full reset.
+    pub fn reseed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.spawn_rng = ChaCha8Rng::seed_from_u64(seed);
+    }
+
+    /// Discard all loaded chunks and reset tick state.
+    ///
+    /// Chunks are dropped, *not* saved to disk — level application starts from
+    /// a clean board rather than the previous world's persisted state. The
+    /// spawn stream is left as-is; pair with [`World::reseed`] for a fully
+    /// deterministic restart.
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.tick = 0;
+    }
+
+    /// Deterministic spawn helper for player paint and scripted spawns:
+    /// builds the particle from the world-level spawn stream (seeded from
+    /// [`World::seed`], advanced per spawn) and writes it at `(wx, wy)`.
+    ///
+    /// Spawns happen single-threaded in the main loop, so one world-level
+    /// stream is enough for determinism here; simulation randomness lives in
+    /// the per-(chunk, tick) streams inside [`crate::sim::update`].
+    pub fn spawn_at(&mut self, wx: i32, wy: i32, p_type: ParticalType) {
+        let p = Partical::new_with_rng(p_type, &mut self.spawn_rng);
+        self.set_at(wx, wy, p);
+    }
+
+    /// Deterministic content hash of the whole world: every loaded cell's
+    /// (type, colour, lifetime, velocity bits) mixed in chunk-coord order.
+    ///
+    /// Two worlds with the same seed and the same spawn script must produce
+    /// the same hash after the same number of ticks — this is what the replay
+    /// test (and any future daily-challenge / repro-bug-report tooling) checks.
+    pub fn hash_deterministic(&self) -> u64 {
+        let mut coords: Vec<&(i32, i32)> = self.chunks.keys().collect();
+        coords.sort();
+        // FNV-1a over every cell field, in a stable order.
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100_0000_01B3);
+        };
+        for coord in coords {
+            if let Some(chunk) = self.chunks.get(coord) {
+                for p in chunk.cells.iter() {
+                    mix(partical_type_id(&p.partical_type) as u64);
+                    mix(p.color[0] as u64);
+                    mix(p.color[1] as u64);
+                    mix(p.color[2] as u64);
+                    mix(p.lifetime as u64);
+                    mix(p.velocity.vx.to_bits() as u64);
+                    mix(p.velocity.vy.to_bits() as u64);
+                }
+            }
+        }
+        h
     }
 
     /// Ensure a chunk at `coord` is loaded (from disk or fresh Air).
@@ -194,6 +290,21 @@ impl World {
                 self.chunks.insert(coord, chunk);
             }
         }
+    }
+}
+
+/// Stable numeric id for a [`ParticalType`], used by
+/// [`World::hash_deterministic`]. Order is part of the hash contract — do not
+/// renumber without re-running the replay test.
+fn partical_type_id(t: &ParticalType) -> u8 {
+    match t {
+        ParticalType::Air => 0,
+        ParticalType::Sand => 1,
+        ParticalType::Rock => 2,
+        ParticalType::Water => 3,
+        ParticalType::Wood => 4,
+        ParticalType::Fire => 5,
+        ParticalType::Smoke => 6,
     }
 }
 
