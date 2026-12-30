@@ -130,5 +130,10 @@ fn save_chunk(cx: i32, cy: i32, chunk: &Chunk) {
 
 fn load_chunk(cx: i32, cy: i32) -> Option<Chunk> {
     let bytes = std::fs::read(chunk_path(cx, cy)).ok()?;
-    bincode::deserialize(&bytes).ok()
+    let mut chunk: Chunk = bincode::deserialize(&bytes).ok()?;
+    // `active_count` is transient (serde-skipped); rebuild it from the grid so
+    // the dirty-chunk skip in sim::update sees the right value. Old saves made
+    // before this field existed deserialize fine because it is skipped.
+    chunk.recount_active();
+    Some(chunk)
 }

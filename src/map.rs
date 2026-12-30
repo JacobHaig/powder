@@ -22,6 +22,21 @@ pub enum ParticalType {
     Smoke,
 }
 
+impl ParticalType {
+    /// Whether this type takes part in the falling-sand simulation.
+    ///
+    /// `Air`, `Rock` and `Wood` are inert: the simulators treat them as static
+    /// scenery, so a chunk containing only inert particles never needs to be
+    /// simulated. This is the basis of the dirty-chunk skip in `sim::update`.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            ParticalType::Sand | ParticalType::Water | ParticalType::Fire | ParticalType::Smoke
+        )
+    }
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Velocity {
     pub vx: f32,

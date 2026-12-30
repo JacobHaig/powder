@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rand::RngExt;
 use rayon::prelude::*;
@@ -13,32 +13,73 @@ const MAX_VELOCITY: f32 = 20.0;
 // Bresenham line — integer only, no floating point
 // ---------------------------------------------------------------------------
 
-fn line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
-    let mut result = Vec::with_capacity(24);
+/// Zero-allocation Bresenham line iterator.
+///
+/// Yields every cell on the integer line from `(x0, y0)` to `(x1, y1)` inclusive.
+/// Used on the hot path so moving particles no longer allocate a `Vec` per tick.
+struct LineIter {
+    x: i32,
+    y: i32,
+    x1: i32,
+    y1: i32,
+    dx: i32,
+    dy: i32,
+    sx: i32,
+    sy: i32,
+    err: i32,
+    done: bool,
+}
 
+fn line_iter(x0: i32, y0: i32, x1: i32, y1: i32) -> LineIter {
     let dx = (x1 - x0).abs();
     let dy = (y1 - y0).abs();
     let sx = if x0 < x1 { 1 } else { -1 };
     let sy = if y0 < y1 { 1 } else { -1 };
 
-    let mut x = x0;
-    let mut y = y0;
-    let mut err = dx - dy;
-
-    while x != x1 || y != y1 {
-        result.push((x, y));
-        let e2 = 2 * err;
-        if e2 > -dy {
-            err -= dy;
-            x += sx;
-        }
-        if e2 < dx {
-            err += dx;
-            y += sy;
-        }
+    LineIter {
+        x: x0,
+        y: y0,
+        x1,
+        y1,
+        dx,
+        dy,
+        sx,
+        sy,
+        err: dx - dy,
+        done: false,
     }
-    result.push((x1, y1));
-    result
+}
+
+impl Iterator for LineIter {
+    type Item = (i32, i32);
+
+    #[inline]
+    fn next(&mut self) -> Option<(i32, i32)> {
+        if self.done {
+            return None;
+        }
+        let pt = (self.x, self.y);
+        if self.x == self.x1 && self.y == self.y1 {
+            self.done = true;
+        } else {
+            let e2 = 2 * self.err;
+            if e2 > -self.dy {
+                self.err -= self.dy;
+                self.x += self.sx;
+            }
+            if e2 < self.dx {
+                self.err += self.dx;
+                self.y += self.sy;
+            }
+        }
+        Some(pt)
+    }
+}
+
+/// Collect the full integer line — kept for tests and any caller that wants a Vec.
+#[allow(dead_code)]
+fn line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    line_iter(x0, y0, x1, y1).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -114,6 +155,24 @@ impl<'a> ChunkCtx<'a> {
     }
 
     fn swap_checked(&mut self, wx1: i32, wy1: i32, wx2: i32, wy2: i32) -> Option<()> {
+        let (c1, lx1, ly1) = Self::chunk_of(wx1, wy1);
+        let (c2, lx2, ly2) = Self::chunk_of(wx2, wy2);
+
+        // Fast path: both cells live in the chunk we own — swap in place with no
+        // clones and no outgoing bookkeeping. This is the common case for
+        // within-chunk moves on the hot path.
+        if c1 == self.coord && c2 == self.coord {
+            let i1 = lx1 as usize + ly1 as usize * CHUNK_SIZE;
+            let i2 = lx2 as usize + ly2 as usize * CHUNK_SIZE;
+            if i1 < self.chunk.cells.len() && i2 < self.chunk.cells.len() {
+                self.chunk.cells.swap(i1, i2);
+                return Some(());
+            }
+            return None;
+        }
+
+        // Cross-chunk: read both particles, queue the outgoing write, and mirror
+        // the incoming particle into our own chunk.
         let p1 = self.get_at(wx1, wy1)?.clone();
         let p2 = self.get_at(wx2, wy2)?.clone();
         self.set_at(wx2, wy2, p1);
@@ -126,7 +185,7 @@ impl<'a> ChunkCtx<'a> {
 // apply_force — gravity + velocity clamp + Bresenham path
 // ---------------------------------------------------------------------------
 
-fn apply_force(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> Vec<(i32, i32)> {
+fn apply_force(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> LineIter {
     const GRAVITY: f32 = 1.0;
 
     let p = ctx.get_mut_at(wx, wy).unwrap();
@@ -136,7 +195,7 @@ fn apply_force(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> Vec<(i32, i32)> {
 
     let dest_x = wx + p.velocity.vx as i32;
     let dest_y = wy + p.velocity.vy as i32;
-    line(wx, wy, dest_x, dest_y)
+    line_iter(wx, wy, dest_x, dest_y)
 }
 
 // ---------------------------------------------------------------------------
@@ -175,10 +234,14 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         }
     }
 
-    let path = apply_force(ctx, wx, wy);
-    for window in path.windows(2) {
-        let (x1, y1) = window[0];
-        let (x2, y2) = window[1];
+    let mut path = apply_force(ctx, wx, wy);
+    let mut prev = match path.next() {
+        Some(p) => p,
+        None => return,
+    };
+    while let Some(cur) = path.next() {
+        let (x1, y1) = prev;
+        let (x2, y2) = cur;
 
         let p1_is_sand = ctx
             .get_at(x1, y1)
@@ -196,11 +259,10 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
             return;
         }
 
-        if ctx.swap_checked(x1, y1, x2, y2).is_some() {
-            continue;
-        } else {
+        if ctx.swap_checked(x1, y1, x2, y2).is_none() {
             return;
         }
+        prev = cur;
     }
 }
 
@@ -258,10 +320,14 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         }
     }
 
-    let path = apply_force(ctx, wx, wy);
-    for window in path.windows(2) {
-        let (x1, y1) = window[0];
-        let (x2, y2) = window[1];
+    let mut path = apply_force(ctx, wx, wy);
+    let mut prev = match path.next() {
+        Some(p) => p,
+        None => return,
+    };
+    while let Some(cur) = path.next() {
+        let (x1, y1) = prev;
+        let (x2, y2) = cur;
 
         let p1_is_water = ctx
             .get_at(x1, y1)
@@ -279,27 +345,43 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
             return;
         }
 
-        if ctx.swap_checked(x1, y1, x2, y2).is_some() {
-            continue;
-        } else {
+        if ctx.swap_checked(x1, y1, x2, y2).is_none() {
             return;
         }
+        prev = cur;
     }
+}
+
+/// Decay a Fire/Smoke particle's lifetime by one. Returns `true` if the
+/// particle expired this tick (its cell was turned into Air).
+///
+/// The particle is always in the chunk we own (the simulators only run on
+/// own-chunk cells), so expiry decrements that chunk's `active_count` — this
+/// is what lets a chunk whose last fire/smoke died become skip-able.
+fn decay_lifetime(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> bool {
+    let (coord, lx, ly) = ChunkCtx::chunk_of(wx, wy);
+    debug_assert_eq!(coord, ctx.coord);
+    let idx = lx as usize + ly as usize * CHUNK_SIZE;
+    let died = {
+        let p = &mut ctx.chunk.cells[idx];
+        if p.lifetime == 0 {
+            true
+        } else {
+            p.lifetime -= 1;
+            p.lifetime == 0
+        }
+    };
+    if died {
+        ctx.chunk.cells[idx] = Partical::new(ParticalType::Air);
+        ctx.chunk.active_count = ctx.chunk.active_count.saturating_sub(1);
+    }
+    died
 }
 
 fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
     // 1. Lifetime decay
-    {
-        let p = ctx.get_mut_at(wx, wy).unwrap();
-        if p.lifetime == 0 {
-            *p = Partical::new(ParticalType::Air);
-            return;
-        }
-        p.lifetime -= 1;
-        if p.lifetime == 0 {
-            *p = Partical::new(ParticalType::Air);
-            return;
-        }
+    if decay_lifetime(ctx, wx, wy) {
+        return;
     }
 
     // 2. Colour fade toward white
@@ -339,17 +421,8 @@ fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 
 fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
     // 1. Lifetime decay
-    {
-        let p = ctx.get_mut_at(wx, wy).unwrap();
-        if p.lifetime == 0 {
-            *p = Partical::new(ParticalType::Air);
-            return;
-        }
-        p.lifetime -= 1;
-        if p.lifetime == 0 {
-            *p = Partical::new(ParticalType::Air);
-            return;
-        }
+    if decay_lifetime(ctx, wx, wy) {
+        return;
     }
 
     // 2. Spread to adjacent wood — 2% chance per neighbour
@@ -393,6 +466,14 @@ fn simulate_chunk(
     coord: (i32, i32),
     others: &HashMap<(i32, i32), Chunk>,
 ) -> Vec<((i32, i32), u16, u16, Partical)> {
+    // Dirty-chunk skip: a chunk with no Sand/Water/Fire/Smoke has nothing for
+    // the simulators to act on (Air/Rock/Wood are inert), so we can return
+    // without scanning its 1024 cells. This is what keeps empty world space
+    // nearly free to simulate.
+    if !chunk.has_active() {
+        return Vec::new();
+    }
+
     let mut ctx = ChunkCtx {
         chunk,
         coord,
@@ -433,6 +514,13 @@ fn simulate_chunk(
 // ---------------------------------------------------------------------------
 
 pub fn update(world: &mut World) {
+    // Coordinates of chunks whose `is_updated` flags may have been set this tick:
+    // those that actually simulated, plus those that received a cross-chunk
+    // incoming particle carrying `is_updated = true`. Only these need the
+    // end-of-tick reset; every other chunk never had a flag set, so skipping
+    // them is what makes large empty regions nearly free to tick.
+    let mut touched: HashSet<(i32, i32)> = HashSet::new();
+
     for pass in 0..4u8 {
         let pass_col = (pass & 1) as i32;
         let pass_row = (pass >> 1) as i32;
@@ -453,24 +541,44 @@ pub fn update(world: &mut World) {
         }
 
         // Parallel: each pass chunk simulates independently, reads idle chunks.
-        let all_outgoing: Vec<Vec<((i32, i32), u16, u16, Partical)>> = pass_vec
+        // Inert chunks are skipped inside simulate_chunk; we record which chunks
+        // really simulated so the reset below can skip the rest.
+        let results: Vec<((i32, i32), Vec<((i32, i32), u16, u16, Partical)>, bool)> = pass_vec
             .par_iter_mut()
-            .map(|(coord, chunk)| simulate_chunk(chunk, *coord, &others))
+            .map(|(coord, chunk)| {
+                let simulated = chunk.has_active();
+                let outgoing = if simulated {
+                    simulate_chunk(chunk, *coord, &others)
+                } else {
+                    Vec::new()
+                };
+                (*coord, outgoing, simulated)
+            })
             .collect();
 
-        // Merge pass chunks back into others.
+        // Merge pass chunks back into others, remembering the simulated coords.
         for (coord, chunk) in pass_vec {
             others.insert(coord, chunk);
         }
+        for (coord, _, simulated) in results.iter() {
+            if *simulated {
+                touched.insert(*coord);
+            }
+        }
 
         // Apply cross-chunk moves. Only write to Air cells to avoid particle duplication.
-        for (target, lx, ly, p) in all_outgoing.into_iter().flatten() {
+        for (target, lx, ly, p) in results.into_iter().flat_map(|(_, outgoing, _)| outgoing) {
             if let Some(chunk) = others.get_mut(&target) {
                 let is_air = chunk
                     .get_at(lx, ly)
                     .map(|c| c.partical_type == ParticalType::Air)
                     .unwrap_or(false);
                 if is_air {
+                    // An incoming particle that was already simulated carries
+                    // is_updated = true; its new cell must be reset at end of tick.
+                    if p.is_updated {
+                        touched.insert(target);
+                    }
                     chunk.incoming.push((lx, ly, p));
                 }
             }
@@ -478,17 +586,27 @@ pub fn update(world: &mut World) {
 
         for chunk in others.values_mut() {
             for (lx, ly, p) in chunk.incoming.drain(..) {
-                chunk.cells[lx as usize + ly as usize * CHUNK_SIZE] = p;
+                let idx = lx as usize + ly as usize * CHUNK_SIZE;
+                let was_active = chunk.cells[idx].partical_type.is_active();
+                let now_active = p.partical_type.is_active();
+                chunk.cells[idx] = p;
+                if now_active && !was_active {
+                    chunk.active_count += 1;
+                } else if was_active && !now_active {
+                    chunk.active_count = chunk.active_count.saturating_sub(1);
+                }
             }
         }
 
         world.chunks = others;
     }
 
-    // Reset is_updated flags for next frame.
-    for chunk in world.chunks.values_mut() {
-        for p in chunk.cells.iter_mut() {
-            p.is_updated = false;
+    // Reset is_updated flags for the next tick — only for chunks we touched.
+    for coord in touched {
+        if let Some(chunk) = world.chunks.get_mut(&coord) {
+            for p in chunk.cells.iter_mut() {
+                p.is_updated = false;
+            }
         }
     }
 }
@@ -613,4 +731,158 @@ fn line_test_left_down() {
     let test = line(0, -1, -5, -3);
     let exp = vec![(0, -1), (-1, -1), (-2, -2), (-3, -2), (-4, -3), (-5, -3)];
     assert_eq!(test, exp);
+}
+
+// ---------------------------------------------------------------------------
+// Development benchmarks (not part of the normal test run)
+//
+//   cargo test --release --lib -- --ignored --nocapture
+//
+// These build synthetic worlds entirely in memory (ensure_chunk never writes
+// to disk, and update_active_chunks is not called), so they leave no
+// world/chunks/ artifacts behind.
+// ---------------------------------------------------------------------------
+
+/// Deterministic LCG for reproducible synthetic worlds.
+struct BenchRng(u64);
+
+impl BenchRng {
+    fn new(seed: u64) -> Self {
+        BenchRng(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0
+    }
+    fn range(&mut self, lo: u32, hi: u32) -> u32 {
+        lo + ((self.next_u64() >> 33) % (hi - lo + 1) as u64) as u32
+    }
+    fn bool(&mut self) -> bool {
+        self.next_u64() & 1 == 0
+    }
+}
+
+/// Busy-world throughput: 208 chunks, ~52k particles (sand/water/fire/smoke).
+#[test]
+#[ignore]
+fn perf_bench_busy_world() {
+    use std::time::Instant;
+
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13; // 208 chunks
+    const TICKS: u32 = 100;
+
+    let mut world = World::new();
+    let mut rng = BenchRng::new(0x5EED);
+    let mut particle_count = 0usize;
+
+    for cx in 0..CHUNKS_X {
+        for cy in 0..CHUNKS_Y {
+            // Insert directly: no disk access, fully deterministic.
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+            let base_x = cx * CHUNK_SIZE as i32;
+            let base_y = cy * CHUNK_SIZE as i32;
+            // Sand floor: bottom 4 rows.
+            for ly in 0..4u16 {
+                for lx in 0..CHUNK_SIZE as u16 {
+                    world.set_at(
+                        base_x + lx as i32,
+                        base_y + ly as i32,
+                        Partical::new(ParticalType::Sand),
+                    );
+                    particle_count += 1;
+                }
+            }
+            // Water band: rows 4..6.
+            for ly in 4..6u16 {
+                for lx in 0..CHUNK_SIZE as u16 {
+                    world.set_at(
+                        base_x + lx as i32,
+                        base_y + ly as i32,
+                        Partical::new(ParticalType::Water),
+                    );
+                    particle_count += 1;
+                }
+            }
+            // Scattered fire/smoke with long lifetimes so the mix stays put.
+            for _ in 0..60 {
+                let lx = rng.range(0, 31) as i32;
+                let ly = rng.range(6, 31) as i32;
+                let t = if rng.bool() {
+                    ParticalType::Fire
+                } else {
+                    ParticalType::Smoke
+                };
+                let mut p = Partical::new(t);
+                p.lifetime = 1000;
+                world.set_at(base_x + lx, base_y + ly, p);
+                particle_count += 1;
+            }
+        }
+    }
+
+    eprintln!(
+        "perf_bench_busy_world: {} chunks, {} particles",
+        CHUNKS_X * CHUNKS_Y,
+        particle_count
+    );
+
+    // Warm-up ticks: rayon pool spin-up, page faults, cache warming.
+    for _ in 0..5 {
+        update(&mut world);
+    }
+
+    let start = Instant::now();
+    for _ in 0..TICKS {
+        update(&mut world);
+    }
+    let elapsed = start.elapsed();
+
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
+    eprintln!(
+        "perf_bench_busy_world: {:.3} ms/tick over {} ticks ({:.2?} total)",
+        ms_per_tick, TICKS, elapsed
+    );
+}
+
+/// Empty-world overhead: 208 all-Air chunks. Measures the pure per-chunk
+/// cost of a tick (scan + is_updated sweep + pass bookkeeping).
+#[test]
+#[ignore]
+fn perf_bench_empty_world() {
+    use std::time::Instant;
+
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13;
+    const TICKS: u32 = 100;
+
+    let mut world = World::new();
+    for cx in 0..CHUNKS_X {
+        for cy in 0..CHUNKS_Y {
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+        }
+    }
+
+    eprintln!(
+        "perf_bench_empty_world: {} chunks, 0 particles",
+        CHUNKS_X * CHUNKS_Y
+    );
+
+    for _ in 0..5 {
+        update(&mut world);
+    }
+
+    let start = Instant::now();
+    for _ in 0..TICKS {
+        update(&mut world);
+    }
+    let elapsed = start.elapsed();
+
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
+    eprintln!(
+        "perf_bench_empty_world: {:.3} ms/tick over {} ticks ({:.2?} total)",
+        ms_per_tick, TICKS, elapsed
+    );
 }
