@@ -167,6 +167,17 @@ const MENU_ITEMS: [&str; 3] = ["CAMPAIGN", "SANDBOX", "QUIT"];
 /// cells/s at the 100 Hz loop — comparable to the old auto-repeat panning).
 const PAN_CELLS_PER_FRAME: f32 = 2.0;
 
+/// Sandbox zoom: pixels-per-cell levels. Every value must divide both
+/// WINDOW_WIDTH (2000) and WINDOW_HEIGHT (1000) so the cell viewport stays a
+/// whole number of cells and the nearest-neighbour upscale stays crisp. The
+/// lowest level (2) keeps the per-frame cell count manageable; index 1 (4
+/// px/cell) is the default and matches the campaign's fixed viewport.
+const ZOOM_LEVELS: [i32; 7] = [2, 4, 8, 10, 20, 50, 100];
+/// Default zoom level index (4 px/cell — the campaign viewport).
+const DEFAULT_ZOOM_LEVEL: usize = 1;
+/// Holding Shift while panning multiplies this into the pan speed.
+const SHIFT_PAN_MULT: f32 = 3.0;
+
 /// Game mode state machine (game plan §4.5).
 #[derive(PartialEq, Clone, Copy)]
 enum Mode {
@@ -344,7 +355,8 @@ fn start_level(world: &mut world::World, levels: &[Level], idx: usize) -> Option
     // Levels fit one viewport: park the camera at the level origin.
     world.camera.x = 0.0;
     world.camera.y = 0.0;
-    world.update_active_chunks();
+    // Campaign levels are framed for the fixed viewport.
+    world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 
     let quota: Vec<i32> = level.palette.iter().map(|p| p.quota as i32).collect();
     let initial_quota: Vec<u32> = level.palette.iter().map(|p| p.quota).collect();
@@ -482,7 +494,7 @@ pub fn main() {
     let mut event_pump = sdl_context.event_pump().unwrap();
 
     let mut world = world::World::new();
-    world.update_active_chunks();
+    world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 
     // --- session state ---
     let (levels, skipped_levels) = load_campaign();
@@ -495,12 +507,18 @@ pub fn main() {
     let mut level_sel = 0usize;
     let mut tick: u64 = 0;
     let mut campaign: Option<Campaign> = None;
+    // Sandbox zoom: index into ZOOM_LEVELS, plus the pixels-per-cell the current
+    // world texture was built at (the texture is rebuilt when these diverge).
+    let mut zoom_level = DEFAULT_ZOOM_LEVEL;
+    let mut current_ppc = ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL];
 
     // Smoke-test hooks (mirror the env-gated bench mode): used for integration
     // checks and screenshot capture without driving the UI.
     //   POWDER_SMOKE_LEVEL=<n>   start directly in campaign level <n>
     //   POWDER_SMOKE_SANDBOX=1   start directly in sandbox mode
     //   POWDER_SMOKE_LEVELSELECT=1  start directly in the level-select screen
+    //   POWDER_SMOKE_ZOOM=<i>   sandbox at zoom level <i> (a ZOOM_LEVELS index),
+    //                           seeded with a test pattern for headless checks
     if let Ok(n) = std::env::var("POWDER_SMOKE_LEVEL") {
         if let Ok(idx) = n.parse::<usize>() {
             if idx < levels.len() {
@@ -525,6 +543,30 @@ pub fn main() {
         mode = Mode::Sandbox;
     } else if std::env::var_os("POWDER_SMOKE_LEVELSELECT").is_some() {
         mode = Mode::LevelSelect;
+    } else if let Ok(z) = std::env::var("POWDER_SMOKE_ZOOM") {
+        // Boot into the sandbox at a specific zoom level (a ZOOM_LEVELS index)
+        // with a seeded test pattern, so zoom rendering and chunk streaming can
+        // be verified without driving input. The pattern sits inside the region
+        // startup's update_active_chunks loaded, so spawn_at lands.
+        mode = Mode::Sandbox;
+        if let Ok(zi) = z.parse::<usize>() {
+            zoom_level = zi.min(ZOOM_LEVELS.len() - 1);
+        }
+        for y in 20..100 {
+            for x in 40..200 {
+                world.spawn_at(x, y, ParticalType::Rock);
+            }
+        }
+        for y in 20..80 {
+            for x in 240..340 {
+                world.spawn_at(x, y, ParticalType::Water);
+            }
+        }
+        for y in 20..60 {
+            for x in 380..460 {
+                world.spawn_at(x, y, ParticalType::Sand);
+            }
+        }
     }
 
     // Fixed-timestep pacing: real elapsed time accumulates into sim ticks.
@@ -705,42 +747,108 @@ pub fn main() {
             campaign = None;
         }
 
-        // Mouse wheel cycles brush size (4/8/12/20 cells). Scroll away from
-        // the user = bigger brush. Persisted in the save file.
+        // Mouse wheel: in the sandbox it zooms (scroll toward the user = zoom
+        // in, away = zoom out), anchored on the cursor so the point under it
+        // stays put. Holding Ctrl turns the wheel back into the brush-size
+        // cycler (4/8/12/20 cells, persisted). Campaign keeps wheel = brush.
         if input.wheel != 0 {
-            let mut steps = input.wheel.unsigned_abs().min(8);
-            while steps > 0 {
-                brush = if input.wheel > 0 {
-                    (brush + 1) % BRUSH_SIZES.len()
-                } else {
-                    (brush + BRUSH_SIZES.len() - 1) % BRUSH_SIZES.len()
-                };
-                steps -= 1;
+            let ctrl = input.is_held(Keycode::LCtrl) || input.is_held(Keycode::RCtrl);
+            if mode == Mode::Sandbox && !ctrl {
+                let old_ppc = ZOOM_LEVELS[zoom_level];
+                let mut steps = input.wheel.unsigned_abs().min(4);
+                while steps > 0 {
+                    zoom_level = if input.wheel > 0 {
+                        zoom_level.saturating_sub(1)
+                    } else {
+                        (zoom_level + 1).min(ZOOM_LEVELS.len() - 1)
+                    };
+                    steps -= 1;
+                }
+                let new_ppc = ZOOM_LEVELS[zoom_level];
+                if new_ppc != old_ppc {
+                    if let Some(px) = input.cursur_pos {
+                        let old_vh = map::WINDOW_HEIGHT as f32 / old_ppc as f32;
+                        let new_vh = map::WINDOW_HEIGHT as f32 / new_ppc as f32;
+                        // World point under the cursor before the zoom…
+                        let wx = world.camera.x + px.x() as f32 / old_ppc as f32;
+                        let wy = world.camera.y + (old_vh - px.y() as f32 / old_ppc as f32);
+                        // …must stay under the cursor after it.
+                        world.camera.x = wx - px.x() as f32 / new_ppc as f32;
+                        world.camera.y = wy - (new_vh - px.y() as f32 / new_ppc as f32);
+                    }
+                }
+            } else {
+                let mut steps = input.wheel.unsigned_abs().min(8);
+                while steps > 0 {
+                    brush = if input.wheel > 0 {
+                        (brush + 1) % BRUSH_SIZES.len()
+                    } else {
+                        (brush + BRUSH_SIZES.len() - 1) % BRUSH_SIZES.len()
+                    };
+                    steps -= 1;
+                }
+                save.brush = brush;
+                write_save(&save);
             }
-            save.brush = brush;
-            write_save(&save);
         }
 
-        // Arrow-key panning stays (sandbox; campaign levels fit one viewport).
+        // Viewport for the current mode: campaign levels are framed for the
+        // fixed 4 px/cell viewport; the sandbox uses the owner's zoom level.
+        // Computed after the wheel/keys handlers so a zoom or mode change this
+        // frame takes effect immediately; the world texture is rebuilt whenever
+        // pixels-per-cell changes.
+        let ppc = if matches!(mode, Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay) {
+            ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL]
+        } else {
+            ZOOM_LEVELS[zoom_level]
+        };
+        let view_w = (map::WINDOW_WIDTH / ppc as usize) as i32;
+        let view_h = (map::WINDOW_HEIGHT / ppc as usize) as i32;
+        if ppc != current_ppc {
+            texture = texture_creator
+                .create_texture(
+                    PixelFormat::XBGR8888,
+                    TextureAccess::Streaming,
+                    view_w as u32,
+                    view_h as u32,
+                )
+                .unwrap();
+            texture.set_scale_mode(ScaleMode::Nearest);
+            current_ppc = ppc;
+        }
+
+        // Panning (sandbox): arrow keys or WASD, Shift to move faster. Speed is
+        // scaled by zoom so a held key moves a consistent number of screen
+        // pixels at any magnification. Campaign levels fit one viewport.
         if mode == Mode::Sandbox {
-            if input.is_held(Keycode::Left) {
-                world.camera.x -= PAN_CELLS_PER_FRAME;
+            let shift = input.is_held(Keycode::LShift) || input.is_held(Keycode::RShift);
+            let speed = PAN_CELLS_PER_FRAME
+                * (ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL] as f32 / ppc as f32)
+                * if shift { SHIFT_PAN_MULT } else { 1.0 };
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            if input.is_held(Keycode::Left) || input.is_held(Keycode::A) {
+                dx -= 1.0;
             }
-            if input.is_held(Keycode::Right) {
-                world.camera.x += PAN_CELLS_PER_FRAME;
+            if input.is_held(Keycode::Right) || input.is_held(Keycode::D) {
+                dx += 1.0;
             }
-            if input.is_held(Keycode::Up) {
-                world.camera.y += PAN_CELLS_PER_FRAME;
+            if input.is_held(Keycode::Up) || input.is_held(Keycode::W) {
+                dy += 1.0;
             }
-            if input.is_held(Keycode::Down) {
-                world.camera.y -= PAN_CELLS_PER_FRAME;
+            if input.is_held(Keycode::Down) || input.is_held(Keycode::S) {
+                dy -= 1.0;
             }
+            world.camera.x += dx * speed;
+            world.camera.y += dy * speed;
         }
 
         // ---- painting / erasing ----
         if let Some(pos) = input.cursur_pos {
-            let wx = world.camera.x as i32 + pos.x();
-            let wy = world.camera.y as i32 + (map::GRID_HEIGHT as i32 - pos.y());
+            // pos is raw window pixels; convert to world cells at the current
+            // zoom (viewport is view_h cells tall, world y increases upward).
+            let wx = world.camera.x as i32 + pos.x() / ppc;
+            let wy = world.camera.y as i32 + (view_h - pos.y() / ppc);
             let radius = BRUSH_SIZES[brush];
             match mode {
                 Mode::Sandbox => {
@@ -813,7 +921,7 @@ pub fn main() {
             // One sim tick per fixed 1/100 s of elapsed time; render every frame.
             let mut ticks = 0;
             while accumulator >= TICK_SECS && ticks < MAX_TICKS_PER_FRAME {
-                world.update_active_chunks();
+                world.update_active_chunks(view_w, view_h);
                 sim::update(&mut world);
                 tick += 1;
                 accumulator -= TICK_SECS;
@@ -847,7 +955,7 @@ pub fn main() {
                 render_level_select(&mut canvas, level_sel, &levels, &save, skipped_levels)
             }
             Mode::Sandbox => {
-                render::draw_texture(&mut canvas, &mut texture, &world);
+                render::draw_texture(&mut canvas, &mut texture, &world, view_w, view_h);
 
                 let chips: Vec<ChipInfo> = SANDBOX_PALETTE
                     .iter()
@@ -877,7 +985,7 @@ pub fn main() {
                 render::draw_hud_bottom(&mut canvas, &hud);
             }
             Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay => {
-                render::draw_texture(&mut canvas, &mut texture, &world);
+                render::draw_texture(&mut canvas, &mut texture, &world, view_w, view_h);
                 if let Some(camp) = &campaign {
                     if let Some(level) = levels.get(camp.index) {
                         let zones: Vec<ZoneRect> = level
@@ -1147,7 +1255,8 @@ fn reset_sandbox(world: &mut world::World) {
     let _ = std::fs::remove_dir_all("world/chunks");
     world.clear();
     world.reseed(world.seed);
-    world.update_active_chunks();
+    // Default viewport; the next frame re-activates for the current zoom.
+    world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 }
 
 /// Paint a filled disc of `p_type` into Air cells around (`wx`, `wy`).

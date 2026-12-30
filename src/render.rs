@@ -7,10 +7,12 @@ use sdl3::video::Window;
 
 const COLORS: usize = 4;
 
-fn world_to_pixels(world: &World) -> Vec<u8> {
-    let width = map::GRID_WIDTH;
-    let height = map::GRID_HEIGHT;
-    let mut pixel = vec![0u8; width * height * COLORS];
+/// Render the `width`×`height` cells of the world whose bottom-left corner is
+/// the camera into an RGBX pixel buffer (row-major, top row first). `width` and
+/// `height` are the viewport in cells, which the caller derives from the current
+/// zoom level — at 4 px/cell that is 500×250, at 8 px/cell it is 250×125, etc.
+fn world_to_pixels(world: &World, width: i32, height: i32) -> Vec<u8> {
+    let mut pixel = vec![0u8; (width as usize) * (height as usize) * COLORS];
 
     let cam_x = world.camera.x as i32;
     let cam_y = world.camera.y as i32;
@@ -18,12 +20,12 @@ fn world_to_pixels(world: &World) -> Vec<u8> {
     for screen_y in 0..height {
         for screen_x in 0..width {
             // screen_y=0 is top; world y increases upward, so flip.
-            let wx = cam_x + screen_x as i32;
-            let wy = cam_y + (height - 1 - screen_y) as i32;
+            let wx = cam_x + screen_x;
+            let wy = cam_y + (height - 1 - screen_y);
 
             let color = world.get_at(wx, wy).map(|p| p.color).unwrap_or([0, 0, 0]);
 
-            let idx = (screen_x + screen_y * width) * COLORS;
+            let idx = ((screen_x + screen_y * width) as usize) * COLORS;
             pixel[idx] = color[0];
             pixel[idx + 1] = color[1];
             pixel[idx + 2] = color[2];
@@ -33,14 +35,20 @@ fn world_to_pixels(world: &World) -> Vec<u8> {
     pixel
 }
 
+/// Upload the world at the current zoom into `texture` (sized `view_w`×`view_h`
+/// cells) and blit it onto the window. The texture was created with nearest
+/// filtering, so the `view_w`×`view_h` → window upscale keeps every cell a crisp
+/// square block instead of interpolating.
 pub fn draw_texture(
     canvas: &mut Canvas<Window>,
     texture: &mut Texture<'_>,
     world: &World,
+    view_w: i32,
+    view_h: i32,
 ) {
-    let pixels = world_to_pixels(world);
+    let pixels = world_to_pixels(world, view_w, view_h);
     texture
-        .update(None, &pixels, map::GRID_WIDTH * COLORS)
+        .update(None, &pixels, (view_w as usize) * COLORS)
         .expect("Error updating texture");
     canvas.copy(texture, None, None).expect("Error copying texture");
 }

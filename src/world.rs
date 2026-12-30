@@ -258,17 +258,19 @@ impl World {
     /// [`World::margin_chunks`] chunks on every side. The default margin of 1 is
     /// the visible-area default; raise it to keep more of the world simulating at
     /// once (see the field docs for the trade-off).
-    pub fn update_active_chunks(&mut self) {
-        use crate::map::{GRID_HEIGHT, GRID_WIDTH};
+    pub fn update_active_chunks(&mut self, view_w: i32, view_h: i32) {
         let cs = CHUNK_SIZE as i32;
         let cam_x = self.camera.x as i32;
         let cam_y = self.camera.y as i32;
         let m = self.margin_chunks.max(0);
-        // Cover the full viewport rect plus `margin_chunks` of buffer each side.
+        // Cover the full viewport rect — `view_w`×`view_h` cells, which the
+        // caller derives from the current zoom level — plus `margin_chunks` of
+        // buffer each side. Zooming out widens the activated region so the
+        // extra visible cells are simulated and rendered, not left as void.
         let min_cx = cam_x.div_euclid(cs) - m;
-        let max_cx = (cam_x + GRID_WIDTH as i32 - 1).div_euclid(cs) + m;
+        let max_cx = (cam_x + view_w - 1).div_euclid(cs) + m;
         let min_cy = cam_y.div_euclid(cs) - m;
-        let max_cy = (cam_y + GRID_HEIGHT as i32 - 1).div_euclid(cs) + m;
+        let max_cy = (cam_y + view_h - 1).div_euclid(cs) + m;
 
         let desired: HashSet<(i32, i32)> = (min_cx..=max_cx)
             .flat_map(|cx| (min_cy..=max_cy).map(move |cy| (cx, cy)))

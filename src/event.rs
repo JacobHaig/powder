@@ -9,15 +9,16 @@
 //! - the wheel accumulates into [`Input::wheel`] (positive = away from user);
 //! - left/right mouse buttons are tracked separately: left paints, right erases.
 
-use powder::map;
 use sdl3::event::Event;
 use sdl3::keyboard::Keycode;
 use sdl3::mouse::{MouseButton, MouseWheelDirection};
 use sdl3::rect::Point;
 
 pub struct Input {
-    /// Last known mouse position in grid coordinates (window pixels scaled by
-    /// GRID/WINDOW), updated on button presses and any mouse motion.
+    /// Last known mouse position in raw window pixels, updated on button
+    /// presses and any mouse motion. The game loop converts this to world
+    /// cells using the current zoom level and camera (see the painting block
+    /// in main.rs), so zooming never desyncs the cursor from the brush.
     pub cursur_pos: Option<Point>,
     /// Left mouse button currently held (painting).
     pub mouse_left: bool,
@@ -54,16 +55,6 @@ impl Input {
     }
 }
 
-/// Map a window pixel x to grid coordinates.
-fn to_grid_x(x: f32) -> i32 {
-    (x * map::GRID_WIDTH as f32 / map::WINDOW_WIDTH as f32) as i32
-}
-
-/// Map a window pixel y to grid coordinates.
-fn to_grid_y(y: f32) -> i32 {
-    (y * map::GRID_HEIGHT as f32 / map::WINDOW_HEIGHT as f32) as i32
-}
-
 /// Poll all pending SDL events into `input`. Call once per frame.
 pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
     for event in event_pump.poll_iter() {
@@ -71,7 +62,7 @@ pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
             Event::Quit { .. } => input.quit = true,
 
             Event::MouseButtonDown { x, y, mouse_btn, .. } => {
-                input.cursur_pos = Some(Point::new(to_grid_x(x), to_grid_y(y)));
+                input.cursur_pos = Some(Point::new(x as i32, y as i32));
                 match mouse_btn {
                     MouseButton::Left => input.mouse_left = true,
                     MouseButton::Right => input.mouse_right = true,
@@ -88,7 +79,7 @@ pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
             Event::MouseMotion { x, y, .. } => {
                 // Track position even without a button held, so a press paints
                 // at the cursor immediately and HUD hover stays possible.
-                input.cursur_pos = Some(Point::new(to_grid_x(x), to_grid_y(y)));
+                input.cursur_pos = Some(Point::new(x as i32, y as i32));
             }
 
             Event::MouseWheel {
