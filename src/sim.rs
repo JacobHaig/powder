@@ -1025,6 +1025,60 @@ impl BenchRng {
     }
 }
 
+/// Disable Windows power throttling for the current process so the benchmark is
+/// not scheduled onto the PC's slow cores. Returns true if the OS accepted it.
+///
+/// With throttling on, this PC runs background programs on its slow cores and
+/// skews benchmark numbers by 20-45%. `ProcessPowerThrottling` with
+/// ControlMask=1 (control the ExecutionTime bit) and StateMask=0 (disable it)
+/// turns throttling off for this process only. Each benchmark is launched as its
+/// own `cargo test` process, so calling this at the start of a bench covers it.
+#[cfg(windows)]
+fn disable_power_throttling() -> bool {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    // PROCESS_INFORMATION_CLASS::ProcessPowerThrottling
+    const PROCESS_POWER_THROTTLING_STATE: u32 = 4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessInformation(
+            h_process: *mut c_void,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_size: u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+    }
+
+    unsafe {
+        let state = ProcessPowerThrottlingState {
+            version: 1,
+            control_mask: 1,
+            state_mask: 0,
+        };
+        let ok = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING_STATE,
+            std::ptr::addr_of!(state).cast::<c_void>().cast_mut(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+        ok != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_power_throttling() -> bool {
+    true
+}
+
 /// Builds the synthetic busy-world benchmark world: a 16×13 grid of chunks
 /// (208 total) carrying a sand floor, a water band, and scattered fire/smoke —
 /// roughly 52k particles. Returns the world and the particle count. Chunks are
@@ -1177,6 +1231,7 @@ fn baseline_update(world: &mut World) {
 #[test]
 #[ignore]
 fn perf_bench_busy_world() {
+    eprintln!("power throttling disabled: {}", disable_power_throttling());
     use std::time::Instant;
 
     const CHUNKS_X: i32 = 16;
@@ -1224,6 +1279,7 @@ fn perf_bench_busy_world() {
 #[test]
 #[ignore]
 fn perf_bench_empty_world() {
+    eprintln!("power throttling disabled: {}", disable_power_throttling());
     use std::time::Instant;
 
     const CHUNKS_X: i32 = 16;
@@ -1276,6 +1332,7 @@ fn perf_bench_empty_world() {
 #[test]
 #[ignore]
 fn perf_bench_busy_baseline() {
+    eprintln!("power throttling disabled: {}", disable_power_throttling());
     use std::time::Instant;
 
     const TICKS: u32 = 100;
@@ -1299,6 +1356,53 @@ fn perf_bench_busy_baseline() {
     let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
     eprintln!(
         "perf_bench_busy_baseline: {:.3} ms/tick over {} ticks ({:.2?} total)",
+        ms_per_tick,
+        TICKS,
+        elapsed
+    );
+}
+
+/// Baseline empty-world overhead: the *same* all-Air world as
+/// `perf_bench_empty_world`, but ticked with the pre-optimisation
+/// `baseline_update` (full-cell scan, no dirty-chunk skip, full reset sweep).
+/// Run it alongside `perf_bench_empty_world` for a clean same-profile
+/// before/after figure of the dirty-chunk skip + touched-only reset — the change
+/// that makes empty world space nearly free.
+#[test]
+#[ignore]
+fn perf_bench_empty_baseline() {
+    eprintln!("power throttling disabled: {}", disable_power_throttling());
+    use std::time::Instant;
+
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13;
+    const TICKS: u32 = 100;
+
+    let mut world = World::new();
+    for cx in 0..CHUNKS_X {
+        for cy in 0..CHUNKS_Y {
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+        }
+    }
+
+    eprintln!(
+        "perf_bench_empty_baseline: {} chunks, 0 particles (pre-optimisation structure)",
+        CHUNKS_X * CHUNKS_Y
+    );
+
+    for _ in 0..5 {
+        baseline_update(&mut world);
+    }
+
+    let start = Instant::now();
+    for _ in 0..TICKS {
+        baseline_update(&mut world);
+    }
+    let elapsed = start.elapsed();
+
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
+    eprintln!(
+        "perf_bench_empty_baseline: {:.3} ms/tick over {} ticks ({:.2?} total)",
         ms_per_tick,
         TICKS,
         elapsed
