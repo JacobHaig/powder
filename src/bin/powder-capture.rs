@@ -560,13 +560,17 @@ fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
         // Label.
         img.draw_text(&chip.label, x, chip_y, [255, 255, 255], fs);
         let label_w = text_width(&chip.label, fs);
-        x += label_w + 8 * fs;
+        // Space each entry clearly from the next: the advance leaves room for
+        // the following chip's hotkey, and the highlight box (below) ends at
+        // this chip's label instead of running into the next hotkey glyph —
+        // the "1 Sand" frame used to touch the "2" of Rock.
+        x += label_w + 16 * fs;
         if i == hud.selected {
             // Re-draw the highlight box now that the full extent is known.
             img.outline_rect(
                 start_x - 2 * fs,
                 chip_y - 2 * fs,
-                x - 8 * fs - start_x + 4 * fs,
+                x - 8 * fs - start_x - 6 * fs,
                 swatch + 4 * fs,
                 [255, 255, 255],
             );
