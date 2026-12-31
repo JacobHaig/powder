@@ -560,6 +560,7 @@ pub fn main() {
         }
     } else if std::env::var_os("POWDER_SMOKE_SANDBOX").is_some() {
         mode = Mode::Sandbox;
+        frame_sandbox_camera(&mut world, map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
         enter_sandbox(&mut world, map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
     } else if std::env::var_os("POWDER_SMOKE_LEVELSELECT").is_some() {
         mode = Mode::LevelSelect;
@@ -633,6 +634,7 @@ pub fn main() {
                             // viewport (+ one chunk of margin).
                             let vw = (map::WINDOW_WIDTH / ZOOM_LEVELS[zoom_level] as usize) as i32;
                             let vh = (map::WINDOW_HEIGHT / ZOOM_LEVELS[zoom_level] as usize) as i32;
+                            frame_sandbox_camera(&mut world, vw, vh);
                             enter_sandbox(&mut world, vw, vh);
                             // Restart pacing so the menu duration doesn't cash
                             // out as catch-up ticks.
@@ -1286,6 +1288,20 @@ fn enter_sandbox(world: &mut world::World, view_w: i32, view_h: i32) {
     let x0 = world.camera.x as i32 - pad;
     let y0 = world.camera.y as i32 - pad;
     terrain::generate_starting_region(world, x0, y0, view_w + 2 * pad, view_h + 2 * pad);
+}
+
+/// Frame the opening sandbox picture: when the camera is still at the default
+/// origin, drop it so the terrain surface sits around 60 % up the viewport —
+/// the composition reads as ground under a gradient sky instead of half-empty
+/// sky. A camera the player has panned is left exactly where they left it.
+/// Only fresh sandbox entries frame; a reset keeps the player's viewpoint.
+fn frame_sandbox_camera(world: &mut world::World, view_w: i32, view_h: i32) {
+    if world.camera.x != 0.0 || world.camera.y != 0.0 {
+        return;
+    }
+    let mid_x = (view_w / 2).max(0);
+    let surf = terrain::height_at(mid_x, world.seed).floor() as f32;
+    world.camera.y = surf - view_h as f32 * 0.6;
 }
 
 /// Reset the sandbox world to a freshly generated board.
