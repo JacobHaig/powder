@@ -465,7 +465,11 @@ fn simulate_smoke(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         }
     }
     if ctx.rng.random_bool(0.3) {
-        let side = if ctx.rng.random_bool(0.5) { wx - 1 } else { wx + 1 };
+        let side = if ctx.rng.random_bool(0.5) {
+            wx - 1
+        } else {
+            wx + 1
+        };
         if ctx.is_available(side, wy) {
             ctx.swap_checked(wx, wy, side, wy);
         }
@@ -775,7 +779,7 @@ pub fn update(world: &mut World) {
 
 #[test]
 fn fire_with_lifetime_1_becomes_air_after_update() {
-    use crate::chunk::{CHUNK_SIZE, Chunk};
+    use crate::chunk::{Chunk, CHUNK_SIZE};
     use crate::map::{Partical, ParticalType};
     use crate::world::World;
 
@@ -800,7 +804,7 @@ fn fire_with_lifetime_1_becomes_air_after_update() {
 
 #[test]
 fn smoke_with_lifetime_1_becomes_air_after_update() {
-    use crate::chunk::{CHUNK_SIZE, Chunk};
+    use crate::chunk::{Chunk, CHUNK_SIZE};
     use crate::map::{Partical, ParticalType};
     use crate::world::World;
 
@@ -825,9 +829,9 @@ fn smoke_with_lifetime_1_becomes_air_after_update() {
 
 #[test]
 fn velocity_is_clamped_by_apply_force() {
-    use std::collections::HashMap;
     use crate::chunk::{Chunk, CHUNK_SIZE};
     use crate::map::{Partical, ParticalType};
+    use std::collections::HashMap;
 
     let mut chunk = Chunk::new_empty();
     let others: HashMap<(i32, i32), Chunk> = HashMap::new();
@@ -856,16 +860,8 @@ fn velocity_is_clamped_by_apply_force() {
     let last = path.last().unwrap();
     let dx = (last.0 - wx).abs();
     let dy = (last.1 - wy).abs();
-    assert!(
-        dx <= MAX_VELOCITY as i32,
-        "vx not clamped: dx={}",
-        dx
-    );
-    assert!(
-        dy <= MAX_VELOCITY as i32,
-        "vy not clamped: dy={}",
-        dy
-    );
+    assert!(dx <= MAX_VELOCITY as i32, "vx not clamped: dx={}", dx);
+    assert!(dy <= MAX_VELOCITY as i32, "vy not clamped: dy={}", dy);
 }
 
 #[test]
@@ -908,9 +904,7 @@ fn count_sand_water(world: &World) -> usize {
         .chunks
         .values()
         .flat_map(|c| c.cells.iter())
-        .filter(|p| {
-            p.partical_type == ParticalType::Sand || p.partical_type == ParticalType::Water
-        })
+        .filter(|p| p.partical_type == ParticalType::Sand || p.partical_type == ParticalType::Water)
         .count()
 }
 
@@ -1075,7 +1069,11 @@ fn particle_entering_empty_chunk_is_still_simulated() {
     }
 
     let after = sand_positions(&world);
-    assert_eq!(after.len(), 1, "exactly one sand survives (no loss/duplication)");
+    assert_eq!(
+        after.len(),
+        1,
+        "exactly one sand survives (no loss/duplication)"
+    );
     assert_ne!(
         before[0], after[0],
         "sand that entered an empty chunk must continue to be simulated (move), stuck at {:?}",
@@ -1096,7 +1094,9 @@ fn water_extinguishes_adjacent_fire() {
     use crate::world::World;
 
     let mut world = World::with_seed(7);
-    world.chunks.insert((0, 0), crate::chunk::Chunk::new_empty());
+    world
+        .chunks
+        .insert((0, 0), crate::chunk::Chunk::new_empty());
 
     let wx = (CHUNK_SIZE / 2) as i32;
     let wy = (CHUNK_SIZE / 2) as i32;
@@ -1104,7 +1104,12 @@ fn water_extinguishes_adjacent_fire() {
     // Water at (wx-1, wy) ringed by Rock so it cannot flow away before the
     // fire (higher cell index, simulated after the water) checks its neighbours.
     world.set_at(wx - 1, wy, Partical::new(ParticalType::Water));
-    for (rx, ry) in [(wx - 2, wy - 1), (wx - 2, wy), (wx - 1, wy - 1), (wx, wy - 1)] {
+    for (rx, ry) in [
+        (wx - 2, wy - 1),
+        (wx - 2, wy),
+        (wx - 1, wy - 1),
+        (wx, wy - 1),
+    ] {
         world.set_at(rx, ry, Partical::new(ParticalType::Rock));
     }
     world.set_at(wx, wy, Partical::new(ParticalType::Fire));
@@ -1137,13 +1142,20 @@ fn water_extinguishes_fire_with_blocked_above() {
     use crate::world::World;
 
     let mut world = World::with_seed(7);
-    world.chunks.insert((0, 0), crate::chunk::Chunk::new_empty());
+    world
+        .chunks
+        .insert((0, 0), crate::chunk::Chunk::new_empty());
 
     let wx = (CHUNK_SIZE / 2) as i32;
     let wy = (CHUNK_SIZE / 2) as i32;
 
     world.set_at(wx - 1, wy, Partical::new(ParticalType::Water));
-    for (rx, ry) in [(wx - 2, wy - 1), (wx - 2, wy), (wx - 1, wy - 1), (wx, wy - 1)] {
+    for (rx, ry) in [
+        (wx - 2, wy - 1),
+        (wx - 2, wy),
+        (wx - 1, wy - 1),
+        (wx, wy - 1),
+    ] {
         world.set_at(rx, ry, Partical::new(ParticalType::Rock));
     }
     world.set_at(wx, wy, Partical::new(ParticalType::Fire));
@@ -1197,7 +1209,9 @@ fn seeded_replay_produces_identical_world_hash() {
         // Fresh in-memory chunks only — never touch the on-disk world state.
         for cx in 0..3i32 {
             for cy in 0..3i32 {
-                world.chunks.insert((cx, cy), crate::chunk::Chunk::new_empty());
+                world
+                    .chunks
+                    .insert((cx, cy), crate::chunk::Chunk::new_empty());
             }
         }
 
@@ -1253,7 +1267,8 @@ impl BenchRng {
         BenchRng(seed)
     }
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0
+        self.0 = self
+            .0
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         self.0
@@ -1605,9 +1620,7 @@ fn perf_bench_busy_baseline() {
     let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
     eprintln!(
         "perf_bench_busy_baseline: {:.3} ms/tick over {} ticks ({:.2?} total)",
-        ms_per_tick,
-        TICKS,
-        elapsed
+        ms_per_tick, TICKS, elapsed
     );
     eprintln!(
         "perf_bench_busy_baseline end-state: sand+water={} (initial {})",
@@ -1657,8 +1670,6 @@ fn perf_bench_empty_baseline() {
     let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / TICKS as f64;
     eprintln!(
         "perf_bench_empty_baseline: {:.3} ms/tick over {} ticks ({:.2?} total)",
-        ms_per_tick,
-        TICKS,
-        elapsed
+        ms_per_tick, TICKS, elapsed
     );
 }

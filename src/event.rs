@@ -61,7 +61,9 @@ pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
         match event {
             Event::Quit { .. } => input.quit = true,
 
-            Event::MouseButtonDown { x, y, mouse_btn, .. } => {
+            Event::MouseButtonDown {
+                x, y, mouse_btn, ..
+            } => {
                 input.cursur_pos = Some(Point::new(x as i32, y as i32));
                 match mouse_btn {
                     MouseButton::Left => input.mouse_left = true,
@@ -82,9 +84,7 @@ pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
                 input.cursur_pos = Some(Point::new(x as i32, y as i32));
             }
 
-            Event::MouseWheel {
-                y, direction, ..
-            } => {
+            Event::MouseWheel { y, direction, .. } => {
                 let sign = match direction {
                     MouseWheelDirection::Normal => 1,
                     MouseWheelDirection::Flipped => -1,
@@ -107,7 +107,8 @@ pub fn get_mouse_event(event_pump: &mut sdl3::EventPump, input: &mut Input) {
             }
 
             Event::KeyUp {
-                keycode: Some(keycode), ..
+                keycode: Some(keycode),
+                ..
             } => {
                 input.held.retain(|held| *held != keycode);
             }

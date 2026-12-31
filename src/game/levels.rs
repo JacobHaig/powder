@@ -150,9 +150,7 @@ const TERRAIN_RNG_DOMAIN: u64 = 0x7E52_7E41_DEAD_BEAF;
 pub fn apply_level(world: &mut World, level: &Level) -> Result<(), LevelError> {
     let (w, h) = level.size;
     if w == 0 || h == 0 {
-        return Err(LevelError::BadTerrain(
-            "level size must be non-zero".into(),
-        ));
+        return Err(LevelError::BadTerrain("level size must be non-zero".into()));
     }
 
     // Full deterministic reset: drop the old board, reseed from the level.
@@ -164,7 +162,9 @@ pub fn apply_level(world: &mut World, level: &Level) -> Result<(), LevelError> {
     let cy_max = (h - 1) / CHUNK_SIZE;
     for cy in 0..=cy_max {
         for cx in 0..=cx_max {
-            world.chunks.insert((cx as i32, cy as i32), Chunk::new_empty());
+            world
+                .chunks
+                .insert((cx as i32, cy as i32), Chunk::new_empty());
         }
     }
 
@@ -216,9 +216,7 @@ fn decode_rle(
 /// resolve, RLE terrain covers the grid exactly.
 fn validate(level: &Level) -> Result<(), LevelError> {
     if level.size.0 == 0 || level.size.1 == 0 {
-        return Err(LevelError::BadTerrain(
-            "level size must be non-zero".into(),
-        ));
+        return Err(LevelError::BadTerrain("level size must be non-zero".into()));
     }
 
     let mut seen_ids = std::collections::HashSet::new();
@@ -354,22 +352,10 @@ mod tests {
 
         // Terrain spawned where the runs say: rock floor row, sand band,
         // air above.
-        assert_eq!(
-            w1.get_at(0, 0).unwrap().partical_type,
-            ParticalType::Rock
-        );
-        assert_eq!(
-            w1.get_at(63, 0).unwrap().partical_type,
-            ParticalType::Rock
-        );
-        assert_eq!(
-            w1.get_at(5, 3).unwrap().partical_type,
-            ParticalType::Sand
-        );
-        assert_eq!(
-            w1.get_at(5, 10).unwrap().partical_type,
-            ParticalType::Air
-        );
+        assert_eq!(w1.get_at(0, 0).unwrap().partical_type, ParticalType::Rock);
+        assert_eq!(w1.get_at(63, 0).unwrap().partical_type, ParticalType::Rock);
+        assert_eq!(w1.get_at(5, 3).unwrap().partical_type, ParticalType::Sand);
+        assert_eq!(w1.get_at(5, 10).unwrap().partical_type, ParticalType::Air);
 
         // Chunks covering [0,64)×[0,32) are loaded — exactly two chunks
         // (64 wide = 2 chunks, 32 tall = 1 chunk row); nothing else.
@@ -407,7 +393,8 @@ mod tests {
         let level = sample_level();
         let json = serde_json::to_string_pretty(&level).unwrap();
 
-        let path = std::env::temp_dir().join(format!("powder_test_level_{}.json", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("powder_test_level_{}.json", std::process::id()));
 
         // Happy path.
         std::fs::write(&path, &json).unwrap();
@@ -440,10 +427,7 @@ mod tests {
         let mut bad_terrain = sample_level();
         bad_terrain.terrain = Terrain::Rle(vec![(ParticalType::Sand, 10)]);
         std::fs::write(&path, serde_json::to_string(&bad_terrain).unwrap()).unwrap();
-        assert!(matches!(
-            load_level(&path),
-            Err(LevelError::BadTerrain(_))
-        ));
+        assert!(matches!(load_level(&path), Err(LevelError::BadTerrain(_))));
 
         // Not valid JSON at all: Json.
         std::fs::write(&path, "{ not json").unwrap();
