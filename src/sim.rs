@@ -775,13 +775,15 @@ pub fn update(world: &mut World) {
 
 #[test]
 fn fire_with_lifetime_1_becomes_air_after_update() {
-    use crate::chunk::CHUNK_SIZE;
+    use crate::chunk::{CHUNK_SIZE, Chunk};
     use crate::map::{Partical, ParticalType};
     use crate::world::World;
 
     let mut world = World::new();
-    world.ensure_chunk((0, 0));
-    world.ensure_chunk((0, 1)); // fire may try to spawn smoke above
+    // Clean in-memory chunks: a unit test must never pull world/chunks/ from
+    // disk, or particles a prior game run left there leak in and break it.
+    world.chunks.insert((0, 0), Chunk::new_empty());
+    world.chunks.insert((0, 1), Chunk::new_empty()); // fire may try to spawn smoke above
 
     let wx = (CHUNK_SIZE / 2) as i32;
     let wy = (CHUNK_SIZE / 2) as i32;
@@ -798,13 +800,15 @@ fn fire_with_lifetime_1_becomes_air_after_update() {
 
 #[test]
 fn smoke_with_lifetime_1_becomes_air_after_update() {
-    use crate::chunk::CHUNK_SIZE;
+    use crate::chunk::{CHUNK_SIZE, Chunk};
     use crate::map::{Partical, ParticalType};
     use crate::world::World;
 
     let mut world = World::new();
-    world.ensure_chunk((0, 0));
-    world.ensure_chunk((0, 1)); // smoke may try to rise into this chunk
+    // Clean in-memory chunks: a unit test must never pull world/chunks/ from
+    // disk, or particles a prior game run left there leak in and break it.
+    world.chunks.insert((0, 0), Chunk::new_empty());
+    world.chunks.insert((0, 1), Chunk::new_empty()); // smoke may try to rise into this chunk
 
     let wx = (CHUNK_SIZE / 2) as i32;
     let wy = (CHUNK_SIZE / 2) as i32;
