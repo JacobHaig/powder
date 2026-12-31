@@ -20,24 +20,33 @@
 //! Features, built only from the existing seven elements:
 //!
 //! * Rolling hills: multi-octave value noise forms a heightmap; sand (a few
-//!   cells to ~17 deep) caps rock below it.
-//! * Basins dipping below [`WATER_LEVEL`] fill with water — lakes and pools.
-//! * Rock outcrops and subtle strata banding break the sand near the surface;
-//!   noise-threshold caves carve air pockets underground.
+//!   cells to ~17 deep) caps rock below it, with a thin grass/soil crust on
+//!   dry land.
+//! * Basins dipping below [`WATER_LEVEL`] fill with water — lakes and pools
+//!   at least [`MIN_WATER_DEPTH`] deep, graded from a light surface line to
+//!   a darker, less saturated blue with depth.
+//! * Rock outcrops break the sand near the surface — above ground they must
+//!   be supported from below, so no loose bits float in the sky — and the
+//!   rock itself carries uneven, softly-bordered strata that lean with the
+//!   hills in a few subtly different shades.
+//! * Noise-threshold caves carve air pockets underground, ending on an
+//!   uneven per-column floor instead of one flat plane.
+//! * Air gets two looks: a soft sky gradient above ground and a dark, slightly
+//!   warm backdrop inside caves (see [`air_colour_at`]).
 //! * Wood trees (trunk + canopy — no leaves/Plant yet) scatter over dry land
 //!   at noise-modulated density, with a local-minimum roll guaranteeing trunk
 //!   spacing and chunk-boundary-consistent placement.
 //!
-//! Determinism: generation draws colour jitter from a ChaCha8 stream seeded
-//! by (world seed, chunk coord) — never the thread rng — and every feature is
-//! a pure function of (seed, wx, wy), so regeneration is bit-identical and
+//! Determinism: every cell colour is a pure function of (seed, wx, wy) plus
+//! a small jitter drawn from a ChaCha8 stream seeded by (world seed, chunk
+//! coord) — never the thread rng — so regeneration is bit-identical and
 //! [`World::hash_deterministic`] stays reproducible.
 
 use rand::rngs::ChaCha8Rng;
-use rand::SeedableRng;
+use rand::{RngExt, SeedableRng};
 
 use crate::chunk::{cell_index, Chunk, CHUNK_SIZE};
-use crate::map::{Partical, ParticalType};
+use crate::map::{Partical, ParticalType, Velocity};
 use crate::world::World;
 
 // ---------------------------------------------------------------------------
@@ -61,6 +70,9 @@ const DOMAIN_DETAIL: u64 = 0xC2B2_9A71_3D0F_8855;
 const DOMAIN_SAND: u64 = 0x5A17_6E42_9B8C_2D03;
 const DOMAIN_OUTCROP: u64 = 0xE91F_04C6_77A2_5B81;
 const DOMAIN_CAVE: u64 = 0x37B8_D2E5_19F4_6A20;
+const DOMAIN_CAVE_FLOOR: u64 = 0x61C4_8B02_D95E_1F73;
+const DOMAIN_CAVE_GRAIN: u64 = 0xB2E7_5A90_4C18_6D3F;
+const DOMAIN_STRATA: u64 = 0x4F86_2D17_C05A_9B6E;
 const DOMAIN_TREE: u64 = 0x8D46_1F0B_A3C7_9E52;
 const DOMAIN_FOREST: u64 = 0x246A_B813_5C90_DF77;
 
@@ -154,6 +166,11 @@ fn fbm_2d(x: f64, y: f64, seed: u64, octaves: u32) -> f64 {
 /// default starting window, while ~78 % of the landscape stays dry hill.
 pub const WATER_LEVEL: i32 = 128;
 
+/// Minimum lake depth (cells): a column only holds water when its surface
+/// dips at least this far below [`WATER_LEVEL`]. Thin one-to-two-cell films
+/// lying over flat sand read as generation leftovers, not water.
+const MIN_WATER_DEPTH: i32 = 3;
+
 /// Mean surface height and hill amplitude (world-y). The surface stays in
 /// roughly [98, 178]; the default 250-cell viewport sees sky, hills, and
 /// shallow ground at once.
@@ -188,11 +205,18 @@ const OUTCROP_THRESHOLD: f64 = 0.66;
 /// inside the sand layer would collapse the whole surface column above it on
 /// the first sim tick. Carving only in the rock strata below keeps caves
 /// stable (rock is inert) and makes them a discovery for digging.
+///
+/// The floor is not one flat plane: [`cave_floor_at`] raises it by a per-column
+/// noise amount (`CAVE_FLOOR`..`CAVE_FLOOR + CAVE_FLOOR_RISE`), so cave
+/// bottoms end at uneven depths instead of ending on a cut plane.
 const CAVE_CEILING: i32 = 20;
 const CAVE_FLOOR: i32 = 24;
 const CAVE_WAVELENGTH: f64 = 33.0;
 /// ~21 % of the cave band (measured) — connected systems, not swiss cheese.
 const CAVE_THRESHOLD: f64 = 0.66;
+/// Wavelength and rise of the uneven cave floor (per-column noise).
+const CAVE_FLOOR_WAVELENGTH: f64 = 47.0;
+const CAVE_FLOOR_RISE: i32 = 12;
 
 /// Trees: trunk height, canopy radius, and the column-roll rules. A tree
 /// stands where its column roll is below the local forest density *and* is a
@@ -200,21 +224,126 @@ const CAVE_THRESHOLD: f64 = 0.66;
 /// of at least 3 cells without any global state, keeping placement identical
 /// no matter which chunk generates a given column.
 const TREE_WINDOW: i32 = 2;
-const TREE_TRUNK_MIN: i32 = 4;
-const TREE_TRUNK_MAX: i32 = 7;
-const TREE_CANOPY_MIN: i32 = 2;
-const TREE_CANOPY_MAX: i32 = 3;
-/// Forest density = base + amp * noise: patchy groves from ~2 % to ~13 % of
-/// columns, modulated on a ~97-cell wavelength.
-const TREE_DENSITY_BASE: f64 = 0.02;
-const TREE_DENSITY_AMP: f64 = 0.11;
+const TREE_TRUNK_MIN: i32 = 5;
+const TREE_TRUNK_MAX: i32 = 9;
+const TREE_CANOPY_MIN: i32 = 3;
+const TREE_CANOPY_MAX: i32 = 4;
+/// Forest density = base + amp * noise: patchy groves from ~3 % to ~17 % of
+/// columns, modulated on a ~97-cell wavelength. (The local-minimum rule keeps
+/// roughly a fifth of those columns, so a 500-cell view shows a dozen or so
+/// trees — visible without becoming a forest everywhere.)
+const TREE_DENSITY_BASE: f64 = 0.03;
+const TREE_DENSITY_AMP: f64 = 0.14;
 const TREE_DENSITY_WAVELENGTH: f64 = 97.0;
 /// Trees need dry land: surface at least this far above the water table.
 const TREE_DRY_MARGIN: i32 = 2;
 /// ...and gentle ground: |h(x+1) − h(x−1)| at most this many cells.
 const TREE_SLOPE_MAX: i32 = 3;
 /// Canopy margin: trunks/canopies reach this far beyond a chunk's columns.
+/// Must be >= [`TREE_CANOPY_MAX`] so canopies crossing a seam agree.
 const TREE_MARGIN: i32 = 4;
+
+// ---------------------------------------------------------------------------
+// Surface looks — the palette the world is painted with
+// ---------------------------------------------------------------------------
+//
+// Every generated cell colour is a pure function of (seed, wx, wy) plus a
+// small jitter, so chunks stitch seamlessly and regenerated worlds are
+// bit-identical. The renderer can recompute air colours the same way (see
+// [`air_colour_at`]), which is what keeps the game and headless captures
+// showing the same picture.
+
+/// Sky gradient: pale, slightly warm haze at the horizon easing into a soft
+/// blue overhead. `SKY_GRAD_LO`/`SKY_GRAD_HI` are the world-y where the
+/// gradient starts and ends; outside that range the ends clamp, so panning
+/// up or down keeps a stable look.
+const SKY_HORIZON: [u8; 3] = [204, 220, 224];
+const SKY_TOP: [u8; 3] = [116, 164, 206];
+const SKY_GRAD_LO: f64 = 96.0;
+const SKY_GRAD_HI: f64 = 268.0;
+
+/// Cave backdrop: dark and slightly warm, darkening gently with depth below
+/// the surface. Keeps dug caves reading as enclosed space instead of holes
+/// punched in bright rock.
+const CAVE_SHALLOW: [u8; 3] = [42, 33, 27];
+const CAVE_DEEP: [u8; 3] = [22, 17, 14];
+/// Depth (cells) over which the cave backdrop reaches its darkest.
+const CAVE_DEPTH_NORM: f64 = 56.0;
+
+/// Rock strata: four subtly different shades (warm grey, mid grey, cool grey,
+/// umber-grey) banded into uneven layers with soft borders. The band
+/// coordinate is warped by noise (uneven layer thickness) and shifted with the
+/// local surface height (strata lean with the hills).
+const ROCK_SHADES: [[u8; 3]; 4] = [
+    [129, 122, 111],
+    [117, 112, 107],
+    [104, 106, 112],
+    [121, 111, 95],
+];
+/// Mean band thickness (cells).
+const STRATA_BAND_HEIGHT: f64 = 11.0;
+/// Wavelength and amplitude of the layer-thickness warp.
+const STRATA_WARP_WAVELENGTH: f64 = 31.0;
+const STRATA_WARP: f64 = 10.0;
+/// How strongly strata follow the hills: fraction of the local surface's
+/// deviation from [`SURFACE_BASE`] added to the band coordinate.
+const STRATA_FOLLOW: f64 = 0.3;
+
+/// Water: a darker, less saturated blue than the old flat (0, 50, 255),
+/// deepening with depth below the water table, plus a light line on the
+/// surface cell.
+const WATER_SHALLOW: [u8; 3] = [74, 116, 154];
+const WATER_DEEP: [u8; 3] = [28, 52, 90];
+const WATER_SURFACE: [u8; 3] = [138, 184, 204];
+/// Depth (cells) over which water reaches its darkest.
+const WATER_DEPTH_NORM: f64 = 24.0;
+
+/// Thin grass/soil crust on top of dry sand: one grass cell, one soil cell.
+const GRASS: [u8; 3] = [92, 124, 62];
+const SOIL: [u8; 3] = [98, 76, 52];
+
+/// Tree woods: trunks stay dark brown, canopies shift a touch lighter and
+/// olive so crowns read against both sky and trunks.
+const WOOD_TRUNK: [u8; 3] = [56, 39, 25];
+const WOOD_CANOPY: [u8; 3] = [68, 62, 32];
+
+/// Sand base colour — the same band [`crate::map::color_lookup_with_rng`]
+/// jitters around, so generated sand matches painted sand.
+const SAND_TINT: [u8; 3] = [192, 178, 128];
+
+/// Linear blend between two RGB colours; `t` clamps to [0, 1].
+fn lerp3(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |i: usize| (a[i] as f64 + (b[i] as f64 - a[i] as f64) * t).round() as i32;
+    [mix(0) as u8, mix(1) as u8, mix(2) as u8]
+}
+
+/// Add a signed delta to every channel, clamped.
+fn shade(c: [u8; 3], d: i32) -> [u8; 3] {
+    [0, 1, 2].map(|i| (c[i] as i32 + d).clamp(0, 255) as u8)
+}
+
+/// Build a particle of `p_type` with base colour `base` plus per-channel
+/// jitter of ±`amt` from the chunk's seeded stream. Lifetime stays 0 — only
+/// Fire/Smoke carry one, and terrain never spawns them.
+fn jittered_particle(
+    p_type: ParticalType,
+    base: [u8; 3],
+    amt: i8,
+    rng: &mut ChaCha8Rng,
+) -> Partical {
+    Partical {
+        partical_type: p_type,
+        velocity: Velocity::default(),
+        is_updated: false,
+        color: [
+            base[0].saturating_add_signed(rng.random_range(-amt..=amt)),
+            base[1].saturating_add_signed(rng.random_range(-amt..=amt)),
+            base[2].saturating_add_signed(rng.random_range(-amt..=amt)),
+        ],
+        lifetime: 0,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public terrain queries (pure functions of seed + coordinates)
@@ -250,10 +379,22 @@ pub fn is_outcrop(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
     ) > OUTCROP_THRESHOLD
 }
 
+/// Lowest world-y a cave may occupy in column `wx`: `CAVE_FLOOR` raised by a
+/// per-column noise amount, so cave bottoms end at uneven depths instead of
+/// ending on one flat cut plane.
+fn cave_floor_at(wx: i32, seed: u64) -> i32 {
+    let n = fbm_1d(
+        wx as f64 / CAVE_FLOOR_WAVELENGTH,
+        mix64(seed ^ DOMAIN_CAVE_FLOOR),
+        2,
+    );
+    CAVE_FLOOR + (n * CAVE_FLOOR_RISE as f64) as i32
+}
+
 /// Whether (`wx`, `wy`) is carved cave: a noise-threshold air pocket that
-/// stays `CAVE_CEILING` below the surface and above `CAVE_FLOOR`.
+/// stays `CAVE_CEILING` below the surface and above the uneven [`cave_floor_at`].
 pub fn is_cave(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
-    if wy > h - CAVE_CEILING || wy < CAVE_FLOOR {
+    if wy > h - CAVE_CEILING || wy < cave_floor_at(wx, seed) {
         return false;
     }
     fbm_2d(
@@ -329,52 +470,156 @@ fn chunk_color_seed(seed: u64, cx: i32, cy: i32) -> u64 {
     mix64(seed ^ mix64(packed) ^ 0x7E33_ED5E_2A61_9C47)
 }
 
-/// Subtle horizontal strata banding on rock, so dug cliffs show layers.
-/// Pure function of world-y — deterministic and stable across regeneration.
-fn apply_strata(p: &mut Partical, wy: i32) {
-    const BAND_FACTORS: [f32; 3] = [0.86, 1.0, 1.14];
-    // rem_euclid: `%` keeps the dividend's sign, which would index out of
-    // bounds for negative world-y.
-    let f = BAND_FACTORS[wy.div_euclid(9).rem_euclid(3) as usize];
-    for c in p.color.iter_mut() {
-        *c = (*c as f32 * f).round().clamp(0.0, 255.0) as u8;
+// ---------------------------------------------------------------------------
+// Cell colours — pure functions of (seed, wx, wy)
+// ---------------------------------------------------------------------------
+
+/// Sky colour at world-y `wy`: a soft vertical gradient, pale haze at the
+/// horizon easing into blue overhead. Pure function of `wy`, seamless across
+/// chunks and views — and cheap enough for the renderer to recompute per
+/// frame, so Air the sim creates matches generated Air exactly.
+pub fn sky_colour(wy: i32) -> [u8; 3] {
+    let t = (wy as f64 - SKY_GRAD_LO) / (SKY_GRAD_HI - SKY_GRAD_LO);
+    lerp3(SKY_HORIZON, SKY_TOP, smoothstep(t.clamp(0.0, 1.0)))
+}
+
+/// Cave backdrop colour: dark and slightly warm, darkening with depth below
+/// the surface, plus a faint per-cell grain so large cave faces aren't flat.
+fn cave_colour(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
+    let depth = (h - wy).clamp(0, CAVE_DEPTH_NORM as i32) as f64 / CAVE_DEPTH_NORM;
+    let base = lerp3(CAVE_SHALLOW, CAVE_DEEP, depth);
+    let grain = (lattice2(wx as i64, wy as i64, mix64(seed ^ DOMAIN_CAVE_GRAIN)) * 7.0) as i32 - 3;
+    shade(base, grain)
+}
+
+/// Colour of an Air cell at (`wx`, `wy`) given the column's surface height
+/// `h`: the sky gradient above ground, the dark warm cave backdrop at or
+/// below it. This is the "two looks for air" — the generator bakes it into
+/// fresh Air cells (what headless captures read) and the renderer applies it
+/// on top (what the game window shows), so both agree and simulated Air
+/// (holes left by falling sand, erased cells) matches generated Air.
+pub fn air_colour_at(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
+    if wy > h {
+        sky_colour(wy)
+    } else {
+        cave_colour(wx, wy, h, seed)
     }
 }
 
-/// Element type of the cell at (`wx`, `wy`) for surface height `h` and sand
-/// thickness `sand_d`, before trees are overlaid.
-fn cell_type(wx: i32, wy: i32, h: i32, sand_d: i32, seed: u64) -> ParticalType {
+/// Rock strata colour at (`wx`, `wy`): uneven layers of subtly different
+/// shades with soft borders. The band coordinate is warped by noise (uneven
+/// layer thickness) and shifted with the local surface height (strata lean
+/// with the hills instead of cutting across them level). Pure function —
+/// deterministic and stable across regeneration.
+fn rock_strata_colour(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
+    let warp = (fbm_1d(
+        wx as f64 / STRATA_WARP_WAVELENGTH,
+        mix64(seed ^ DOMAIN_STRATA),
+        2,
+    ) - 0.5)
+        * STRATA_WARP;
+    let follow = (h as f64 - SURFACE_BASE) * STRATA_FOLLOW;
+    let v = (wy as f64 + warp + follow) / STRATA_BAND_HEIGHT;
+    let band = v.floor();
+    let frac = v - band;
+    let n_shades = ROCK_SHADES.len() as f64;
+    // rem_euclid: `%` keeps the dividend's sign, which would index out of
+    // bounds for negative world-y.
+    let i0 = band.rem_euclid(n_shades) as usize;
+    let i1 = (band + 1.0).rem_euclid(n_shades) as usize;
+    // Soft border: blend across the top 30 % of each band into the next.
+    let t = smoothstep(((frac - 0.7) / 0.3).clamp(0.0, 1.0));
+    lerp3(ROCK_SHADES[i0], ROCK_SHADES[i1], t)
+}
+
+/// Water colour at (`wx`, `wy`): a darker, less saturated blue than the old
+/// flat (0, 50, 255), deepening with depth below the water table, plus a
+/// light line on the surface cell.
+fn water_colour(wy: i32) -> [u8; 3] {
+    let depth = (WATER_LEVEL - wy).clamp(0, (WATER_DEPTH_NORM * 2.0) as i32) as f64;
+    let mut c = lerp3(
+        WATER_SHALLOW,
+        WATER_DEEP,
+        smoothstep(depth / WATER_DEPTH_NORM),
+    );
+    if wy == WATER_LEVEL {
+        // Light line at the surface.
+        c = lerp3(c, WATER_SURFACE, 0.65);
+    }
+    c
+}
+
+/// What a cell's sand carries on top: none, a grass crust, or the soil band
+/// under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Coat {
+    None,
+    Grass,
+    Soil,
+}
+
+/// Whether an above-surface outcrop patch at `wy` stands on solid ground:
+/// every cell from the surface up to `wy - 1` must itself be outcrop rock,
+/// so rocky caps grow out of the ground instead of floating in the sky.
+fn supported_outcrop(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
+    (h..wy).all(|k| is_outcrop(wx, k, h, seed))
+}
+
+/// Element type and surface coat of the cell at (`wx`, `wy`) for surface
+/// height `h` and sand thickness `sand_d`, before trees are overlaid.
+fn cell_type_coat(wx: i32, wy: i32, h: i32, sand_d: i32, seed: u64) -> (ParticalType, Coat) {
     // Outcrops first: rock patches at/above the surface win over everything.
-    if is_outcrop(wx, wy, h, seed) {
-        return ParticalType::Rock;
+    // Above the surface a patch must be supported from below — loose bits
+    // floating in the sky read as glitches, not geology — and lake columns
+    // stay clear of above-bed rock, which would displace the water and leave
+    // one-to-two-cell films standing on the rock instead.
+    let holds_water = h <= WATER_LEVEL - MIN_WATER_DEPTH;
+    if is_outcrop(wx, wy, h, seed)
+        && (wy <= h || (!holds_water && supported_outcrop(wx, wy, h, seed)))
+    {
+        return (ParticalType::Rock, Coat::None);
     }
     if wy <= h {
         // Caves carve air pockets into the underground.
         if is_cave(wx, wy, h, seed) {
-            return ParticalType::Air;
+            return (ParticalType::Air, Coat::None);
         }
-        if h - wy < sand_d {
-            ParticalType::Sand
-        } else {
-            ParticalType::Rock
+        let depth = h - wy;
+        if depth >= sand_d {
+            return (ParticalType::Rock, Coat::None);
         }
-    } else if wy <= WATER_LEVEL {
-        // Basin air below the water table floods — lakes and pools.
-        ParticalType::Water
+        // Thin grass/soil crust on the top two sand cells of dry land —
+        // submerged columns stay bare sand.
+        if h > WATER_LEVEL - MIN_WATER_DEPTH {
+            if depth == 0 {
+                return (ParticalType::Sand, Coat::Grass);
+            }
+            if depth == 1 {
+                return (ParticalType::Sand, Coat::Soil);
+            }
+        }
+        (ParticalType::Sand, Coat::None)
+    } else if wy <= WATER_LEVEL && h <= WATER_LEVEL - MIN_WATER_DEPTH {
+        // Basins dipping at least MIN_WATER_DEPTH below the water table
+        // flood — lakes and pools, not one-to-two-cell films over flat sand.
+        (ParticalType::Water, Coat::None)
     } else {
-        ParticalType::Air
+        (ParticalType::Air, Coat::None)
     }
 }
 
 /// Write Wood at (`wx`, `wy`) if the cell lies inside the chunk and is
 /// currently Air (or already Wood). Solid terrain and water are left alone,
-/// so trees never displace ground and overlapping canopies agree.
+/// so trees never displace ground and overlapping canopies agree. `base`
+/// picks the wood shade — trunks stay dark brown, canopies shift lighter and
+/// olive so crowns read against sky and trunks alike.
 fn set_tree_cell(
     chunk: &mut Chunk,
     base_x: i32,
     base_y: i32,
     wx: i32,
     wy: i32,
+    base: [u8; 3],
     rng: &mut ChaCha8Rng,
 ) {
     let lx = wx - base_x;
@@ -388,7 +633,7 @@ fn set_tree_cell(
         ParticalType::Air | ParticalType::Wood
     );
     if open {
-        chunk.set_cell(idx, Partical::new_with_rng(ParticalType::Wood, rng));
+        chunk.set_cell(idx, jittered_particle(ParticalType::Wood, base, 6, rng));
     }
 }
 
@@ -400,10 +645,10 @@ fn set_tree_cell(
 /// coordinates `(cx, cy)`.
 ///
 /// Pure function of (`seed`, `cx`, `cy`): regenerating the same chunk yields
-/// bit-identical cells (colour jitter draws from a ChaCha8 stream seeded by
-/// the chunk coordinate, never the thread rng). Trees whose trunks stand
-/// outside the chunk but whose canopies reach into it are drawn clipped, so
-/// chunk seams are invisible.
+/// bit-identical cells — every colour is a pure function of (seed, wx, wy)
+/// plus jitter drawn from a ChaCha8 stream seeded by the chunk coordinate,
+/// never the thread rng. Trees whose trunks stand outside the chunk but whose
+/// canopies reach into it are drawn clipped, so chunk seams are invisible.
 pub fn generate_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(chunk_color_seed(seed, cx, cy));
     let base_x = cx * CHUNK_SIZE as i32;
@@ -422,19 +667,46 @@ pub fn generate_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
     let col = |wx: i32| (wx - (base_x - TREE_MARGIN)) as usize;
 
     // 1. Terrain fill: sand over rock, air above the surface, water in basins
-    //    below the water table, outcrops and caves overriding.
+    //    below the water table, outcrops and caves overriding. Every cell gets
+    //    a colour — Air carries the sky gradient or the cave backdrop, rock
+    //    the strata shades, water the depth grade, dry sand the grass/soil
+    //    crust — so the world reads as a place, not a cross-section diagram.
     for ly in 0..CHUNK_SIZE {
         let wy = base_y + ly as i32;
         for lx in 0..CHUNK_SIZE {
             let wx = base_x + lx as i32;
-            let p_type = cell_type(wx, wy, surf[col(wx)], sand[col(wx)], seed);
-            if p_type != ParticalType::Air {
-                let mut p = Partical::new_with_rng(p_type, &mut rng);
-                if p.partical_type == ParticalType::Rock {
-                    apply_strata(&mut p, wy);
+            let h = surf[col(wx)];
+            let (p_type, coat) = cell_type_coat(wx, wy, h, sand[col(wx)], seed);
+            let idx = cell_index(lx as usize, ly as usize);
+            let p = match p_type {
+                ParticalType::Air => Partical {
+                    partical_type: ParticalType::Air,
+                    velocity: Velocity::default(),
+                    is_updated: false,
+                    color: air_colour_at(wx, wy, h, seed),
+                    lifetime: 0,
+                },
+                ParticalType::Rock => jittered_particle(
+                    ParticalType::Rock,
+                    rock_strata_colour(wx, wy, h, seed),
+                    5,
+                    &mut rng,
+                ),
+                ParticalType::Water => {
+                    jittered_particle(ParticalType::Water, water_colour(wy), 5, &mut rng)
                 }
-                chunk.set_cell(cell_index(lx as usize, ly as usize), p);
-            }
+                ParticalType::Sand => {
+                    let (base, amt) = match coat {
+                        Coat::Grass => (GRASS, 6),
+                        Coat::Soil => (SOIL, 6),
+                        Coat::None => (SAND_TINT, 10),
+                    };
+                    jittered_particle(ParticalType::Sand, base, amt, &mut rng)
+                }
+                // Trees are overlaid in step 2; nothing else spawns here.
+                _ => continue,
+            };
+            chunk.set_cell(idx, p);
         }
     }
 
@@ -446,13 +718,21 @@ pub fn generate_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
         if let Some(tree) = tree_at(wx, surf[i], seed) {
             let top = tree.base + tree.trunk_h - 1;
             for ty in tree.base..=top {
-                set_tree_cell(chunk, base_x, base_y, tree.x, ty, &mut rng);
+                set_tree_cell(chunk, base_x, base_y, tree.x, ty, WOOD_TRUNK, &mut rng);
             }
             let r = tree.canopy_r;
             for dy in -r..=r {
                 for dx in -r..=r {
                     if dx * dx + dy * dy <= r * r + 1 {
-                        set_tree_cell(chunk, base_x, base_y, tree.x + dx, top + dy, &mut rng);
+                        set_tree_cell(
+                            chunk,
+                            base_x,
+                            base_y,
+                            tree.x + dx,
+                            top + dy,
+                            WOOD_CANOPY,
+                            &mut rng,
+                        );
                     }
                 }
             }
@@ -633,7 +913,7 @@ mod tests {
                 let h = height_at(wx, seed).floor() as i32;
                 for wy in (CAVE_FLOOR..h - CAVE_CEILING).rev() {
                     // Outcrop rock wins over caves in the overlap band (see
-                    // cell_type), so only count cave cells that stay carved.
+                    // cell_type_coat), so only count cave cells that stay carved.
                     if is_cave(wx, wy, h, seed) && !is_outcrop(wx, wy, h, seed) {
                         found = Some((seed, wx, wy));
                         break;
@@ -659,6 +939,187 @@ mod tests {
             chunk.cells[cell_index(lx, ly)].partical_type,
             ParticalType::Air,
             "cave cell ({wx},{wy}) at seed {seed} must be carved Air"
+        );
+    }
+
+    #[test]
+    fn no_loose_rock_floats_above_surface() {
+        // Every rock cell above the surface must have rock directly beneath
+        // it — the support chain runs down to the ground, so no loose bits
+        // stand or float in the sky.
+        for seed in [1u64, 77, 12345] {
+            for wx in -300..300 {
+                let h = height_at(wx, seed).floor() as i32;
+                let sand_d = sand_depth_at(wx, seed);
+                for wy in h + 1..=h + OUTCROP_ABOVE {
+                    let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed);
+                    if t == ParticalType::Rock {
+                        let below = cell_type_coat(wx, wy - 1, h, sand_d, seed).0;
+                        assert_eq!(
+                            below,
+                            ParticalType::Rock,
+                            "rock at ({wx},{wy}) seed {seed} must be supported from below"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_thin_water_films() {
+        // A column either holds no water or at least MIN_WATER_DEPTH of it —
+        // one-to-two-cell films over flat sand read as generation leftovers.
+        for seed in [1u64, 77, 4242, 12345] {
+            for wx in -300..300 {
+                let h = height_at(wx, seed).floor() as i32;
+                let sand_d = sand_depth_at(wx, seed);
+                let mut depth = 0;
+                for wy in 0..=(WATER_LEVEL + 1) {
+                    let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed);
+                    if t == ParticalType::Water {
+                        depth += 1;
+                    }
+                }
+                assert!(
+                    depth == 0 || depth >= MIN_WATER_DEPTH as usize,
+                    "column {wx} seed {seed} holds a {}-cell water film",
+                    depth
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dry_surfaces_carry_a_grass_cap() {
+        // Dry land tops out with a grass crust (green-dominant); submerged
+        // lake beds stay bare sand (red-dominant).
+        let seed = 12345u64;
+        let mut grass = 0;
+        let mut bare = 0;
+        // Chunks straddling the surface band (y 96..128).
+        for cy in 3..5 {
+            for cx in -4..4 {
+                let chunk = generated(cx, cy, seed);
+                let base_y = cy * CHUNK_SIZE as i32;
+                for lx in 0..CHUNK_SIZE {
+                    let wx = cx * CHUNK_SIZE as i32 + lx as i32;
+                    let h = height_at(wx, seed).floor() as i32;
+                    let ly = h - base_y;
+                    if ly < 0 || ly >= CHUNK_SIZE as i32 {
+                        continue; // surface outside this chunk's rows
+                    }
+                    let p = &chunk.cells[cell_index(lx, ly as usize)];
+                    if p.partical_type != ParticalType::Sand {
+                        continue; // outcrop rock at the surface — no crust
+                    }
+                    let dry = h > WATER_LEVEL - MIN_WATER_DEPTH;
+                    if dry {
+                        // Grass crust: green-dominant even after jitter.
+                        assert!(
+                            p.color[1] > p.color[0],
+                            "dry surface ({wx},{h}) seed {seed} must be grassy, got {:?}",
+                            p.color
+                        );
+                        grass += 1;
+                    } else {
+                        // Bare sand: bright band, well clear of the grass/soil
+                        // colours (the r-vs-g comparison is not safe — sand
+                        // jitter can tie them).
+                        assert!(
+                            p.color[0] > 150,
+                            "submerged surface ({wx},{h}) seed {seed} must stay sandy, got {:?}",
+                            p.color
+                        );
+                        bare += 1;
+                    }
+                }
+            }
+        }
+        assert!(grass > 0, "the test window must contain dry land");
+        assert!(bare > 0, "the test window must contain a lake bed");
+    }
+
+    #[test]
+    fn rock_carries_varied_strata_colours() {
+        // Deep rock must show more than the old three fixed greys: both
+        // warm- and cool-tinted shades appear across a chunk.
+        let seed = 7u64;
+        let mut warm = 0;
+        let mut cool = 0;
+        let mut distinct = std::collections::HashSet::new();
+        for cy in -2..2 {
+            let chunk = generated(0, cy, seed);
+            for p in chunk.cells.iter() {
+                if p.partical_type != ParticalType::Rock {
+                    continue;
+                }
+                distinct.insert(p.color);
+                if p.color[0] as i16 > p.color[2] as i16 {
+                    warm += 1;
+                } else if p.color[2] as i16 > p.color[0] as i16 {
+                    cool += 1;
+                }
+            }
+        }
+        assert!(warm > 0 && cool > 0, "strata need warm AND cool shades");
+        assert!(
+            distinct.len() > 12,
+            "strata colours must vary, only {} distinct",
+            distinct.len()
+        );
+    }
+
+    #[test]
+    fn air_has_two_looks_sky_and_cave() {
+        let seed = 12345u64;
+        // Above ground: the sky gradient — blue-dominant overhead, paler at
+        // the horizon, and monotone-ish in between.
+        let top = sky_colour(260);
+        let horizon = sky_colour(100);
+        assert!(
+            top[2] > top[0],
+            "overhead sky must be blue-dominant: {top:?}"
+        );
+        let brightness = |c: [u8; 3]| c[0] as u32 + c[1] as u32 + c[2] as u32;
+        assert!(
+            brightness(horizon) > brightness(top),
+            "horizon sky must be paler than overhead: {horizon:?} vs {top:?}"
+        );
+        // Inside caves: dark and slightly warm, everywhere.
+        for wy in [40, 80, 120] {
+            let h = 160;
+            let c = air_colour_at(10, wy, h, seed);
+            assert!(
+                c.iter().all(|&v| v < 64),
+                "cave backdrop must stay dark at ({},{}): {c:?}",
+                10,
+                wy
+            );
+            assert!(c[0] > c[2], "cave backdrop must be warm: {c:?}");
+        }
+        // The two looks meet at the surface: air_colour_at flips at wy == h+1.
+        let h = 140;
+        assert_eq!(air_colour_at(5, h + 1, h, seed), sky_colour(h + 1));
+        assert_ne!(air_colour_at(5, h, h, seed), sky_colour(h));
+    }
+
+    #[test]
+    fn cave_floors_are_uneven() {
+        // The cave floor must not be one flat plane: across a window of
+        // columns it takes several distinct heights.
+        let seed = 99u64;
+        let mut floors = std::collections::HashSet::new();
+        for wx in -400..400 {
+            floors.insert(cave_floor_at(wx, seed));
+        }
+        assert!(
+            floors.len() >= 4,
+            "cave floor must vary per column, got {floors:?}"
+        );
+        assert!(
+            floors.iter().all(|&f| f >= CAVE_FLOOR),
+            "cave floor must never drop below CAVE_FLOOR"
         );
     }
 
