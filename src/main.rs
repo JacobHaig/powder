@@ -29,7 +29,7 @@
 use powder::game::goals::{GoalEvaluator, GoalOutcome, StarThresholds};
 use powder::game::levels::{apply_level, load_level, Level};
 use powder::map::{self, ParticalType};
-use powder::{sim, world};
+use powder::{sim, terrain, world};
 use sdl3::keyboard::Keycode;
 use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{ScaleMode, TextureAccess};
@@ -560,6 +560,7 @@ pub fn main() {
         }
     } else if std::env::var_os("POWDER_SMOKE_SANDBOX").is_some() {
         mode = Mode::Sandbox;
+        enter_sandbox(&mut world, map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
     } else if std::env::var_os("POWDER_SMOKE_LEVELSELECT").is_some() {
         mode = Mode::LevelSelect;
     } else if let Ok(z) = std::env::var("POWDER_SMOKE_ZOOM") {
@@ -571,6 +572,9 @@ pub fn main() {
         if let Ok(zi) = z.parse::<usize>() {
             zoom_level = zi.min(ZOOM_LEVELS.len() - 1);
         }
+        let vw = (map::WINDOW_WIDTH / ZOOM_LEVELS[zoom_level] as usize) as i32;
+        let vh = (map::WINDOW_HEIGHT / ZOOM_LEVELS[zoom_level] as usize) as i32;
+        enter_sandbox(&mut world, vw, vh);
         for y in 20..100 {
             for x in 40..200 {
                 world.spawn_at(x, y, ParticalType::Rock);
@@ -624,6 +628,12 @@ pub fn main() {
                         }
                         1 => {
                             mode = Mode::Sandbox;
+                            // Enter the generated world: enable terrain and
+                            // prime the starting region at the current zoom's
+                            // viewport (+ one chunk of margin).
+                            let vw = (map::WINDOW_WIDTH / ZOOM_LEVELS[zoom_level] as usize) as i32;
+                            let vh = (map::WINDOW_HEIGHT / ZOOM_LEVELS[zoom_level] as usize) as i32;
+                            enter_sandbox(&mut world, vw, vh);
                             // Restart pacing so the menu duration doesn't cash
                             // out as catch-up ticks.
                             last = Instant::now();
@@ -761,6 +771,11 @@ pub fn main() {
         // Esc: menu/pause toggle — leaves any mode for the menu (Menu ignores
         // it; quitting is a menu item).
         if input.keys.contains(&Keycode::Escape) && mode != Mode::Menu {
+            if mode == Mode::Sandbox {
+                // Terrain generation is sandbox-only: leave it off so campaign
+                // levels never see generated world streaming in around them.
+                world.set_terrain_enabled(false);
+            }
             mode = Mode::Menu;
             paused = false;
             campaign = None;
@@ -1256,18 +1271,38 @@ fn render_level_select<T: sdl3::render::RenderTarget>(
     );
 }
 
-/// Reset the sandbox world to a fresh empty board.
+/// Enter the sandbox: turn on procedural terrain generation and guarantee a
+/// generated starting region around the camera — the current viewport plus
+/// one chunk of margin. Chunks that already hold content (player builds from
+/// an earlier session) are kept; void chunks are filled with terrain. Called
+/// from every path into [`Mode::Sandbox`].
+fn enter_sandbox(world: &mut world::World, view_w: i32, view_h: i32) {
+    world.set_terrain_enabled(true);
+    // Refill void chunks already in memory (streamed in before terrain was
+    // enabled — e.g. the startup viewport load), then guarantee the starting
+    // region around the camera: viewport plus one chunk of margin.
+    world.refill_terrain_voids();
+    let pad = 32;
+    let x0 = world.camera.x as i32 - pad;
+    let y0 = world.camera.y as i32 - pad;
+    terrain::generate_starting_region(world, x0, y0, view_w + 2 * pad, view_h + 2 * pad);
+}
+
+/// Reset the sandbox world to a freshly generated board.
 ///
 /// Chunks persist to `world/chunks/` and are reloaded by
 /// [`world::World::update_active_chunks`], so a true reset must drop the files
 /// too (gitignored game state — never committed). The world is then cleared
-/// and reseeded from its current seed for a deterministic spawn stream.
+/// and reseeded from its current seed for a deterministic spawn stream, and
+/// the starting terrain is regenerated around the camera.
 fn reset_sandbox(world: &mut world::World) {
     let _ = std::fs::remove_dir_all("world/chunks");
     world.clear();
     world.reseed(world.seed);
     // Default viewport; the next frame re-activates for the current zoom.
     world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
+    // Terrain generation stays enabled: regenerate the starting world.
+    enter_sandbox(world, map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 }
 
 /// Paint a filled disc of `p_type` into Air cells around (`wx`, `wy`).

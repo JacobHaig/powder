@@ -48,6 +48,13 @@ pub struct World {
     /// Simulation randomness does *not* come from here — each chunk draws from
     /// its own per-(chunk, tick) stream inside [`crate::sim::update`].
     spawn_rng: ChaCha8Rng,
+
+    /// Whether freshly-loaded chunks are filled with procedural terrain (see
+    /// [`crate::terrain`]). Off by default so campaign levels and engine tests
+    /// see exactly the historic empty-chunk behaviour; the sandbox front-end
+    /// enables it on entry (and disables it on exit) via
+    /// [`World::set_terrain_enabled`].
+    terrain_enabled: bool,
 }
 
 impl World {
@@ -68,6 +75,40 @@ impl World {
             seed,
             tick: 0,
             spawn_rng: ChaCha8Rng::seed_from_u64(seed),
+            terrain_enabled: false,
+        }
+    }
+
+    /// Enable or disable procedural terrain generation for chunks loaded from
+    /// here on (see [`crate::terrain`]). The sandbox turns this on at entry;
+    /// campaign never does, so levels keep their exact boards.
+    pub fn set_terrain_enabled(&mut self, enabled: bool) {
+        self.terrain_enabled = enabled;
+    }
+
+    /// Whether [`World::set_terrain_enabled`] is on.
+    pub fn terrain_enabled(&self) -> bool {
+        self.terrain_enabled
+    }
+
+    /// Refill every loaded pure-Air chunk with procedural terrain (no-op when
+    /// terrain generation is disabled or a chunk holds content). Fixes up
+    /// chunks streamed in *before* terrain was enabled — e.g. the startup
+    /// viewport load — so entering the sandbox never lands the player in void.
+    pub fn refill_terrain_voids(&mut self) {
+        if !self.terrain_enabled {
+            return;
+        }
+        let coords: Vec<(i32, i32)> = self
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.is_all_air())
+            .map(|(k, _)| *k)
+            .collect();
+        for coord in coords {
+            if let Some(chunk) = self.chunks.get_mut(&coord) {
+                crate::terrain::generate_chunk(chunk, coord.0, coord.1, self.seed);
+            }
         }
     }
 
@@ -133,11 +174,34 @@ impl World {
         h
     }
 
-    /// Ensure a chunk at `coord` is loaded (from disk or fresh Air).
+    /// Ensure a chunk at `coord` is loaded (from disk, generated terrain, or
+    /// fresh Air — see [`World::make_chunk`]).
     pub fn ensure_chunk(&mut self, coord: (i32, i32)) {
         if !self.chunks.contains_key(&coord) {
-            let chunk = load_chunk(coord.0, coord.1).unwrap_or_else(Chunk::new_empty);
+            let chunk = self.make_chunk(coord);
             self.chunks.insert(coord, chunk);
+        }
+    }
+
+    /// Load a chunk from disk, or create one.
+    ///
+    /// With [`World::terrain_enabled`] on, two cases avoid the "bare void":
+    /// chunks with no persisted file are generated with [`crate::terrain`],
+    /// and persisted chunks that are pure Air — leftovers of the pre-terrain
+    /// world, or boards the player fully erased — are regenerated. Chunks
+    /// with content are always kept as-is, so player builds persist.
+    fn make_chunk(&self, coord: (i32, i32)) -> Chunk {
+        if let Some(mut chunk) = load_chunk(coord.0, coord.1) {
+            if self.terrain_enabled && chunk.is_all_air() {
+                crate::terrain::generate_chunk(&mut chunk, coord.0, coord.1, self.seed);
+            }
+            chunk
+        } else if self.terrain_enabled {
+            let mut chunk = Chunk::new_empty();
+            crate::terrain::generate_chunk(&mut chunk, coord.0, coord.1, self.seed);
+            chunk
+        } else {
+            Chunk::new_empty()
         }
     }
 
@@ -288,7 +352,7 @@ impl World {
         // Load or generate chunks entering the active radius
         for coord in desired {
             if !self.chunks.contains_key(&coord) {
-                let chunk = load_chunk(coord.0, coord.1).unwrap_or_else(Chunk::new_empty);
+                let chunk = self.make_chunk(coord);
                 self.chunks.insert(coord, chunk);
             }
         }

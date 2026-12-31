@@ -18,6 +18,9 @@
 //! * [`sim`] — [`sim::update`], the simulation step: a 4-pass checkerboard rayon
 //!   sweep over chunks, cross-chunk move queueing, and the per-type particle
 //!   physics (sand, water, fire, smoke).
+//! * [`terrain`] — [`terrain::generate_chunk`], seeded procedural terrain for
+//!   the sandbox: hills, lakes, rock outcrops, caves, and wood trees, generated
+//!   per chunk or as a guaranteed starting region.
 //! * [`game`] — the game layer on top of the engine: [`game::goals`] (goal specs,
 //!   zones, the win/lose evaluator) and [`game::levels`] (the JSON level format,
 //!   RLE terrain, level loading/application).
@@ -63,4 +66,5 @@ pub mod chunk;
 pub mod game;
 pub mod map;
 pub mod sim;
+pub mod terrain;
 pub mod world;

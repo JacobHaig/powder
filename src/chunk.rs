@@ -137,6 +137,16 @@ impl Chunk {
         self.active.iter().any(|&w| w != 0)
     }
 
+    /// True if every cell is Air. Lets [`crate::world`] spot "bare void"
+    /// chunks — pre-terrain leftovers or fully-erased boards — so terrain
+    /// generation can refill them while leaving built chunks alone.
+    #[inline]
+    pub fn is_all_air(&self) -> bool {
+        self.cells
+            .iter()
+            .all(|p| p.partical_type == ParticalType::Air)
+    }
+
     /// Number of active cells (popcount of the bitmap). Used by tests and any
     /// caller that needs an exact count; the hot paths use [`Chunk::has_active`]
     /// or iterate the bits directly.
