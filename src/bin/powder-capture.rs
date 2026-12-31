@@ -1,0 +1,1238 @@
+//! powder-capture — headless screenshot capture for powder.
+//!
+//! Renders a powder world (campaign level, sandbox, or a painted/steadied
+//! state) to a BMP image file **without opening any window**. This binary
+//! never touches SDL: it drives only the `powder` lib crate's public
+//! simulation API ([`powder::world`], [`powder::sim`], [`powder::terrain`],
+//! [`powder::game::levels`]) and rasterises the result itself, so there is
+//! strictly nothing that could pop a window on the desktop.
+//!
+//! # Why a separate binary
+//!
+//! The game shell (`src/main.rs`) owns the SDL window and the HUD draw code
+//! lives in its private `render` module. Rather than entangle either, this
+//! tool re-implements the thin bits it needs against the lib's stable
+//! contract: the world→pixels walk mirrors `render::world_to_pixels`, the
+//! 8×8 bitmap font is a verbatim snapshot of `render::FONT8X8` (kept
+//! self-contained so edits to the game's render module can never break the
+//! capture tool), and the HUD overlay is a compact verification rendering of
+//! the same information the game HUD shows (title, objective, live goal
+//! progress, tick/par, palette chips with quotas). It is deliberately not
+//! pixel-identical to the in-game HUD — it exists so agents can verify level
+//! boards, terrain, zones, effects and HUD *content* headlessly.
+//!
+//! # Hermetic world state
+//!
+//! Chunks are built in memory only (levels via [`apply_level`], sandbox via
+//! [`terrain::generate_chunk`]); the tool never calls
+//! [`powder::world::World::update_active_chunks`], so it neither reads nor
+//! writes the game's persisted `world/chunks/` directory. Captures are
+//! reproducible: same level/seed + same ticks ⇒ identical image.
+//!
+//! # Usage
+//!
+//! ```text
+//! powder-capture --level <n>      [--ticks N] [--out shot.bmp] [--scale S]
+//! powder-capture --level-file <path> [--ticks N] --out shot.bmp
+//! powder-capture --sandbox [--seed S] [--ticks N] --out shot.bmp
+//! powder-capture --list-levels
+//! ```
+//!
+//! Options: `--ticks N` step the sim N ticks before capturing (default 0);
+//! `--out PATH` output BMP path (required); `--camera X,Y` viewport
+//! bottom-left in world cells (default 0,0); `--view W,H` viewport in cells
+//! (default: level size, or 500×250 for sandbox); `--scale N` nearest-
+//! neighbour upscale of the final image, 1..=8 (default 1); `--no-hud`
+//! suppress the HUD overlay; `--levels-dir DIR` campaign level directory
+//! (default `levels`); `--seed N` sandbox seed (default 12345); `--paint
+//! X,Y,W,H,ELEMENT` (repeatable) spawn a rectangle of an element before
+//! stepping. Output is always 24-bit BMP regardless of file extension.
+//!
+//! Exit codes: 0 success, 1 runtime error, 2 usage error.
+
+use std::path::{Path, PathBuf};
+
+use powder::chunk::{Chunk, CHUNK_SIZE};
+use powder::game::goals::{GoalEvaluator, GoalOutcome};
+use powder::game::levels::{apply_level, load_level, Level};
+use powder::map::{self, ParticalType};
+use powder::{sim, terrain, world::World};
+
+/// Campaign palette hotkeys, in selection order (matches the game's 1–9/0/-/=
+/// binding scheme; the capture HUD only needs the first N).
+const HOTKEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+
+/// Sandbox palette, mirroring the game shell's `SANDBOX_PALETTE`.
+const SANDBOX_PALETTE: [ParticalType; 7] = [
+    ParticalType::Sand,
+    ParticalType::Rock,
+    ParticalType::Water,
+    ParticalType::Wood,
+    ParticalType::Fire,
+    ParticalType::Smoke,
+    ParticalType::Air,
+];
+
+/// Goal-zone tints, verbatim from the game shell's `render::ZONE_TINTS`.
+const ZONE_TINTS: [[u8; 3]; 4] = [
+    [80, 200, 255],  // cyan
+    [255, 200, 80],  // amber
+    [160, 255, 120], // green
+    [255, 120, 200], // pink
+];
+
+/// Representative swatch colour for an element — snapshot of the game shell's
+/// `swatch_for` (calmer than the per-particle jittered sim colours).
+fn swatch_for(t: &ParticalType) -> [u8; 3] {
+    match t {
+        ParticalType::Air => [225, 225, 225],
+        ParticalType::Sand => [192, 178, 128],
+        ParticalType::Rock => [135, 135, 135],
+        ParticalType::Water => [0, 50, 255],
+        ParticalType::Wood => [54, 38, 27],
+        ParticalType::Fire => [226, 88, 34],
+        ParticalType::Smoke => [115, 130, 118],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8×8 bitmap font — verbatim snapshot of the game shell's `render::FONT8X8`
+// (same hand-designed ASCII art, same glyph order: printable ASCII 32..=126,
+// 8 row bytes top row first, bit 7 = leftmost pixel). Kept as a private copy
+// so this tool compiles independently of the game's render module.
+// ---------------------------------------------------------------------------
+const FONT8X8: [[u8; 8]; 95] = [
+    // ' '
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '!'
+    [0x00, 0x20, 0x20, 0x20, 0x20, 0x00, 0x20, 0x00],
+    // '\"'
+    [0x00, 0x50, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '#'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '$'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '%'
+    [0x00, 0xC8, 0xD0, 0x20, 0x40, 0x98, 0x18, 0x00],
+    // '&'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '\''
+    [0x00, 0x20, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '('
+    [0x00, 0x18, 0x20, 0x40, 0x40, 0x20, 0x18, 0x00],
+    // ')'
+    [0x00, 0x60, 0x10, 0x08, 0x08, 0x10, 0x60, 0x00],
+    // '*'
+    [0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00, 0x00],
+    // '+'
+    [0x00, 0x00, 0x20, 0x20, 0xFC, 0x20, 0x20, 0x00],
+    // ','
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x20, 0x40],
+    // '-'
+    [0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00],
+    // '.'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x60, 0x00],
+    // '/'
+    [0x00, 0x08, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00],
+    // '0'
+    [0x00, 0x78, 0x84, 0x9C, 0xC4, 0x84, 0x78, 0x00],
+    // '1'
+    [0x00, 0x10, 0x30, 0x10, 0x10, 0x10, 0x78, 0x00],
+    // '2'
+    [0x00, 0x78, 0x84, 0x08, 0x30, 0x40, 0xFC, 0x00],
+    // '3'
+    [0x00, 0xF0, 0x08, 0x70, 0x08, 0x88, 0x70, 0x00],
+    // '4'
+    [0x00, 0x10, 0x30, 0x50, 0xFC, 0x10, 0x10, 0x00],
+    // '5'
+    [0x00, 0xFC, 0x80, 0xF0, 0x08, 0x88, 0x70, 0x00],
+    // '6'
+    [0x00, 0x78, 0x80, 0xF0, 0x88, 0x88, 0x70, 0x00],
+    // '7'
+    [0x00, 0xFC, 0x08, 0x10, 0x20, 0x20, 0x20, 0x00],
+    // '8'
+    [0x00, 0x78, 0x84, 0x78, 0x84, 0x84, 0x78, 0x00],
+    // '9'
+    [0x00, 0x78, 0x84, 0x84, 0x78, 0x08, 0x70, 0x00],
+    // ':'
+    [0x00, 0x00, 0x20, 0x20, 0x00, 0x20, 0x20, 0x00],
+    // ';'
+    [0x00, 0x00, 0x20, 0x20, 0x00, 0x20, 0x10, 0x20],
+    // '<'
+    [0x00, 0x00, 0x10, 0x20, 0x40, 0x20, 0x10, 0x00],
+    // '='
+    [0x00, 0x00, 0x78, 0x00, 0x78, 0x00, 0x00, 0x00],
+    // '>'
+    [0x00, 0x00, 0x40, 0x20, 0x10, 0x20, 0x40, 0x00],
+    // '?'
+    [0x00, 0x78, 0x84, 0x08, 0x10, 0x20, 0x00, 0x20],
+    // '@'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // 'A'
+    [0x00, 0x78, 0x84, 0x84, 0xFC, 0x84, 0x84, 0x00],
+    // 'B'
+    [0x00, 0xF0, 0x88, 0xF0, 0x88, 0x88, 0xF0, 0x00],
+    // 'C'
+    [0x00, 0x78, 0x80, 0x80, 0x80, 0x80, 0x78, 0x00],
+    // 'D'
+    [0x00, 0xF0, 0x88, 0x88, 0x88, 0x88, 0xF0, 0x00],
+    // 'E'
+    [0x00, 0xFC, 0x80, 0xF0, 0x80, 0x80, 0xFC, 0x00],
+    // 'F'
+    [0x00, 0xFC, 0x80, 0xF0, 0x80, 0x80, 0x80, 0x00],
+    // 'G'
+    [0x00, 0x78, 0x80, 0x9C, 0x84, 0x84, 0x78, 0x00],
+    // 'H'
+    [0x00, 0x88, 0x88, 0xFC, 0x88, 0x88, 0x88, 0x00],
+    // 'I'
+    [0x00, 0xFC, 0x10, 0x10, 0x10, 0x10, 0xFC, 0x00],
+    // 'J'
+    [0x00, 0x3C, 0x08, 0x08, 0x08, 0x88, 0x70, 0x00],
+    // 'K'
+    [0x00, 0x88, 0x90, 0xE0, 0xC0, 0x90, 0x88, 0x00],
+    // 'L'
+    [0x00, 0x80, 0x80, 0x80, 0x80, 0x80, 0xFC, 0x00],
+    // 'M'
+    [0x00, 0x88, 0xD8, 0xA8, 0x88, 0x88, 0x88, 0x00],
+    // 'N'
+    [0x00, 0x88, 0xC8, 0xA8, 0x98, 0x88, 0x88, 0x00],
+    // 'O'
+    [0x00, 0x78, 0x84, 0x84, 0x84, 0x84, 0x78, 0x00],
+    // 'P'
+    [0x00, 0xF0, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x00],
+    // 'Q'
+    [0x00, 0x78, 0x84, 0x84, 0x94, 0x88, 0x74, 0x00],
+    // 'R'
+    [0x00, 0xF0, 0x88, 0x88, 0xF0, 0x90, 0x88, 0x00],
+    // 'S'
+    [0x00, 0x78, 0x80, 0x70, 0x08, 0x08, 0xF0, 0x00],
+    // 'T'
+    [0x00, 0xFC, 0x10, 0x10, 0x10, 0x10, 0x10, 0x00],
+    // 'U'
+    [0x00, 0x88, 0x88, 0x88, 0x88, 0x88, 0x78, 0x00],
+    // 'V'
+    [0x00, 0x88, 0x88, 0x88, 0x88, 0x50, 0x20, 0x00],
+    // 'W'
+    [0x00, 0x88, 0x88, 0xA8, 0xA8, 0xD8, 0x88, 0x00],
+    // 'X'
+    [0x00, 0x88, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00],
+    // 'Y'
+    [0x00, 0x88, 0x88, 0x50, 0x20, 0x20, 0x20, 0x00],
+    // 'Z'
+    [0x00, 0xFC, 0x08, 0x10, 0x20, 0x40, 0xFC, 0x00],
+    // '['
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '\\'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // ']'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '^'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '_'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '`'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // 'a'
+    [0x00, 0x00, 0x70, 0x08, 0x78, 0x88, 0x78, 0x00],
+    // 'b'
+    [0x00, 0x80, 0x80, 0xB0, 0x88, 0x88, 0xB0, 0x00],
+    // 'c'
+    [0x00, 0x00, 0x70, 0x80, 0x80, 0x80, 0x70, 0x00],
+    // 'd'
+    [0x00, 0x08, 0x08, 0x68, 0x88, 0x88, 0x68, 0x00],
+    // 'e'
+    [0x00, 0x00, 0x70, 0x88, 0xFC, 0x80, 0x70, 0x00],
+    // 'f'
+    [0x00, 0x30, 0x48, 0x40, 0xE0, 0x40, 0x40, 0x00],
+    // 'g'
+    [0x00, 0x00, 0x78, 0x88, 0x88, 0x78, 0x08, 0xE0],
+    // 'h'
+    [0x00, 0x80, 0x80, 0xB0, 0x88, 0x88, 0x88, 0x00],
+    // 'i'
+    [0x00, 0x20, 0x00, 0x20, 0x20, 0x20, 0x20, 0x00],
+    // 'j'
+    [0x00, 0x08, 0x00, 0x08, 0x08, 0x08, 0x88, 0x70],
+    // 'k'
+    [0x00, 0x80, 0x80, 0x90, 0xE0, 0x90, 0x88, 0x00],
+    // 'l'
+    [0x00, 0x60, 0x20, 0x20, 0x20, 0x20, 0x70, 0x00],
+    // 'm'
+    [0x00, 0x00, 0xD0, 0xA8, 0xA8, 0xA8, 0xA8, 0x00],
+    // 'n'
+    [0x00, 0x00, 0xB0, 0x88, 0x88, 0x88, 0x88, 0x00],
+    // 'o'
+    [0x00, 0x00, 0x70, 0x88, 0x88, 0x88, 0x70, 0x00],
+    // 'p'
+    [0x00, 0x00, 0xB0, 0x88, 0x88, 0xB0, 0x80, 0x80],
+    // 'q'
+    [0x00, 0x00, 0x68, 0x88, 0x88, 0x68, 0x08, 0x08],
+    // 'r'
+    [0x00, 0x00, 0xB0, 0xC0, 0x80, 0x80, 0x80, 0x00],
+    // 's'
+    [0x00, 0x00, 0x78, 0x80, 0x70, 0x08, 0xF0, 0x00],
+    // 't'
+    [0x00, 0x40, 0x40, 0xE0, 0x40, 0x40, 0x30, 0x00],
+    // 'u'
+    [0x00, 0x00, 0x88, 0x88, 0x88, 0x88, 0x78, 0x00],
+    // 'v'
+    [0x00, 0x00, 0x88, 0x88, 0x88, 0x50, 0x20, 0x00],
+    // 'w'
+    [0x00, 0x00, 0x88, 0x88, 0xA8, 0xA8, 0x50, 0x00],
+    // 'x'
+    [0x00, 0x00, 0x88, 0x50, 0x20, 0x50, 0x88, 0x00],
+    // 'y'
+    [0x00, 0x00, 0x88, 0x88, 0x50, 0x20, 0x40, 0x80],
+    // 'z'
+    [0x00, 0x00, 0xFC, 0x10, 0x20, 0x40, 0xFC, 0x00],
+    // '{'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '|'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '}'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    // '~'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
+
+/// Glyph row bytes for `ch` (see the [`FONT8X8`] table above). Chars outside
+/// printable ASCII render blank.
+fn glyph_rows(ch: char) -> [u8; 8] {
+    let c = ch as u32;
+    if (32..=126).contains(&c) {
+        FONT8X8[(c - 32) as usize]
+    } else {
+        [0; 8]
+    }
+}
+
+/// Width in pixels of `text` at the given glyph scale (monospace: every char
+/// occupies an 8-px cell, including its right bearing).
+fn text_width(text: &str, scale: i32) -> i32 {
+    text.chars().count() as i32 * 8 * scale.max(1)
+}
+
+// ---------------------------------------------------------------------------
+// Software raster target
+// ---------------------------------------------------------------------------
+
+/// An RGB image buffer, row-major, top row first.
+struct Image {
+    w: i32,
+    h: i32,
+    /// `w * h` pixels, each `[r, g, b]`.
+    px: Vec<[u8; 3]>,
+}
+
+impl Image {
+    fn new(w: i32, h: i32) -> Image {
+        Image {
+            w,
+            h,
+            px: vec![[0, 0, 0]; (w as usize) * (h as usize)],
+        }
+    }
+
+    fn get(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return None;
+        }
+        Some(self.px[(y * self.w + x) as usize])
+    }
+
+    fn set(&mut self, x: i32, y: i32, c: [u8; 3]) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        self.px[(y * self.w + x) as usize] = c;
+    }
+
+    /// Alpha-blend `c` (alpha `a`/255) over the pixel at (`x`, `y`), clipped.
+    fn blend(&mut self, x: i32, y: i32, c: [u8; 3], a: u8) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h {
+            return;
+        }
+        let i = (y * self.w + x) as usize;
+        let inv = (255 - a) as u16;
+        for ch in 0..3 {
+            self.px[i][ch] =
+                (self.px[i][ch] as u16 * inv / 255 + c[ch] as u16 * a as u16 / 255) as u8;
+        }
+    }
+
+    /// Blend-filled rect, clipped to the image.
+    fn blend_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3], a: u8) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.blend(xx, yy, c, a);
+            }
+        }
+    }
+
+    /// Opaque rect outline, clipped.
+    fn outline_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: [u8; 3]) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        for xx in x..x + w {
+            self.set(xx, y, c);
+            self.set(xx, y + h - 1, c);
+        }
+        for yy in y..y + h {
+            self.set(x, yy, c);
+            self.set(x + w - 1, yy, c);
+        }
+    }
+
+    /// Draw `text` with the embedded font at (`x`, `y`), top-left, glyphs
+    /// `scale`-fold. Pixels outside the image are clipped.
+    fn draw_text(&mut self, text: &str, x: i32, y: i32, color: [u8; 3], scale: i32) {
+        let scale = scale.max(1);
+        let mut px = x;
+        for ch in text.chars() {
+            let rows = glyph_rows(ch);
+            for (row_idx, bits) in rows.iter().enumerate() {
+                for col in 0..8u32 {
+                    if bits & (0x80u8 >> col) != 0 {
+                        self.set(px + col as i32 * scale, y + row_idx as i32 * scale, color);
+                    }
+                }
+            }
+            px += 8 * scale;
+        }
+    }
+}
+
+/// Nearest-neighbour upscale by an integer factor (clipped at the borders).
+fn upscale(img: &Image, factor: i32) -> Image {
+    if factor <= 1 {
+        return Image {
+            w: img.w,
+            h: img.h,
+            px: img.px.clone(),
+        };
+    }
+    let mut out = Image::new(img.w * factor, img.h * factor);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            if let Some(c) = img.get(x, y) {
+                for dy in 0..factor {
+                    for dx in 0..factor {
+                        out.set(x * factor + dx, y * factor + dy, c);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// World → pixels (mirrors the game shell's render::world_to_pixels)
+// ---------------------------------------------------------------------------
+
+/// Rasterise the `view_w`×`view_h` cells of the world whose bottom-left
+/// corner is (`cam_x`, `cam_y`) into an image (screen row 0 = top = the
+/// highest world y; world y increases upward, so rows flip). Cells with no
+/// loaded chunk rasterise black.
+fn world_to_image(world: &World, cam_x: i32, cam_y: i32, view_w: i32, view_h: i32) -> Image {
+    let mut img = Image::new(view_w, view_h);
+    for screen_y in 0..view_h {
+        let wy = cam_y + (view_h - 1 - screen_y);
+        for screen_x in 0..view_w {
+            let wx = cam_x + screen_x;
+            if let Some(p) = world.get_at(wx, wy) {
+                img.set(screen_x, screen_y, p.color);
+            }
+        }
+    }
+    img
+}
+
+/// Tinted translucent rects + opaque outlines over goal zones (y-up world
+/// rects), mirroring the game shell's `render::draw_zones`. Drawn on the
+/// cell-resolution image before any HUD overlay.
+fn draw_zones(img: &mut Image, cam_x: i32, cam_y: i32, zones: &[powder::game::goals::Zone]) {
+    for (i, z) in zones.iter().enumerate() {
+        let tint = ZONE_TINTS[i % ZONE_TINTS.len()];
+        // Zone world rect [z.x, z.x + z.w) × [z.y, z.y + z.h); the top edge
+        // sits at world y + h, which is the *smallest* screen y of the rect.
+        let left = z.x - cam_x;
+        let top = cam_y + img.h - (z.y + z.h);
+        // Clip to the image.
+        let cx0 = left.max(0);
+        let cy0 = top.max(0);
+        let cx1 = (left + z.w).min(img.w);
+        let cy1 = (top + z.h).min(img.h);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            continue;
+        }
+        // ~22 % translucent fill (game plan §4.6).
+        img.blend_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, tint, 56);
+        // Opaque outline so the objective area reads at a glance.
+        img.outline_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, tint);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HUD overlay (compact verification rendering — see module docs)
+// ---------------------------------------------------------------------------
+
+/// One palette chip in the bottom bar.
+struct Chip {
+    hotkey: &'static str,
+    color: [u8; 3],
+    /// Quota label ("60") in campaign, element name in sandbox.
+    label: String,
+}
+
+/// Everything the HUD overlay shows.
+struct HudInfo {
+    title: String,
+    /// Static objective statement; empty = no objective line (sandbox).
+    objective: String,
+    /// Live goal progress / settled outcome; empty = no second line.
+    progress: String,
+    tick: u64,
+    par_ticks: Option<u32>,
+    chips: Vec<Chip>,
+    selected: usize,
+}
+
+/// Draw the HUD overlay onto the final (post-upscale) image. Layout is
+/// proportional to the image: glyph scale `fs` = max(1, scale/2) so a 4×
+/// capture matches the game's 16 px HUD text; bars are translucent black.
+fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
+    let iw = img.w;
+    let ih = img.h;
+    let pad = 2 * fs;
+
+    // --- top bar: title (left), objective (centre), tick/par (right),
+    //     progress line (centre, second row) ---
+    let top_h = 22 * fs;
+    img.blend_rect(0, 0, iw, top_h, [0, 0, 0], 200);
+
+    let title_w = text_width(&hud.title, fs);
+    img.draw_text(&hud.title, pad, 2 * fs, [255, 255, 255], fs);
+
+    let mut right = format!("TICK {}", hud.tick);
+    if let Some(par) = hud.par_ticks {
+        right.push_str(&format!(" / PAR {}", par));
+    }
+    let right_w = text_width(&right, fs);
+    img.draw_text(&right, iw - pad - right_w, 2 * fs, [200, 200, 200], fs);
+
+    // Objective line only when it fits between the title and the tick block.
+    if !hud.objective.is_empty() {
+        let ow = text_width(&hud.objective, fs);
+        let ox = (iw - ow) / 2;
+        if ox > pad + title_w + 2 * fs && ox + ow < iw - pad - right_w - 2 * fs {
+            img.draw_text(&hud.objective, ox, 2 * fs, [255, 220, 120], fs);
+        }
+    }
+
+    if !hud.progress.is_empty() {
+        let gw = text_width(&hud.progress, fs);
+        img.draw_text(&hud.progress, (iw - gw) / 2, 12 * fs, [190, 190, 190], fs);
+    }
+
+    // --- bottom bar: palette chips + selection highlight ---
+    let bar_h = 20 * fs;
+    let bar_y = ih - bar_h;
+    img.blend_rect(0, bar_y, iw, bar_h, [0, 0, 0], 200);
+
+    let chip_y = bar_y + 4 * fs;
+    let swatch = 12 * fs;
+    let mut x = pad + 8 * fs + 3 * fs; // leave room for the hotkey glyph
+    for (i, chip) in hud.chips.iter().enumerate() {
+        let start_x = x - 8 * fs - 3 * fs;
+        // Hotkey glyph.
+        img.draw_text(
+            chip.hotkey,
+            x - 8 * fs - 3 * fs,
+            chip_y,
+            [255, 255, 255],
+            fs,
+        );
+        // Swatch with a dark border.
+        img.blend_rect(x, chip_y, swatch, swatch, chip.color, 255);
+        img.outline_rect(x, chip_y, swatch, swatch, [20, 20, 20]);
+        x += swatch + 4 * fs;
+        // Label.
+        img.draw_text(&chip.label, x, chip_y, [255, 255, 255], fs);
+        let label_w = text_width(&chip.label, fs);
+        x += label_w + 8 * fs;
+        if i == hud.selected {
+            // Re-draw the highlight box now that the full extent is known.
+            img.outline_rect(
+                start_x - 2 * fs,
+                chip_y - 2 * fs,
+                x - 8 * fs - start_x + 4 * fs,
+                swatch + 4 * fs,
+                [255, 255, 255],
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BMP output (24-bit, bottom-up rows, 4-byte row padding — zero dependencies)
+// ---------------------------------------------------------------------------
+
+/// Write `img` as a 24-bit Windows BMP. Returns the file size in bytes.
+fn write_bmp(path: &Path, img: &Image) -> std::io::Result<u64> {
+    let w = img.w as usize;
+    let h = img.h as usize;
+    let row_bytes = w * 3;
+    let pad = (4 - row_bytes % 4) % 4;
+    let data_size = (row_bytes + pad) * h;
+    let file_size = 14 + 40 + data_size;
+
+    let mut out: Vec<u8> = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes).
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved1
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved2
+    out.extend_from_slice(&54u32.to_le_bytes()); // pixel data offset
+                                                 // BITMAPINFOHEADER (40 bytes), BI_RGB, 24 bpp.
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes()); // positive = bottom-up
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&24u16.to_le_bytes()); // bits per pixel
+    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out.extend_from_slice(&(data_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // x pixels per metre
+    out.extend_from_slice(&0u32.to_le_bytes()); // y pixels per metre
+    out.extend_from_slice(&0u32.to_le_bytes()); // colours used
+    out.extend_from_slice(&0u32.to_le_bytes()); // important colours
+                                                // Pixel data: bottom row first, BGR order, rows padded to 4 bytes.
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = img.px[y * w + x];
+            out.push(p[2]);
+            out.push(p[1]);
+            out.push(p[0]);
+        }
+        out.extend(std::iter::repeat(0u8).take(pad));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).ok();
+        }
+    }
+    std::fs::write(path, &out)?;
+    Ok(file_size as u64)
+}
+
+// ---------------------------------------------------------------------------
+// Campaign level loading (order mirrors the game shell's load_campaign)
+// ---------------------------------------------------------------------------
+
+/// Load every valid `levels/*.json`, ordered by chapter then filename (the
+/// zero-padded numeric prefix is the designed play order — same rule as the
+/// game shell, commit a208b7d). Invalid levels are reported and skipped.
+fn load_campaign(levels_dir: &Path) -> Vec<(String, Level)> {
+    let mut loaded: Vec<(u32, String, String, Level)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(levels_dir) {
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match load_level(&path) {
+                Ok(level) => {
+                    let order = path
+                        .file_name()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    loaded.push((level.chapter, order, path.display().to_string(), level));
+                }
+                Err(e) => eprintln!("powder-capture: skipping level {:?}: {}", path, e),
+            }
+        }
+    }
+    loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    loaded
+        .into_iter()
+        .map(|(_, _, path, level)| (path, level))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+struct Args {
+    level: Option<usize>,
+    level_file: Option<PathBuf>,
+    sandbox: bool,
+    list_levels: bool,
+    levels_dir: PathBuf,
+    seed: u64,
+    ticks: u64,
+    out: Option<PathBuf>,
+    camera: (i32, i32),
+    view: Option<(i32, i32)>,
+    scale: i32,
+    hud: bool,
+    paints: Vec<PaintRect>,
+}
+
+struct PaintRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    element: ParticalType,
+}
+
+fn parse_pair(s: &str) -> Option<(i32, i32)> {
+    let mut it = s.split(',');
+    let x = it.next()?.trim().parse().ok()?;
+    let y = it.next()?.trim().parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((x, y))
+}
+
+fn parse_element(s: &str) -> Option<ParticalType> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "air" => Some(ParticalType::Air),
+        "sand" => Some(ParticalType::Sand),
+        "rock" => Some(ParticalType::Rock),
+        "water" => Some(ParticalType::Water),
+        "wood" => Some(ParticalType::Wood),
+        "fire" => Some(ParticalType::Fire),
+        "smoke" => Some(ParticalType::Smoke),
+        _ => None,
+    }
+}
+
+fn usage() -> String {
+    String::from("powder-capture — headless world/HUD capture (no window, no SDL)\n")
+        + "\
+usage:
+  powder-capture --level <n> [--ticks N] --out <path.bmp> [options]
+  powder-capture --level-file <path> [--ticks N] --out <path.bmp> [options]
+  powder-capture --sandbox [--seed N] [--ticks N] --out <path.bmp> [options]
+  powder-capture --list-levels [--levels-dir DIR]
+
+options:
+  --ticks N          sim ticks to step before capturing (default 0)
+  --out PATH         output BMP path (24-bit BMP regardless of extension)
+  --camera X,Y       viewport bottom-left in world cells (default 0,0)
+  --view W,H         viewport size in cells (default: level size, or 500x250)
+  --scale N          nearest-neighbour upscale 1..=8 (default 1)
+  --no-hud           omit the HUD overlay
+  --levels-dir DIR   campaign level directory (default levels)
+  --seed N           sandbox world seed (default 12345)
+  --paint X,Y,W,H,E  spawn a rectangle of ELEMENT before stepping (repeatable)
+                     ELEMENT: air|sand|rock|water|wood|fire|smoke
+
+exit codes: 0 ok, 1 runtime error, 2 usage error"
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        level: None,
+        level_file: None,
+        sandbox: false,
+        list_levels: false,
+        levels_dir: PathBuf::from("levels"),
+        seed: 12345,
+        ticks: 0,
+        out: None,
+        camera: (0, 0),
+        view: None,
+        scale: 1,
+        hud: true,
+        paints: Vec::new(),
+    };
+    let mut argv = std::env::args().skip(1);
+    while let Some(a) = argv.next() {
+        let mut value = |name: &str| -> Result<String, String> {
+            argv.next()
+                .ok_or_else(|| format!("{} requires a value", name))
+        };
+        match a.as_str() {
+            "--level" => {
+                args.level = Some(
+                    value("--level")?
+                        .parse()
+                        .map_err(|_| "--level needs a number")?,
+                )
+            }
+            "--level-file" => args.level_file = Some(PathBuf::from(value("--level-file")?)),
+            "--sandbox" => args.sandbox = true,
+            "--list-levels" => args.list_levels = true,
+            "--levels-dir" => args.levels_dir = PathBuf::from(value("--levels-dir")?),
+            "--seed" => {
+                args.seed = value("--seed")?
+                    .parse()
+                    .map_err(|_| "--seed needs a number")?
+            }
+            "--ticks" => {
+                args.ticks = value("--ticks")?
+                    .parse()
+                    .map_err(|_| "--ticks needs a number")?
+            }
+            "--out" => args.out = Some(PathBuf::from(value("--out")?)),
+            "--camera" => {
+                let v = value("--camera")?;
+                args.camera =
+                    parse_pair(&v).ok_or_else(|| format!("--camera wants X,Y, got '{}'", v))?
+            }
+            "--view" => {
+                let v = value("--view")?;
+                args.view =
+                    Some(parse_pair(&v).ok_or_else(|| format!("--view wants W,H, got '{}'", v))?)
+            }
+            "--scale" => {
+                args.scale = value("--scale")?
+                    .parse()
+                    .map_err(|_| "--scale needs a number")?
+            }
+            "--no-hud" => args.hud = false,
+            "--paint" => {
+                let v = value("--paint")?;
+                let mut it = v.split(',');
+                let mut num = || -> Result<i32, String> {
+                    it.next()
+                        .and_then(|s| s.trim().parse().ok())
+                        .ok_or_else(|| format!("--paint wants X,Y,W,H,ELEMENT, got '{}'", v))
+                };
+                let (x, y, w, h) = (num()?, num()?, num()?, num()?);
+                let element = it
+                    .next()
+                    .and_then(parse_element)
+                    .ok_or_else(|| format!("--paint: unknown ELEMENT in '{}'", v))?;
+                if it.next().is_some() {
+                    return Err(format!("--paint: too many fields in '{}'", v));
+                }
+                args.paints.push(PaintRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    element,
+                });
+            }
+            "-h" | "--help" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument '{}'\n\n{}", other, usage())),
+        }
+    }
+    Ok(args)
+}
+
+// ---------------------------------------------------------------------------
+// Capture
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{}", e);
+            std::process::exit(2);
+        }
+    };
+
+    if args.list_levels {
+        let campaign = load_campaign(&args.levels_dir);
+        if campaign.is_empty() {
+            eprintln!("powder-capture: no levels found in {:?}", args.levels_dir);
+            std::process::exit(1);
+        }
+        println!("campaign levels (capture order):");
+        for (i, (path, level)) in campaign.iter().enumerate() {
+            println!(
+                "  [{}] ch{} '{}'  {}x{} cells  seed {}  ({})",
+                i, level.chapter, level.name, level.size.0, level.size.1, level.seed, path
+            );
+        }
+        return;
+    }
+
+    // Exactly one capture source.
+    let mode = match (args.level, args.level_file.as_ref(), args.sandbox) {
+        (Some(_), None, false) => "level",
+        (None, Some(_), false) => "level-file",
+        (None, None, true) => "sandbox",
+        _ => {
+            eprintln!("powder-capture: pass exactly one of --level, --level-file, --sandbox\n");
+            std::process::exit(2);
+        }
+    };
+
+    if args.out.is_none() {
+        eprintln!("powder-capture: --out PATH is required\n");
+        std::process::exit(2);
+    }
+    if !(1..=8).contains(&args.scale) {
+        eprintln!("powder-capture: --scale must be 1..=8");
+        std::process::exit(2);
+    }
+    let out = args.out.clone().unwrap();
+
+    // --- build the world ---
+    let mut world = World::with_seed(0);
+    let level: Option<Level>;
+    let (view_w, view_h);
+
+    match mode {
+        "level" | "level-file" => {
+            let lvl = if let Some(path) = &args.level_file {
+                load_level(path).unwrap_or_else(|e| {
+                    eprintln!("powder-capture: {}: {}", path.display(), e);
+                    std::process::exit(1);
+                })
+            } else {
+                let campaign = load_campaign(&args.levels_dir);
+                let idx = args.level.unwrap();
+                if idx >= campaign.len() {
+                    eprintln!(
+                        "powder-capture: --level {} out of range ({} levels in {:?})",
+                        idx,
+                        campaign.len(),
+                        args.levels_dir
+                    );
+                    std::process::exit(2);
+                }
+                campaign[idx].1.clone()
+            };
+            // apply_level resets + reseeds the world deterministically from
+            // the level and pre-creates exactly the chunks covering it.
+            apply_level(&mut world, &lvl).unwrap_or_else(|e| {
+                eprintln!("powder-capture: level '{}': {}", lvl.name, e);
+                std::process::exit(1);
+            });
+            println!(
+                "powder-capture: level [{}] '{}' (chapter {})",
+                args.level.unwrap_or(0),
+                lvl.name,
+                lvl.chapter
+            );
+            level = Some(lvl);
+            view_w = match args.view {
+                Some(v) => v.0,
+                None => level.as_ref().unwrap().size.0 as i32,
+            };
+            view_h = match args.view {
+                Some(v) => v.1,
+                None => level.as_ref().unwrap().size.1 as i32,
+            };
+        }
+        _ => {
+            // Sandbox: generate terrain chunks in memory covering the viewport
+            // plus one chunk of margin (same footprint as the game's
+            // update_active_chunks at margin_chunks = 1), never touching the
+            // persisted world/chunks/ directory.
+            world.set_terrain_enabled(true);
+            world.reseed(args.seed);
+            let cs = CHUNK_SIZE as i32;
+            let x0 = args.camera.0 - cs;
+            let y0 = args.camera.1 - cs;
+            let (vw, vh) = args
+                .view
+                .unwrap_or((map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32));
+            let w = vw + 2 * cs;
+            let h = vh + 2 * cs;
+            let min_cx = x0.div_euclid(cs);
+            let max_cx = (x0 + w - 1).div_euclid(cs);
+            let min_cy = y0.div_euclid(cs);
+            let max_cy = (y0 + h - 1).div_euclid(cs);
+            let seed = args.seed;
+            for cy in min_cy..=max_cy {
+                for cx in min_cx..=max_cx {
+                    let mut chunk = Chunk::new_empty();
+                    terrain::generate_chunk(&mut chunk, cx, cy, seed);
+                    world.chunks.insert((cx, cy), chunk);
+                }
+            }
+            println!("powder-capture: sandbox (seed {})", seed);
+            level = None;
+            view_w = vw;
+            view_h = vh;
+        }
+    }
+
+    if view_w <= 0 || view_h <= 0 {
+        eprintln!(
+            "powder-capture: view must be positive, got {}x{}",
+            view_w, view_h
+        );
+        std::process::exit(2);
+    }
+    if (view_w as i64) * (view_h as i64) * (args.scale as i64) > 40_000_000 {
+        eprintln!(
+            "powder-capture: view x scale too large ({}x{} @ {}x)",
+            view_w, view_h, args.scale
+        );
+        std::process::exit(2);
+    }
+
+    world.camera.x = args.camera.0 as f32;
+    world.camera.y = args.camera.1 as f32;
+
+    // --- scripted paints (deterministic world-level spawn stream) ---
+    for r in &args.paints {
+        if r.w <= 0 || r.h <= 0 {
+            eprintln!(
+                "powder-capture: --paint needs positive W,H, got {}x{}",
+                r.w, r.h
+            );
+            std::process::exit(2);
+        }
+        for yy in r.y..r.y + r.h {
+            for xx in r.x..r.x + r.w {
+                world.spawn_at(xx, yy, r.element.clone());
+            }
+        }
+    }
+
+    // --- step the sim ---
+    for _ in 0..args.ticks {
+        sim::update(&mut world);
+    }
+    println!(
+        "powder-capture: {} ticks, view {}x{} cells at camera ({},{}), scale {}",
+        world.tick, view_w, view_h, args.camera.0, args.camera.1, args.scale
+    );
+
+    // --- rasterise ---
+    let mut img = world_to_image(&world, args.camera.0, args.camera.1, view_w, view_h);
+    if let Some(lvl) = &level {
+        draw_zones(&mut img, args.camera.0, args.camera.1, &lvl.zones);
+    }
+    let mut img = upscale(&img, args.scale);
+
+    // --- HUD overlay ---
+    if args.hud {
+        let fs = (args.scale / 2).max(1);
+        let hud = build_hud(&level, &world, args.seed);
+        draw_hud(&mut img, &hud, fs);
+    }
+
+    // --- save + verify ---
+    let size = write_bmp(&out, &img).unwrap_or_else(|e| {
+        eprintln!("powder-capture: writing {}: {}", out.display(), e);
+        std::process::exit(1);
+    });
+    let non_black = img.px.iter().filter(|p| **p != [0, 0, 0]).count();
+    println!(
+        "powder-capture: wrote {} ({}x{} px, {} bytes, {}/{} non-black pixels)",
+        out.display(),
+        img.w,
+        img.h,
+        size,
+        non_black,
+        img.px.len()
+    );
+    if non_black == 0 {
+        eprintln!("powder-capture: WARNING — image is entirely black (empty world?)");
+    }
+}
+
+/// Assemble the HUD information for the current capture: campaign title/
+/// objective/live goal progress, or sandbox seed info.
+fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64) -> HudInfo {
+    match level {
+        Some(lvl) => {
+            let mut evaluator = GoalEvaluator::new(&lvl.goal, &lvl.zones);
+            let progress = match evaluator.evaluate(world, world.tick.min(u32::MAX as u64) as u32) {
+                GoalOutcome::InProgress { progress } => progress,
+                GoalOutcome::Won => "GOAL: WON".to_string(),
+                GoalOutcome::Lost { reason } => format!("GOAL: LOST ({})", reason),
+            };
+            HudInfo {
+                title: lvl.name.clone(),
+                objective: lvl.goal.objective(),
+                progress,
+                tick: world.tick,
+                par_ticks: if lvl.par_ticks > 0 {
+                    Some(lvl.par_ticks)
+                } else {
+                    None
+                },
+                chips: lvl
+                    .palette
+                    .iter()
+                    .enumerate()
+                    .map(|(i, entry)| Chip {
+                        hotkey: HOTKEYS[i.min(HOTKEYS.len() - 1)],
+                        color: swatch_for(&entry.element),
+                        label: entry.quota.to_string(),
+                    })
+                    .collect(),
+                selected: 0,
+            }
+        }
+        None => HudInfo {
+            title: "SANDBOX".to_string(),
+            objective: format!("SEED {}", sandbox_seed),
+            progress: String::new(),
+            tick: world.tick,
+            par_ticks: None,
+            chips: SANDBOX_PALETTE
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Chip {
+                    hotkey: HOTKEYS[i.min(HOTKEYS.len() - 1)],
+                    color: swatch_for(t),
+                    label: t.name().to_string(),
+                })
+                .collect(),
+            selected: 0,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use powder::game::goals::{StarThresholds, Zone};
+    use powder::game::levels::Terrain;
+
+    /// The font snapshot must match the game's glyph table (spot checks
+    /// mirror the assertions in the game shell's render tests).
+    #[test]
+    fn glyph_rows_snapshot() {
+        assert_eq!(glyph_rows('A')[1], 0x78);
+        assert_eq!(glyph_rows('0')[1], 0x78);
+        assert_eq!(glyph_rows('0')[2], 0x84);
+        assert_eq!(glyph_rows('z')[6], 0xFC);
+        assert_eq!(glyph_rows(' '), [0u8; 8]);
+        assert_eq!(glyph_rows('\u{1F600}'), [0u8; 8]);
+        assert_eq!(glyph_rows('\u{00E9}'), [0u8; 8]);
+    }
+
+    #[test]
+    fn text_width_is_monospace() {
+        assert_eq!(text_width("", 1), 0);
+        assert_eq!(text_width("abc", 1), 24);
+        assert_eq!(text_width("abc", 2), 48);
+    }
+
+    /// BMP round-trip: header fields, bottom-up row order, BGR channel order,
+    /// and 4-byte row padding.
+    #[test]
+    fn bmp_roundtrip() {
+        // 3x2 image: row 0 (top) red/red/green, row 1 blue/white/black.
+        let mut img = Image::new(3, 2);
+        img.set(0, 0, [255, 0, 0]);
+        img.set(1, 0, [255, 0, 0]);
+        img.set(2, 0, [0, 255, 0]);
+        img.set(0, 1, [0, 0, 255]);
+        img.set(1, 1, [255, 255, 255]);
+        let path = std::env::temp_dir().join(format!(
+            "powder_capture_bmp_test_{}.bmp",
+            std::process::id()
+        ));
+        let size = write_bmp(&path, &img).expect("write bmp");
+
+        let bytes = std::fs::read(&path).expect("read bmp");
+        assert_eq!(bytes.len(), size as usize);
+        // File header.
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(
+            u32::from_le_bytes(bytes[2..6].try_into().unwrap()) as usize,
+            bytes.len()
+        );
+        assert_eq!(u32::from_le_bytes(bytes[10..14].try_into().unwrap()), 54);
+        // Info header: 3x2, 24 bpp, BI_RGB.
+        assert_eq!(u32::from_le_bytes(bytes[14..18].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(bytes[18..22].try_into().unwrap()), 3);
+        assert_eq!(i32::from_le_bytes(bytes[22..26].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(bytes[26..28].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 24);
+        assert_eq!(u32::from_le_bytes(bytes[30..34].try_into().unwrap()), 0); // BI_RGB
+                                                                              // Row stride: 3*3 = 9 bytes + 3 pad = 12; bottom row first.
+        let row1 = &bytes[54..66]; // image row 1 (bottom): blue, white, black
+        assert_eq!(&row1[0..3], &[255, 0, 0]); // blue in BGR
+        assert_eq!(&row1[3..6], &[255, 255, 255]);
+        assert_eq!(&row1[6..9], &[0, 0, 0]);
+        assert_eq!(&row1[9..12], &[0, 0, 0]); // padding
+        let row0 = &bytes[66..78]; // image row 0 (top): red, red, green
+        assert_eq!(&row0[0..3], &[0, 0, 255]); // red in BGR
+        assert_eq!(&row0[3..6], &[0, 0, 255]);
+        assert_eq!(&row0[6..9], &[0, 255, 0]); // green in BGR
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A tiny in-code level, applied and rasterised: checks the y-flip
+    /// (screen row 0 = highest world y) and that spawns are visible.
+    #[test]
+    fn world_to_image_orientation() {
+        let lvl = Level {
+            name: "Test".into(),
+            chapter: 1,
+            size: (4, 4),
+            seed: 7,
+            terrain: Terrain::Rle(vec![(ParticalType::Rock, 16)]),
+            zones: vec![Zone {
+                id: "z".into(),
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+            }],
+            goal: powder::game::goals::GoalSpec::EraseAll {
+                element: ParticalType::Water,
+            },
+            palette: vec![],
+            par_ticks: 0,
+            stars: StarThresholds {
+                one: 1,
+                two: 2,
+                three: 3,
+            },
+        };
+        let mut world = World::with_seed(0);
+        apply_level(&mut world, &lvl).expect("apply test level");
+        // Water at world (1, 1): on a 4-tall viewport it must land on screen
+        // row h-1-1 = 2, column 1.
+        world.spawn_at(1, 1, ParticalType::Water);
+
+        let img = world_to_image(&world, 0, 0, 4, 4);
+        let rock = world.get_at(0, 0).unwrap().color;
+        assert_eq!(img.get(0, 3).unwrap(), rock); // world (0,0) = bottom row
+        let water = world.get_at(1, 1).unwrap().color;
+        assert_eq!(img.get(1, 2).unwrap(), water); // world (1,1) = screen (1,2)
+                                                   // world (1,2) is rock — compare against that cell's own colour
+                                                   // (rock cells carry per-cell colour jitter, so (0,0)'s differs).
+        assert_eq!(img.get(1, 1).unwrap(), world.get_at(1, 2).unwrap().color);
+
+        // Zone tint: the zone rect [1,3)x[1,3) must tint screen cells
+        // (1..3, 1..3) away from pure rock colour.
+        let mut tinted = world_to_image(&world, 0, 0, 4, 4);
+        draw_zones(&mut tinted, 0, 0, &lvl.zones);
+        assert_ne!(tinted.get(1, 2).unwrap(), img.get(1, 2).unwrap());
+        assert_eq!(tinted.get(0, 0).unwrap(), img.get(0, 0).unwrap()); // outside
+    }
+
+    /// Upscale must replicate pixels exactly (nearest neighbour).
+    #[test]
+    fn upscale_nearest() {
+        let mut img = Image::new(2, 2);
+        img.set(0, 0, [1, 2, 3]);
+        img.set(1, 1, [9, 8, 7]);
+        let up = upscale(&img, 3);
+        assert_eq!((up.w, up.h), (6, 6));
+        assert_eq!(up.get(0, 0).unwrap(), [1, 2, 3]);
+        assert_eq!(up.get(2, 2).unwrap(), [1, 2, 3]);
+        assert_eq!(up.get(3, 3).unwrap(), [9, 8, 7]);
+        assert_eq!(up.get(5, 5).unwrap(), [9, 8, 7]);
+        assert_eq!(up.get(3, 0).unwrap(), [0, 0, 0]);
+    }
+}

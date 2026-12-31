@@ -22,7 +22,7 @@ CARGO   := cargo
 PROFILE := --release
 
 .PHONY: help build debug check fmt clippy test test-lib test-bin \
-        run sandbox level-select level \
+        run sandbox level-select level capture \
         bench-busy bench-empty bench-baseline-busy bench-baseline-empty \
         levels-check levels-generate levels-validate levels-playtest \
         levels-show levels-all pyre-spec \
@@ -48,6 +48,12 @@ help:
 	@echo "    make sandbox            launch straight into sandbox mode"
 	@echo "    make level-select       launch into the level-select screen"
 	@echo "    make level LEVEL=1      launch into campaign level <LEVEL> (0-based)"
+	@echo ""
+	@echo "  Capture  (headless - NO window ever opens)"
+	@echo "    make capture CAPTURE_ARGS=\"--level 0 --ticks 100 --out shot.bmp\""
+	@echo "    make capture-list       list campaign levels (capture indices)"
+	@echo "    src/bin/powder-capture.rs renders a world/HUD state to a BMP"
+	@echo "    with no SDL window; pass --help to the binary for all flags."
 	@echo ""
 	@echo "  Benchmarks  (quiet PC recommended)"
 	@echo "    make bench-busy             busy-world tick benchmark"
@@ -112,6 +118,15 @@ level-select:
 level:
 	@test -n "$(LEVEL)" || { echo "usage: make level LEVEL=<n>   (0-based level index)"; exit 2; }
 	POWDER_SMOKE_LEVEL=$(LEVEL) $(CARGO) run $(PROFILE)
+
+# Headless capture: powder-capture drives the lib's sim API and rasterises to
+# a BMP itself - it never initialises SDL video, so no window can appear.
+capture:
+	@test -n "$(CAPTURE_ARGS)" || { echo "usage: make capture CAPTURE_ARGS=\"--level 0 --out shot.bmp\""; exit 2; }
+	$(CARGO) run $(PROFILE) -j $(JOBS) --bin powder-capture -- $(CAPTURE_ARGS)
+
+capture-list:
+	$(CARGO) run $(PROFILE) -j $(JOBS) --bin powder-capture -- --list-levels
 
 bench-busy:
 	$(CARGO) test $(PROFILE) --lib -j $(JOBS) perf_bench_busy_world -- --ignored --nocapture
