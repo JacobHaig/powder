@@ -294,7 +294,7 @@ fn write_save(save: &SaveData) {
     }
 }
 
-/// Scan `levels/*.json`, load and validate each, sort by (chapter, name).
+/// Scan `levels/*.json`, load and validate each, sort by (chapter, filename).
 ///
 /// Unreadable or invalid files are skipped rather than bricking the campaign;
 /// the skipped count is surfaced on the level-select screen. Returns the
@@ -310,7 +310,19 @@ fn load_campaign() -> (Vec<Level>, usize) {
                 continue;
             }
             match load_level(&path) {
-                Ok(level) => loaded.push((level.chapter, level.name.clone(), level)),
+                Ok(level) => {
+                    // Order within a chapter follows the filename: the
+                    // zero-padded numeric prefix (01-, 02-, ...) is the
+                    // designed play order. Sorting by display *name* instead
+                    // scrambles it alphabetically (First Rain, Pyre, The Dam,
+                    // The Grove), breaking the tutorial progression.
+                    let order = path
+                        .file_name()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    loaded.push((level.chapter, order, level));
+                }
                 Err(e) => {
                     eprintln!("skipping level {:?}: {}", path, e);
                     skipped += 1;
