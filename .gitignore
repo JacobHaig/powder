@@ -1,2 +1,5 @@
 /target
+# Generated sandbox chunk persistence (world/chunks/*.bin) — runtime state,
+# never committed. Without this, every game run dirties `git status`.
+/world/
 .claude/settings.local.json
