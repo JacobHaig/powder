@@ -2,4 +2,8 @@
 # Generated sandbox chunk persistence (world/chunks/*.bin) — runtime state,
 # never committed. Without this, every game run dirties `git status`.
 /world/
+# Stray `nul` files: in cmd.exe `2>nul` hits the null device, but in bash
+# (Git Bash/MSYS) it creates a literal file named `nul`. Ignore the artifact
+# so it can never be committed by accident.
+nul
 .claude/settings.local.json

@@ -401,3 +401,69 @@ pub fn summarize(level: &LevelFile) -> String {
             .count()
     )
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lcg_is_deterministic_and_in_range() {
+        let mut a = Lcg::new(42);
+        let mut b = Lcg::new(42);
+        for _ in 0..100 {
+            assert_eq!(a.next(), b.next());
+        }
+        // range() stays in bounds and is driven by the same stream.
+        let mut r = Lcg::new(7);
+        for _ in 0..100 {
+            let v = r.range(-2, 2);
+            assert!((-2..=2).contains(&v), "range leak: {}", v);
+        }
+        // A different seed diverges.
+        assert_ne!(Lcg::new(42).next(), Lcg::new(43).next());
+    }
+
+    #[test]
+    fn grid_set_and_fill_rect_respect_bounds() {
+        let mut g = Grid::new(4, 3);
+        g.set(-1, 0, ParticalType::Rock); // out of bounds — ignored
+        g.set(4, 0, ParticalType::Rock); // out of bounds — ignored
+        g.fill_rect(2, 1, 5, 5, ParticalType::Sand); // clipped to the grid
+        assert_eq!(g.count(&ParticalType::Rock), 0);
+        // Columns x 2-3, rows y 1-2 (y up): 2 * 2 = 4 cells.
+        assert_eq!(g.count(&ParticalType::Sand), 4);
+        assert_eq!(g.count(&ParticalType::Air), 8);
+    }
+
+    #[test]
+    fn build_all_produces_the_four_shipped_levels() {
+        let built = build_all();
+        assert_eq!(built.len(), 4);
+        let names: Vec<&str> = built.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["First Rain", "The Grove", "Pyre", "The Dam"]);
+        for level in &built {
+            // Every generated level must decode (coverage + element names).
+            crate::level::decode_rle(level)
+                .unwrap_or_else(|e| panic!("{} does not decode: {}", level.name, e));
+            // …and pass the authoring-side schema with no errors.
+            let r = crate::level::validate(level, &level.name);
+            assert!(r.errors.is_empty(), "{}: {:?}", level.name, r.errors);
+        }
+        // Chapter-1 seeds are fixed (determinism contract).
+        let seeds: Vec<u64> = built.iter().map(|l| l.seed).collect();
+        assert_eq!(seeds, vec![101, 202, 303, 404]);
+    }
+
+    #[test]
+    fn summarize_reports_terrain_composition() {
+        let level = first_rain();
+        let s = summarize(&level);
+        assert!(s.contains("First Rain"), "{}", s);
+        assert!(s.contains("Sand="), "{}", s);
+        assert!(s.contains("Rock="), "{}", s);
+    }
+}

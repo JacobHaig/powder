@@ -73,7 +73,11 @@ Phase 1 element names.
 
 ---
 
-## Running the generator
+## Command reference
+
+Full tool docs: [`tools/levelgen/README.md`](../tools/levelgen/README.md).
+Everything below also works through the root Makefile
+(`make levels-check`, `make levels-generate`, …; `make help` lists them).
 
 The tool is a separate cargo project (its own workspace) so the powder crate
 manifest stays untouched. Build with the shared target dir and `-j 2` (max 6
@@ -82,15 +86,34 @@ cargo jobs on this PC):
 ```sh
 cd tools/levelgen
 CARGO_TARGET_DIR=<repo>/target cargo build --release -j 2
-./target/release/levelgen generate        # or <repo>/target/release/levelgen.exe
+./target/release/levelgen help             # or <repo>/target/release/levelgen.exe
+```
+
+### The fast loop (run this after every level change)
+
+```sh
+./target/release/levelgen check        # drift + validate + playtest, ~1s
+```
+
+One command, three stages: `generate --check` (levels/ must be byte-identical
+to the generators), `validate` (schema + engine loader), `playtest` (headless
+win/lose verification). `--fast` skips the simulation.
+
+### Generating
+
+```sh
+./target/release/levelgen generate            # write levels/*.json
+./target/release/levelgen generate --check    # report drift, write nothing
 ```
 
 `generate` writes `levels/*.json` (repo root `levels/`, or `--out DIR`).
 Generation is **deterministic**: terrain is authored in code per level plus a
 std LCG (seeded per level) for dune jitter — no rand dependency, no RNG
-anywhere in generation. Re-running produces byte-identical files.
+anywhere in generation. Re-running produces byte-identical files, so
+`generate --check` is the drift gate: hand-edited levels or stale commits
+fail it.
 
-## Validating
+### Validating
 
 ```sh
 ./target/release/levelgen validate            # all levels/*.json
@@ -99,11 +122,21 @@ anywhere in generation. Re-running produces byte-identical files.
 
 Checks the schema by construction: RLE coverage (`Σ runs == size`), element
 names, zone bounds/ids, goal↔zone cross-references, palette sanity, star
-ordering (`one > two > three`, three-star ≤ par). Exit code 1 on any error.
+ordering (`one > two > three`, three-star ≤ par) — then round-trips every
+level through the engine's own `powder::game::levels::load_level` so
+authoring and gameplay share one code path. Exit code 1 on any error.
 
-> Once the engine's `powder::game::levels::load_level` (Phase 1 task A3) is
-> available, validation additionally round-trips every level through the
-> engine loader so authoring and gameplay share one code path.
+### Previewing
+
+```sh
+./target/release/levelgen show                                # summary cards
+./target/release/levelgen show --file levels/04-the-dam.json --ascii
+```
+
+`show` parses the JSON only (no simulation) and prints goal, zones, palette,
+stars, and terrain composition; `--ascii` adds a downsampled terrain map with
+zone outlines. `playtest --level N` runs a single level; a filter that matches
+nothing is an error, not a silent no-op.
 
 ## Headless playtest
 
@@ -147,9 +180,10 @@ Exit code 1 if any property fails.
 2. Add the file name to `LEVEL_FILENAMES` in `tools/levelgen/src/main.rs`
    (order = play order; the numeric prefix selects the playtest scenario in
    `tools/levelgen/src/playtest.rs` — add a scenario for new goal shapes).
-3. `levelgen generate` → `levelgen validate` → `levelgen playtest`. Tune
-   terrain/quota/pars until the properties pass; **document every tuning
-   decision in the commit message and in this file's design notes**.
+3. `levelgen generate` → `levelgen check` (drift + validate + playtest in
+   one command). Tune terrain/quota/pars until the properties pass;
+   **document every tuning decision in the commit message and in this file's
+   design notes**.
 4. Commit only `levels/` and `tools/levelgen/` (file ownership rules).
 
 ## Star-tuning notes

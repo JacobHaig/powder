@@ -357,3 +357,231 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
 
     r
 }
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small, valid 4x3 level: Rock floor (y 0), Sand (y 1), Air (y 2).
+    fn sample() -> LevelFile {
+        LevelFile {
+            name: "Test".into(),
+            chapter: 1,
+            size: [4, 3],
+            seed: 7,
+            terrain: Terrain::Rle(vec![
+                ("Rock".into(), 4),
+                ("Sand".into(), 4),
+                ("Air".into(), 4),
+            ]),
+            zones: vec![Zone {
+                id: "goal".into(),
+                x: 0,
+                y: 0,
+                w: 4,
+                h: 2,
+            }],
+            goal: Goal::ZoneFill {
+                zone: "goal".into(),
+                element: "Water".into(),
+                need: 2,
+            },
+            palette: vec![PaletteEntry::new("Water", 10)],
+            par_ticks: 100,
+            stars: Stars {
+                one: 300,
+                two: 200,
+                three: 100,
+            },
+        }
+    }
+
+    fn errors_of(level: LevelFile) -> Vec<String> {
+        let mut r = validate(&level, "test");
+        std::mem::take(&mut r.errors)
+    }
+
+    #[test]
+    fn sample_level_is_valid() {
+        let r = validate(&sample(), "test");
+        assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
+        assert!(r.warnings.is_empty(), "unexpected warnings: {:?}", r.warnings);
+    }
+
+    #[test]
+    fn rle_round_trip() {
+        let g = vec![
+            ParticalType::Rock,
+            ParticalType::Rock,
+            ParticalType::Sand,
+            ParticalType::Air,
+            ParticalType::Air,
+        ];
+        let runs = encode_rle_runs(&g);
+        assert_eq!(runs, vec![
+            ("Rock".to_string(), 2),
+            ("Sand".to_string(), 1),
+            ("Air".to_string(), 2),
+        ]);
+        // Decode through a level-shaped file.
+        let level = LevelFile {
+            size: [5, 1],
+            terrain: Terrain::Rle(runs.clone()),
+            ..sample()
+        };
+        let decoded = decode_rle(&level).unwrap();
+        assert_eq!(decoded, g);
+        // Re-encoding the decode is a fixed point.
+        assert_eq!(encode_rle_runs(&decoded), runs);
+    }
+
+    #[test]
+    fn decode_rejects_coverage_mismatch() {
+        let level = LevelFile {
+            size: [4, 3],
+            terrain: Terrain::Rle(vec![("Rock".into(), 5)]), // 5 != 12
+            ..sample()
+        };
+        let e = decode_rle(&level).unwrap_err();
+        assert!(e.contains("cover"), "message should mention coverage: {}", e);
+    }
+
+    #[test]
+    fn decode_rejects_unknown_element() {
+        let level = LevelFile {
+            size: [4, 3],
+            terrain: Terrain::Rle(vec![("Lava".into(), 12)]),
+            ..sample()
+        };
+        let e = decode_rle(&level).unwrap_err();
+        assert!(e.contains("unknown terrain element"), "{}", e);
+    }
+
+    #[test]
+    fn element_names_round_trip() {
+        for name in PHASE1_ELEMENTS {
+            let t = element_from_name(name).expect("phase-1 name must map");
+            assert_eq!(element_name(&t), name);
+        }
+        assert!(element_from_name("Plant").is_none());
+    }
+
+    #[test]
+    fn validate_flags_rle_coverage() {
+        let level = LevelFile {
+            terrain: Terrain::Rle(vec![("Rock".into(), 4), ("Air".into(), 4)]), // 8 != 12
+            ..sample()
+        };
+        let errs = errors_of(level);
+        assert!(errs.iter().any(|e| e.contains("RLE runs cover")), "{:?}", errs);
+    }
+
+    #[test]
+    fn validate_flags_unknown_element_and_zero_run() {
+        let level = LevelFile {
+            terrain: Terrain::Rle(vec![("Lava".into(), 8), ("Air".into(), 0), ("Rock".into(), 4)]),
+            ..sample()
+        };
+        let errs = errors_of(level);
+        assert!(errs.iter().any(|e| e.contains("unknown element 'Lava'")), "{:?}", errs);
+        assert!(errs.iter().any(|e| e.contains("zero-length run")), "{:?}", errs);
+    }
+
+    #[test]
+    fn validate_flags_zone_problems() {
+        // Duplicate id.
+        let mut level = sample();
+        level.zones.push(Zone {
+            id: "goal".into(),
+            x: 0,
+            y: 2,
+            w: 1,
+            h: 1,
+        });
+        assert!(errors_of(level).iter().any(|e| e.contains("duplicate zone id")));
+        // Outside the world.
+        let mut level = sample();
+        level.zones[0].x = 3;
+        level.zones[0].w = 4; // 3 + 4 > 4
+        assert!(errors_of(level).iter().any(|e| e.contains("outside world")));
+        // Non-positive extent.
+        let mut level = sample();
+        level.zones[0].h = 0;
+        assert!(errors_of(level).iter().any(|e| e.contains("w/h must be > 0")));
+    }
+
+    #[test]
+    fn validate_flags_goal_cross_references() {
+        let mut level = sample();
+        level.goal = Goal::ZoneFill {
+            zone: "missing".into(),
+            element: "Water".into(),
+            need: 2,
+        };
+        assert!(errors_of(level).iter().any(|e| e.contains("unknown zone 'missing'")));
+
+        let mut level = sample();
+        level.goal = Goal::ZoneFill {
+            zone: "goal".into(),
+            element: "Plant".into(),
+            need: 2,
+        };
+        assert!(errors_of(level).iter().any(|e| e.contains("unknown element 'Plant'")));
+
+        let mut level = sample();
+        level.goal = Goal::KeepAlive {
+            protect: "Wood".into(),
+            min_count: 0,
+            until_tick: 50,
+        };
+        assert!(errors_of(level).iter().any(|e| e.contains("min_count")));
+    }
+
+    #[test]
+    fn validate_flags_star_and_par_problems() {
+        let mut level = sample();
+        level.stars.one = 50; // one < two
+        assert!(errors_of(level).iter().any(|e| e.contains("one > two > three")));
+
+        let mut level = sample();
+        level.par_ticks = 0;
+        assert!(errors_of(level).iter().any(|e| e.contains("par_ticks")));
+    }
+
+    #[test]
+    fn validate_warns_three_star_above_par() {
+        let mut level = sample();
+        level.stars.three = 500; // > par 100, still one > two > three
+        level.stars.two = 600;
+        level.stars.one = 700;
+        let r = validate(&level, "test");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(
+            r.warnings.iter().any(|w| w.contains("above par")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn validate_flags_empty_name_and_bad_chapter() {
+        let mut level = sample();
+        level.name = "  ".into();
+        level.chapter = 0;
+        let errs = errors_of(level);
+        assert!(errs.iter().any(|e| e.contains("name is empty")), "{:?}", errs);
+        assert!(errs.iter().any(|e| e.contains("chapter")), "{:?}", errs);
+    }
+
+    #[test]
+    fn validate_flags_zero_size() {
+        let mut level = sample();
+        level.size = [0, 3];
+        let errs = errors_of(level);
+        assert!(errs.iter().any(|e| e.contains("size components")), "{:?}", errs);
+    }
+}

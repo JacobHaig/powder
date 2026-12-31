@@ -462,14 +462,25 @@ fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn run(args: &[String]) {
+pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        crate::help(Some("playtest"));
+        return 0;
+    }
     let mut level_filter: Option<usize> = None;
     let mut pyre_spec = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--level" => {
-                level_filter = args.get(i + 1).and_then(|s| s.parse().ok());
+                let raw = match args.get(i + 1) {
+                    Some(v) if !v.starts_with('-') => v.clone(),
+                    _ => crate::usage("--level requires a number (e.g. --level 2)"),
+                };
+                level_filter = Some(match raw.parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => crate::usage(&format!("--level expects a number, got '{}'", raw)),
+                });
                 i += 2;
             }
             "--pyre-spec" => {
@@ -478,13 +489,18 @@ pub fn run(args: &[String]) {
             }
             "--debug-grove" => {
                 debug_grove();
-                return;
+                return 0;
             }
             "--dam-sweep" => {
                 debug_dam_sweep();
-                return;
+                return 0;
             }
-            _ => i += 1,
+            other => {
+                if other.starts_with('-') {
+                    crate::usage(&format!("unknown option '{}' for playtest", other));
+                }
+                i += 1;
+            }
         }
     }
 
@@ -518,42 +534,53 @@ pub fn run(args: &[String]) {
         );
         let _ = burn_tick;
         println!();
-        return;
+        return 0;
     }
 
-    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&levels_dir)
-        .unwrap_or_else(|e| panic!("cannot read {}: {}", levels_dir.display(), e))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-        .collect();
-    entries.sort();
+    let entries = crate::level_files_in(&levels_dir);
     if entries.is_empty() {
-        eprintln!(
-            "no level JSONs in {} — run `levelgen generate` first",
-            levels_dir.display()
-        );
-        std::process::exit(1);
+        crate::fail(&format!("no level JSONs in {}", levels_dir.display()));
+    }
+
+    // A --level filter that matches nothing is a typo, not a silent no-op.
+    if let Some(f) = level_filter {
+        if !entries.iter().any(|p| crate::level_index(p) == Some(f)) {
+            let available: Vec<String> = entries
+                .iter()
+                .filter_map(|p| crate::level_index(p))
+                .map(|n| n.to_string())
+                .collect();
+            crate::usage(&format!(
+                "no level matches --level {} (available: {})",
+                f,
+                available.join(", ")
+            ));
+        }
     }
 
     let mut any_fail = false;
     for path in entries {
         // Load through the engine's own loader — the playtest exercises the
         // exact code path the game uses.
-        let level = powder::game::levels::load_level(&path)
-            .unwrap_or_else(|e| panic!("{} rejected by engine loader: {}", path.display(), e));
-        let idx = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.split('-').next())
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
+        let level = match powder::game::levels::load_level(&path) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!(
+                    "levelgen: {} rejected by the engine loader: {}",
+                    crate::display_path(&path),
+                    e
+                );
+                return 1;
+            }
+        };
+        let idx = crate::level_index(&path).unwrap_or(0);
         if let Some(f) = level_filter {
             if idx != f {
                 continue;
             }
         }
 
-        println!("== L{} {} ({}) ==", idx, level.name, path.display());
+        println!("== L{} {} ({}) ==", idx, level.name, crate::display_path(&path));
         let scenarios: Vec<(&str, Outcome)> = match idx {
             1 => vec![("pour-into-basin", scenario_first_rain(&level))],
             2 => vec![
@@ -589,8 +616,9 @@ pub fn run(args: &[String]) {
     }
 
     if any_fail {
-        std::process::exit(1);
+        return 1;
     }
+    0
 }
 
 /// Debug helper: isolated water behaviour on L2's sand floor vs L1's rock

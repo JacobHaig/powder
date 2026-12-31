@@ -3,7 +3,10 @@
 # ----------------------------------------------------------------------------
 # Run `make` (or `make help`) to list every target.
 #
-#   JOBS   parallel cargo jobs, default 3.   Override:  make build JOBS=6
+#   JOBS   parallel cargo jobs per project, default 2.
+#          HARD LIMIT: keep the whole PC at <= 6 cargo jobs — other agents
+#          build concurrently; cargo file-locks will briefly serialize.
+#          Do not raise past 2.
 #
 # Benchmarks are timing-sensitive: give the PC a quiet window (close other
 # builds and heavy apps) or the numbers skew high.
@@ -14,14 +17,15 @@
 #   POWDER_SMOKE_SANDBOX=1      boot into sandbox mode
 # ============================================================================
 
-JOBS    ?= 3
+JOBS    ?= 2
 CARGO   := cargo
 PROFILE := --release
 
 .PHONY: help build debug check fmt clippy test test-lib test-bin \
         run sandbox level-select level \
         bench-busy bench-empty bench-baseline-busy bench-baseline-empty \
-        levels-generate levels-validate levels-playtest pyre-spec \
+        levels-check levels-generate levels-validate levels-playtest \
+        levels-show levels-all pyre-spec \
         clean
 
 help:
@@ -51,17 +55,24 @@ help:
 	@echo "    make bench-baseline-busy    baseline busy (dirty-chunk skip off)"
 	@echo "    make bench-baseline-empty   baseline empty (dirty-chunk skip off)"
 	@echo ""
-	@echo "  Level tools  (tools/levelgen)"
-	@echo "    make levels-generate       regenerate levels/*.json (deterministic)"
-	@echo "    make levels-validate       validate level JSONs against the schema"
-	@echo "    make levels-playtest       headless playtest of every level"
-	@echo "    make pyre-spec             run the L3 spec-lattice baseline experiment"
+	@echo "  Level tools  (tools/levelgen - docs: tools/levelgen/README.md)"
+	@echo "    make levels-check           fast loop: generator drift + validate + playtest"
+	@echo "    make levels-generate        regenerate levels/*.json (deterministic)"
+	@echo "    make levels-validate        validate level JSONs against the schema"
+	@echo "    make levels-playtest        headless playtest of every level"
+	@echo "    make levels-show            summarize levels (ARGS=--ascii for terrain maps)"
+	@echo "    make levels-all             regenerate + validate + playtest"
+	@echo "    make pyre-spec              run the L3 spec-lattice baseline experiment"
+	@echo ""
+	@echo "    tip: pass tool flags with ARGS (quote multi-word values), e.g."
+	@echo "         make levels-playtest ARGS=\"--level 2\""
+	@echo "         make levels-show     ARGS=--ascii"
 	@echo ""
 	@echo "  Clean"
 	@echo "    make clean                cargo clean (root + levelgen)"
 	@echo ""
 	@echo "  Examples"
-	@echo "    make build JOBS=6         build with 6 parallel jobs"
+	@echo "    make levels-check           verify levels end-to-end (the fast loop)"
 	@echo "    make level LEVEL=2        play campaign level 2 (The Dam)"
 	@echo ""
 
@@ -117,17 +128,35 @@ bench-baseline-empty:
 # The level tools live in their own cargo workspace but build into the root
 # target/ (via CARGO_TARGET_DIR) so they reuse the engine's cached build
 # instead of recompiling the engine and SDL3 from scratch.
+# Pass extra tool flags with ARGS, e.g.:  make levels-playtest ARGS=--level 2
+LEVELGEN := cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) --
+
+# The fast authoring loop: generator drift check + validate + headless
+# playtest, all in one command (~1s after the first build).
+levels-check:
+	$(LEVELGEN) check $(ARGS)
+
 levels-generate:
-	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- generate
+	$(LEVELGEN) generate $(ARGS)
 
 levels-validate:
-	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- validate
+	$(LEVELGEN) validate $(ARGS)
 
 levels-playtest:
-	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest
+	$(LEVELGEN) playtest $(ARGS)
+
+levels-show:
+	$(LEVELGEN) show $(ARGS)
+
+# Full loop: regenerate levels from the builders, then validate and
+# playtest everything.
+levels-all:
+	$(LEVELGEN) generate
+	$(LEVELGEN) validate
+	$(LEVELGEN) playtest
 
 pyre-spec:
-	cd tools/levelgen && CARGO_TARGET_DIR=../../target $(CARGO) run $(PROFILE) -j $(JOBS) -- playtest --pyre-spec
+	$(LEVELGEN) playtest --pyre-spec
 
 clean:
 	$(CARGO) clean
