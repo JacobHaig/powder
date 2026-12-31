@@ -1,5 +1,6 @@
 use crate::{HudState, OverlayState};
 use powder::map;
+use powder::terrain;
 use powder::world::World;
 use sdl3::pixels::Color;
 use sdl3::render::{BlendMode, Canvas, FRect, RenderTarget, Texture};
@@ -17,13 +18,36 @@ fn world_to_pixels(world: &World, width: i32, height: i32) -> Vec<u8> {
     let cam_x = world.camera.x as i32;
     let cam_y = world.camera.y as i32;
 
+    // Sandbox worlds give Air two looks: the sky gradient above ground and a
+    // dark, slightly warm backdrop inside caves (see [`terrain::air_colour_at`]).
+    // Generated Air cells already carry those colours, but Air the sim creates
+    // (holes left by falling sand, erased cells) would stay near-white — so
+    // recompute the colour from world position for every Air cell. The surface
+    // height is cached per screen column, keeping the pass cheap. Campaign
+    // levels never enable terrain, so they rasterise exactly as before.
+    let surface_by_col: Vec<i32> = if world.terrain_enabled() {
+        (0..width)
+            .map(|i| terrain::height_at(cam_x + i, world.seed).floor() as i32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     for screen_y in 0..height {
         for screen_x in 0..width {
             // screen_y=0 is top; world y increases upward, so flip.
             let wx = cam_x + screen_x;
             let wy = cam_y + (height - 1 - screen_y);
 
-            let color = world.get_at(wx, wy).map(|p| p.color).unwrap_or([0, 0, 0]);
+            let color = match world.get_at(wx, wy) {
+                Some(p)
+                    if !surface_by_col.is_empty() && p.partical_type == map::ParticalType::Air =>
+                {
+                    terrain::air_colour_at(wx, wy, surface_by_col[screen_x as usize], world.seed)
+                }
+                Some(p) => p.color,
+                None => [0, 0, 0],
+            };
 
             let idx = ((screen_x + screen_y * width) as usize) * COLORS;
             pixel[idx] = color[0];
@@ -523,6 +547,10 @@ pub fn draw_hud_bottom<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) 
     canvas.set_blend_mode(BlendMode::None);
 
     let chip_y = bar_y + (HUD_BOTTOM_H - 24) / 2;
+    // Clear space between chips: the selection highlight around one chip must
+    // never touch the next chip's hotkey glyph (the "1 Sand" frame used to
+    // run into the "2" of Rock).
+    const CHIP_GAP: i32 = 14;
     let mut x = 16;
     for (i, chip) in hud.chips.iter().enumerate() {
         let label = match chip.quota {
@@ -580,7 +608,7 @@ pub fn draw_hud_bottom<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) 
         x += 24 + 8;
 
         draw_text(canvas, &label, x, chip_y + 4, text_color, HUD_SCALE);
-        x += label_w + 16;
+        x += label_w + 16 + CHIP_GAP;
     }
 
     // Brush-size hint, right edge.
@@ -877,7 +905,9 @@ mod tests {
         assert_eq!(surface_pixel_rgb(&surface, 14, 8), (255, 255, 255));
 
         // Bottom bar: chip 0 swatch (x 38..62, y 960..984) is opaque Water
-        // blue; chip 1 (quota 0) swatch (x 140..164) is the dimmed Sand.
+        // blue; chip 1 (quota 0) swatch is the dimmed Sand. Chip 1 starts at
+        // x = 16 + 22 + 32 + 32 + 16 + CHIP_GAP = 132 (hotkey 132..148,
+        // gap, swatch 154..178).
         assert_eq!(surface_pixel_rgb(&surface, 50, 970), (0, 50, 255));
         let dim = [
             (192u16 * 35 / 100) as u8,
@@ -885,9 +915,13 @@ mod tests {
             (128u16 * 35 / 100) as u8,
         ];
         assert_eq!(
-            surface_pixel_rgb(&surface, 150, 970),
+            surface_pixel_rgb(&surface, 160, 970),
             (dim[0], dim[1], dim[2])
         );
+        // The selection highlight around chip 0 must not reach chip 1's
+        // hotkey: the highlight's right edge (x = 16 - 8 + chip_w + 8 =
+        // 118) stays CHIP_GAP clear of chip 1's hotkey (x = 132).
+        assert_eq!(surface_pixel_rgb(&surface, 120, 970), (55, 55, 55));
 
         // Zone outline: world rect (100, 20, 40, 20) at camera (0, 0) maps to
         // screen rect (400, 840, 160, 80); the cyan outline must appear on one
