@@ -50,7 +50,9 @@ pub fn draw_texture(
     texture
         .update(None, &pixels, (view_w as usize) * COLORS)
         .expect("Error updating texture");
-    canvas.copy(texture, None, None).expect("Error copying texture");
+    canvas
+        .copy(texture, None, None)
+        .expect("Error copying texture");
 }
 
 // ---------------------------------------------------------------------------
@@ -261,22 +263,8 @@ const FONT8X8: [[u8; 8]; 95] = [
 /// 7.8 × cos 72°/cos 36° ≈ 0.382). Used by [`draw_star`] for the win-overlay
 /// star rating — a shape, not a font glyph.
 const STAR16: [u16; 16] = [
-    0x0000,
-    0x0000,
-    0x0180,
-    0x0180,
-    0x0180,
-    0x03C0,
-    0x3FFC,
-    0x1FF8,
-    0x07E0,
-    0x07E0,
-    0x07E0,
-    0x0E70,
-    0x0C30,
-    0x0810,
-    0x0000,
-    0x0000,
+    0x0000, 0x0000, 0x0180, 0x0180, 0x0180, 0x03C0, 0x3FFC, 0x1FF8, 0x07E0, 0x07E0, 0x07E0, 0x0E70,
+    0x0C30, 0x0810, 0x0000, 0x0000,
 ];
 
 /// Row bytes for `ch` (bit 7 = leftmost pixel, top row first). Characters
@@ -457,16 +445,26 @@ pub fn draw_hud_top<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
     let _ = canvas.fill_rect(FRect::new(0.0, 0.0, w as f32, HUD_TOP_H as f32));
     canvas.set_blend_mode(BlendMode::None);
 
-    let y = (HUD_TOP_H - 8 * HUD_SCALE) / 2;
-    draw_text(canvas, hud.level_name, 12, y, Color::RGB(255, 255, 255), HUD_SCALE);
+    // Two-line goal area: line 1 = level name + objective + tick/par,
+    // line 2 = live progress. HUD_TOP_H (48px) fits two 16px lines.
+    let y1 = 6;
+    let y2 = 26;
+    draw_text(
+        canvas,
+        hud.level_name,
+        12,
+        y1,
+        Color::RGB(255, 255, 255),
+        HUD_SCALE,
+    );
 
-    if !hud.goal_text.is_empty() {
-        let gw = text_width(hud.goal_text, HUD_SCALE);
+    if !hud.goal_objective.is_empty() {
+        let ow = text_width(hud.goal_objective, HUD_SCALE);
         draw_text(
             canvas,
-            hud.goal_text,
-            (w - gw) / 2,
-            y,
+            hud.goal_objective,
+            (w - ow) / 2,
+            y1,
             Color::RGB(255, 220, 120),
             HUD_SCALE,
         );
@@ -477,7 +475,26 @@ pub fn draw_hud_top<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
         right.push_str(&format!(" / PAR {}", par));
     }
     let rw = text_width(&right, HUD_SCALE);
-    draw_text(canvas, &right, w - 12 - rw, y, Color::RGB(200, 200, 200), HUD_SCALE);
+    draw_text(
+        canvas,
+        &right,
+        w - 12 - rw,
+        y1,
+        Color::RGB(200, 200, 200),
+        HUD_SCALE,
+    );
+
+    if !hud.goal_text.is_empty() {
+        let gw = text_width(hud.goal_text, HUD_SCALE);
+        draw_text(
+            canvas,
+            hud.goal_text,
+            (w - gw) / 2,
+            y2,
+            Color::RGB(190, 190, 190),
+            HUD_SCALE,
+        );
+    }
 
     if hud.paused {
         const P: &str = "PAUSED";
@@ -651,7 +668,14 @@ pub fn draw_overlay<T: RenderTarget>(canvas: &mut Canvas<T>, ov: &OverlayState) 
         line.push_str(&format!(" / PAR {}", par));
     }
     let lw = text_width(&line, HUD_SCALE);
-    draw_text(canvas, &line, px + (pw - lw) / 2, py + 272, Color::RGB(220, 220, 220), HUD_SCALE);
+    draw_text(
+        canvas,
+        &line,
+        px + (pw - lw) / 2,
+        py + 272,
+        Color::RGB(220, 220, 220),
+        HUD_SCALE,
+    );
     if let Some(best) = ov.best_ticks {
         let bline = format!("BEST {}", best);
         let bw = text_width(&bline, HUD_SCALE);
@@ -714,9 +738,7 @@ mod tests {
             for i in 0..bpp.min(4) {
                 val |= (bytes[off + i] as u32) << (8 * i);
             }
-            let chan = |mask: u32| -> u8 {
-                ((val & mask) >> mask.trailing_zeros()) as u8
-            };
+            let chan = |mask: u32| -> u8 { ((val & mask) >> mask.trailing_zeros()) as u8 };
             (chan(masks.rmask), chan(masks.gmask), chan(masks.bmask))
         })
     }
@@ -834,6 +856,7 @@ mod tests {
         }];
         let hud = HudState {
             level_name: "Test Level",
+            goal_objective: "Fill 'outlet' with 40 Water",
             goal_text: "23/40 Water in 'outlet'",
             tick: 123,
             par_ticks: Some(300),
@@ -849,9 +872,9 @@ mod tests {
         draw_hud_bottom(&mut canvas, &hud);
         let surface = canvas.into_surface();
 
-        // Top bar: 'T' of "Test Level" at (12, 16) scale 2 — row 1 of 'T' is
-        // "######.." (cols 0–5) → pixels around (14, 18) are white glyphs.
-        assert_eq!(surface_pixel_rgb(&surface, 14, 18), (255, 255, 255));
+        // Top bar: 'T' of "Test Level" at (12, 6) scale 2 — row 1 of 'T' is
+        // "######.." (cols 0–5) → pixels around (14, 8) are white glyphs.
+        assert_eq!(surface_pixel_rgb(&surface, 14, 8), (255, 255, 255));
 
         // Bottom bar: chip 0 swatch (x 38..62, y 960..984) is opaque Water
         // blue; chip 1 (quota 0) swatch (x 140..164) is the dimmed Sand.
@@ -899,7 +922,9 @@ mod tests {
         assert_eq!(surface_pixel_rgb(&surface, 860, 460), gold);
         assert_eq!(surface_pixel_rgb(&surface, 1000, 460), gold);
         let (r, g, b) = surface_pixel_rgb(&surface, 1140, 460);
-        assert!(r < 100 && g < 100 && b < 100, "empty star should show dark panel");
+        assert!(
+            r < 100 && g < 100 && b < 100,
+            "empty star should show dark panel"
+        );
     }
 }
-

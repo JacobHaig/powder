@@ -81,6 +81,8 @@ pub struct ZoneRect {
 /// Per-frame HUD view state, consumed by the draw functions in render.rs.
 pub struct HudState<'a> {
     pub level_name: &'a str,
+    /// Static objective statement ("what to do"); empty = sandbox.
+    pub goal_objective: &'a str,
     /// Goal sentence (campaign); empty = no goal line (sandbox).
     pub goal_text: &'a str,
     pub tick: u64,
@@ -254,7 +256,9 @@ struct Campaign {
     evaluator: GoalEvaluator,
     /// Latest `InProgress` progress string — the HUD goal line.
     goal_text: String,
-    /// Latest `Lost` reason — the lose overlay line.
+    /// Static objective statement ("what to do") for the HUD objective line.
+    goal_objective: String,
+    /// Latest `Lost` reason - the lose overlay line.
     lose_reason: String,
 }
 
@@ -369,6 +373,7 @@ fn start_level(world: &mut world::World, levels: &[Level], idx: usize) -> Option
         total_quota,
         evaluator,
         goal_text: String::new(),
+        goal_objective: level.goal.objective(),
         lose_reason: String::new(),
     })
 }
@@ -384,7 +389,9 @@ fn evaluate_goal(
     levels: &[Level],
     save: &mut SaveData,
 ) -> Option<bool> {
-    let outcome = camp.evaluator.evaluate(world, tick.min(u32::MAX as u64) as u32);
+    let outcome = camp
+        .evaluator
+        .evaluate(world, tick.min(u32::MAX as u64) as u32);
     match outcome {
         GoalOutcome::InProgress { progress } => {
             camp.goal_text = progress;
@@ -970,7 +977,8 @@ pub fn main() {
                 let zones: Vec<ZoneRect> = Vec::new();
                 let hud = HudState {
                     level_name: "SANDBOX",
-                    goal_text: "", // no goal line in sandbox
+                    goal_objective: "", // no objective line in sandbox
+                    goal_text: "",      // no goal line in sandbox
                     tick,
                     par_ticks: None,
                     chips: &chips,
@@ -1011,6 +1019,7 @@ pub fn main() {
                             .collect();
                         let hud = HudState {
                             level_name: &level.name,
+                            goal_objective: &camp.goal_objective,
                             goal_text: &camp.goal_text,
                             tick,
                             par_ticks: Some(level.par_ticks as u64),
@@ -1072,10 +1081,7 @@ pub fn main() {
 }
 
 /// Menu screen: title, decorative stars, selectable items, hint line.
-fn render_menu<T: sdl3::render::RenderTarget>(
-    canvas: &mut sdl3::render::Canvas<T>,
-    sel: usize,
-) {
+fn render_menu<T: sdl3::render::RenderTarget>(canvas: &mut sdl3::render::Canvas<T>, sel: usize) {
     canvas.set_draw_color(Color::RGB(10, 10, 16));
     let _ = canvas.clear();
 
@@ -1188,14 +1194,7 @@ fn render_level_select<T: sdl3::render::RenderTarget>(
                 Color::RGB(200, 200, 200)
             };
             let marker = if i == sel && !locked { "> " } else { "  " };
-            render::draw_text(
-                canvas,
-                &format!("{}{}", marker, label),
-                300,
-                y,
-                color,
-                2,
-            );
+            render::draw_text(canvas, &format!("{}{}", marker, label), 300, y, color, 2);
 
             // Best ticks + star shapes on the right.
             if let Some(r) = rec {

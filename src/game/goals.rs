@@ -67,6 +67,46 @@ pub enum GoalSpec {
     Transform { target: ParticalType, need: usize },
 }
 
+impl GoalSpec {
+    /// A short player-facing statement of what the level asks for - the HUD
+    /// objective line. Distinct from the live progress strings produced by
+    /// [`GoalEvaluator::evaluate`]: this says *what to do*, those say *how
+    /// you are doing*. Rendered by the shell above the live progress.
+    pub fn objective(&self) -> String {
+        match self {
+            GoalSpec::ZoneFill {
+                zone,
+                element,
+                need,
+                ..
+            } => format!("Fill '{}' with {} {}", zone, need, element.name()),
+            GoalSpec::KeepAlive {
+                protect,
+                min_count,
+                until_tick,
+            } => format!(
+                "Keep {}+ {} alive until tick {}",
+                min_count,
+                protect.name(),
+                until_tick
+            ),
+            GoalSpec::EraseAll { element } => format!("Erase all {}", element.name()),
+            GoalSpec::Contain {
+                element,
+                zone,
+                until_tick,
+            } => format!(
+                "Keep {} out of '{}' until tick {}",
+                element.name(),
+                zone,
+                until_tick
+            ),
+            GoalSpec::GrowTo { element, need } => format!("Grow {} {}", need, element.name()),
+            GoalSpec::Transform { target, need } => format!("Create {} {}", need, target.name()),
+        }
+    }
+}
+
 /// Result of evaluating a goal at one tick.
 #[derive(Clone, Debug)]
 pub enum GoalOutcome {
@@ -161,13 +201,7 @@ impl GoalEvaluator {
                     GoalOutcome::Won
                 } else {
                     GoalOutcome::InProgress {
-                        progress: format!(
-                            "{}/{} {} in '{}'",
-                            count,
-                            need,
-                            element.name(),
-                            zone
-                        ),
+                        progress: format!("{}/{} {} in '{}'", count, need, element.name(), zone),
                     }
                 }
             }
@@ -222,11 +256,7 @@ impl GoalEvaluator {
                 let count = self.count_in_zone(world, rect, element);
                 if count > 0 {
                     GoalOutcome::Lost {
-                        reason: format!(
-                            "{} entered the protected zone '{}'",
-                            element.name(),
-                            zone
-                        ),
+                        reason: format!("{} entered the protected zone '{}'", element.name(), zone),
                     }
                 } else if tick >= *until_tick {
                     GoalOutcome::Won
@@ -379,7 +409,10 @@ mod tests {
         let mut ev = GoalEvaluator::new(&goal, &[]);
 
         assert!(is_in_progress(&ev.evaluate(&world, 50)));
-        assert!(matches!(ev.evaluate(&world, 99), GoalOutcome::InProgress { .. }));
+        assert!(matches!(
+            ev.evaluate(&world, 99),
+            GoalOutcome::InProgress { .. }
+        ));
         assert!(matches!(ev.evaluate(&world, 100), GoalOutcome::Won));
         // Sticky: still won afterwards.
         assert!(matches!(ev.evaluate(&world, 150), GoalOutcome::Won));
