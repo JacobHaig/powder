@@ -325,18 +325,29 @@ pub const DRIP_GARDEN_MAX_TICKS: u32 = 800;
 
 // ---------------------------------------------------------------------------
 // L11 — Sprouts: the watered-seed cultivation (shared with the level
-// builder). Ten dry plant seeds rest on the contained sand bed; the player
-// brings the water. A seed touching Water+Sand sprouts into the air.
+// builder). A dense sowing of dry plant seeds rests on the contained sand
+// bed; the player brings the water. A seed touching Water+Sand sprouts into
+// the air — and the goal (GrowTo Plant) asks for enough growth to read on
+// the board: the garden visibly thickens instead of four stray sprouts.
 // ---------------------------------------------------------------------------
 
-/// Seed positions: ten dry seeds resting on the sand bed (top y 26), one
-/// cell row at y 27, spaced across the bed.
-pub const SPROUT_SEED_X: [i32; 10] = [70, 118, 166, 214, 262, 310, 358, 406, 454, 486];
-/// Seed row (y 27) and the water pour row (y 28, one cell above each seed).
+/// Seed positions: dry seeds resting on the sand bed (top y 26), one cell
+/// row at y 27, spread across the bed — a dense sowing (60 seeds, step 7)
+/// so the grown garden reads clearly (the old ten-seed sowing grew four
+/// cells and read as nothing).
+pub const SPROUT_SEED_X0: i32 = 70;
+pub const SPROUT_SEED_X1: i32 = 483;
+pub const SPROUT_SEED_STEP: i32 = 7;
+/// Seed row (y 27) and the water pour row (y 29 — just above the seed row:
+/// poured water lands on the seeds/bed at once and wets them fast; a pour
+/// from far above spreads thin and the growth ramp crawls — measured on
+/// L10, where the same fix doubled the sprout rate).
 pub const SPROUT_SEED_Y: i32 = 27;
-pub const SPROUT_WATER_Y: i32 = 28;
-/// Water one seed per this many ticks (the quota paces the watering).
-pub const SPROUT_WATER_EVERY: u32 = 3;
+pub const SPROUT_WATER_Y: i32 = 29;
+/// Water cells poured per tick, rotating across the bed band — the player
+/// dumps water across the whole sowing; water never evaporates, so the
+/// persistent wet film keeps the garden growing after the pour ends.
+pub const SPROUT_POUR_PER_TICK: u32 = 6;
 /// Tick budget for the water-the-seeds script.
 pub const SPROUT_MAX_TICKS: u32 = 800;
 
@@ -1457,11 +1468,12 @@ pub fn drip_garden_water_run(
 // L11 — Sprouts: the scripted seed watering
 // ---------------------------------------------------------------------------
 
-/// Run the Sprouts winning script: water each dry seed in turn (one cell
-/// above it, [`SPROUT_WATER_Y`]), one seed per [`SPROUT_WATER_EVERY`] ticks,
-/// until the water quota is spent. A seed touching Water+Sand sprouts into
-/// the air; the goal (GrowTo Plant ≥ need) must settle Won by
-/// [`SPROUT_MAX_TICKS`].
+/// Run the Sprouts winning script: pour the water quota
+/// ([`SPROUT_POUR_PER_TICK`] cells per tick) rotating across the bed band
+/// ([`SPROUT_WATER_Y`], x [`SPROUT_SEED_X0`]..=[`SPROUT_SEED_X1`]) until the
+/// quota is spent. A seed touching Water+Sand sprouts into the air and the
+/// wet film keeps spreading it; the goal (GrowTo Plant ≥ need) must settle
+/// Won by [`SPROUT_MAX_TICKS`].
 ///
 /// The middle capture moment is 5 ticks after the first sprout breaks — the
 /// watered seeds, the first growth, the rest of the bed still dry.
@@ -1486,14 +1498,18 @@ pub fn sprouts_water_run(
     let mut mid_tick = None;
     let mut lost: Option<String> = None;
     let mut traj: Vec<String> = Vec::new();
+    let band = SPROUT_SEED_X1 - SPROUT_SEED_X0 + 1;
     for tick in 0..=SPROUT_MAX_TICKS {
-        // Water each seed in turn, one per SPROUT_WATER_EVERY ticks.
-        if poured < water_quota && tick % SPROUT_WATER_EVERY == 0 {
-            let idx = (tick / SPROUT_WATER_EVERY) as usize;
-            if idx < SPROUT_SEED_X.len() {
-                world.spawn_at(SPROUT_SEED_X[idx], SPROUT_WATER_Y, ParticalType::Water);
-                poured += 1;
+        // Pour SPROUT_POUR_PER_TICK cells per tick, rotating across the bed
+        // band — water persists, so the wet film keeps the garden growing.
+        for i in 0..SPROUT_POUR_PER_TICK {
+            if poured >= water_quota {
+                break;
             }
+            let idx = (tick * SPROUT_POUR_PER_TICK + i) % band as u32;
+            let px = SPROUT_SEED_X0 + idx as i32;
+            world.spawn_at(px, SPROUT_WATER_Y, ParticalType::Water);
+            poured += 1;
         }
         update(world);
         let plant = count_world(world, &ParticalType::Plant);

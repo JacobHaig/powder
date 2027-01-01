@@ -32,7 +32,7 @@ winning level *i* unlocks level *i+1* sequentially. Three chapters of four:
 |---|---|---|---|
 | `09-acid-bath.json` | Acid Bath | `ZoneFill` cistern ← 45 Water | acid dissolves the wood bulkhead; dissolve-then-flow (dissolve verb) |
 | `10-the-green-clog.json` | The Drip Garden | `KeepAlive` Plant ≥ 46 to tick 600 | cultivate under a threat: an acid seep wells up through the garden; watered plants outgrow it (§5 growth rule) |
-| `11-sprouts.json` | Sprouts | `GrowTo` ≥ 14 Plant | the §5 sparse growth interface: Water+Sand contact sprouts ~1 cell per seed |
+| `11-sprouts.json` | Sprouts | `GrowTo` ≥ 120 Plant | visible cultivation: a dense sowing of 60 dry seeds; watered seeds sprout and spread until the garden doubles |
 | `12-blast-the-ridge.json` | Blast the Ridge | `ZoneFill` cistern ← 50 Water | gunpowder blast blows through the ridge; demolish-then-flow (mixed) |
 
 All twelve fit one 500×250 viewport (no scrolling). Seeds are fixed per level
@@ -99,9 +99,9 @@ names.
 element names (Phase 1 `Air/Sand/Rock/Water/Wood/Fire/Smoke` plus the Phase 2
 `Oil/Gunpowder/Lava/Acid/Plant`). `GrowTo` and `Transform` count cells anywhere
 in the loaded world, so a level that uses them keeps `need` **above** the
-starting count of that element (L11 starts with 10 Plant seeds and asks for 14;
-L7 starts with no Rock and asks for 30) — otherwise the goal would be met with
-zero action. Neither element is placed in the palette, so the count can only
+starting count of that element (L11 starts with 60 Plant seeds and asks for
+120; L7 starts with no Rock and asks for 30) — otherwise the goal would be met
+with zero action. Neither element is placed in the palette, so the count can only
 rise by playing the level (cultivating / transmuting), not by painting the goal.
 
 ---
@@ -222,9 +222,10 @@ Properties checked (see `tools/levelgen/src/playtest.rs`):
   watered plants touch Water+Sand and grow into the air, refilling the gaps the
   acid opens, `KeepAlive` Plant ≥ 46 to t600 (winnable); no action ⇒ the seep
   out-eats the garden and it drops below 46 at t24 (losable).
-- **L11 Sprouts** water the dry seeds ⇒ a seed touching Water+Sand sprouts into
-  the adjacent air, `GrowTo` ≥ 14 Plant (winnable); no action ⇒ dry seeds never
-  grow under the §5 rule (unwinnable).
+- **L11 Sprouts** water the dense sowing ⇒ watered seeds touch Water+Sand and
+  sprout/spread into the air, `GrowTo` ≥ 120 Plant — the 60-seed garden visibly
+  doubles (winnable); no action ⇒ dry seeds never grow under the §5 rule
+  (unwinnable).
 - **L12 Blast the Ridge** pack gunpowder against the ridge's dry base and fire
   it ⇒ the blast cavity blows through the ridge, the reservoir drains into the
   cistern, `ZoneFill` ≥ 50 (winnable); no action ⇒ the ridge holds (unwinnable).
@@ -288,7 +289,7 @@ by efficient play.
 | L8 | The Oil Cache | 700 | 850 / 1000 | t700 (holds to the clock) | Rock 60 + Sand 20 (scripted berm: 12 rock) |
 | L9 | Acid Bath | 700 | 900 / 1100 | t322 | Acid 140 (script pours 91 → 35 % slack) |
 | L10 | The Drip Garden | 600 | 700 / 900 | t600 (holds to the clock) | Water 800 (all poured by t100) |
-| L11 | Sprouts | 500 | 700 / 900 | t112 | Water 24 (10 poured → 58 % slack) |
+| L11 | Sprouts | 500 | 700 / 900 | t94 | Water 800 (570 poured → 29 % slack) |
 | L12 | Blast the Ridge | 700 | 900 / 1100 | t470 | Gunpowder 30 + Fire 4 (charge + fuse) |
 
 Notes on the tighter spots:
@@ -411,14 +412,20 @@ supporting threat under a plant-cultivate core.
   5). Single wells directly over seeds (the acid's down-neighbour scan hits the
   seed first) put its bites on the garden at a rate growth can answer: no
   action ⇒ Lost t24; the script's run dips to 51 and recovers to 92.
-- **L11 Sprouts — sparse, interface-local growth (§5 rule) shapes the whole
-  level.** Each seed sprouts roughly one cell into adjacent Air while it touches
-  Water+Sand, and a grown cell no longer touches them — so lush spreading is
-  *not* assumed. Ten dry plant seeds rest on a contained sand bed (touching sand,
-  never water, so they never grow on their own) and the player brings the water.
-  The goal element is deliberately **not** in the palette: `GrowTo` counts
-  world-wide Plant, so a Plant chip would let the player paint the goal instead
-  of cultivating it. Water 24 quota; the script grows 10 → 14 with 10 water.
+- **L11 Sprouts — the growth must be visible (round-3 rework).** The round-2
+  board had ten single-cell seeds and a win that needed four more plant cells —
+  the player could hardly see anything grow. Staying inside the §5 rules, the
+  round-3 level sows a **dense bed of 60 dry seeds** (step 7) on the contained
+  sand bed and asks `GrowTo` Plant **≥ 120**: the garden must visibly double
+  (the growth ceiling measured ~132 under a full pour, so 120 asks for a real
+  thicket). Water is poured just above the seed row (y 29) across the whole bed
+  — a near-row pour wets the seeds at once and the growth ramps fast (the old
+  one-cell-above-each-seed trickle grew four cells in 112 ticks); water never
+  evaporates, so the persistent wet film keeps the garden growing after the
+  pour ends. The goal element is deliberately **not** in the palette: `GrowTo`
+  counts world-wide Plant, so a Plant chip would let the player paint the goal
+  instead of cultivating it. Water 800 quota; the script grows 60 → 120 by
+  t94 (570 water poured).
 - **L7 Steam and Stone — widened basin after a shielding failure.** A single-
   point pour let the first rock pile shield the pour point (measured: 22/30 rock,
   FAIL). Fixed by widening the basin (sand walls x 220 / x 280) and spreading the
@@ -465,7 +472,7 @@ Update this table whenever a level's numbers change.
 | L9 | no-action (unwinnable) | **PASS** | goal unsettled within 1000 ticks |
 | L10 | water-the-garden (winnable) | **PASS** | KeepAlive Plant won tick 600 (par 600); plant 57 → 92 (low 51 ≥ 46); 800 water poured; deterministic (2 runs, same hash) |
 | L10 | no-action (losable) | **PASS** | Lost tick 24 — plant 57 → 45 < 46 (the seep out-eats the garden) |
-| L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 112 (par 500); 14 plant cells, need 14; 10 water poured |
+| L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 94 (par 500); 60 → 120 plant cells, need 120; 570 of 800 water poured; deterministic (2 runs, same hash) |
 | L11 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
 | L12 | charge-and-blast (winnable) | **PASS** | cistern ZoneFill won tick 470 (par 700); peak 61/50 |
 | L12 | no-action (unwinnable) | **PASS** | goal unsettled within 700 ticks |

@@ -24,8 +24,9 @@ pub use powder::game::runs::{
     DRIP_GARDEN_SAND_Y0, DRIP_GARDEN_SAND_Y1, DRIP_GARDEN_SEED_STEP, DRIP_GARDEN_SEED_X0,
     DRIP_GARDEN_SEED_X1, DRIP_GARDEN_SEED_Y, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W,
     OIL_RUN_BRAZIER_X, OIL_RUN_BRAZIER_Y, OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y, OIL_RUN_SHAFT_EAST_X,
-    OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0, OIL_RUN_SHAFT_Y1, SPROUT_SEED_X, SPROUT_SEED_Y,
-    STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0, STEAM_BASIN_Y1,
+    OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0, OIL_RUN_SHAFT_Y1, SPROUT_SEED_STEP, SPROUT_SEED_X0,
+    SPROUT_SEED_X1, SPROUT_SEED_Y, STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0,
+    STEAM_BASIN_Y1,
 };
 
 /// Flat cell grid, indexed `x + y * width` (y up, row-major from y=0).
@@ -1110,29 +1111,36 @@ pub fn drip_garden() -> LevelFile {
     }
 }
 
-/// L11 — Sprouts (grow_to, Plant) — round-2 clarity rework.
+/// L11 — Sprouts (grow_to, Plant) — round-3 rework: make the growth visible.
 ///
-/// The cultivate verb. Plant growth is sparse and interface-local (§5): a seed
-/// only grows into an adjacent Air cell while it touches BOTH Water and Sand,
-/// and a grown cell no longer touches them — so each seed sprouts roughly one
-/// cell. This level therefore does NOT assume lush spreading: ten dry plant
-/// seeds rest on a contained sand bed (touching sand, never water — they never
-/// grow on their own), and the player brings the water. A seed watered beside
-/// or above touches Water+Sand and sprouts into the air. The goal element is
-/// deliberately NOT in the palette (painting Plant would satisfy `GrowTo`
-/// without cultivating). Teaches: the water+sand growth interface, quotas.
+/// The cultivate verb. Plant growth is interface-local (§5): a seed only
+/// grows into an adjacent Air cell while it touches BOTH Water and Sand. The
+/// manager's finding on the round-2 board: ten single-cell seeds and a win
+/// that needed four more plant cells — the player could hardly see anything
+/// grow. The round-3 fix stays inside the §5 rules and changes the level:
+/// * a **dense sowing** (60 seeds, step 7) instead of ten stray cells, so
+///   the garden reads on the board from the first tick;
+/// * a goal that **asks for enough growth to read** (`GrowTo` Plant ≥ 120 —
+///   the sowing of 60 must visibly double; the growth ceiling measured ~132,
+///   so the goal asks for a real thicket, not a few stray sprouts);
+/// * water poured **just above the seed row** (y 29) across the whole bed —
+///   a near-row pour wets the seeds at once and the growth ramps fast (the
+///   old one-cell-above-each-seed trickle grew four cells in 112 ticks);
+///   water never evaporates, so the persistent wet film keeps the garden
+///   growing after the pour ends.
+/// The goal element is deliberately NOT in the palette (painting Plant would
+/// satisfy `GrowTo` without cultivating). Teaches: the water+sand growth
+/// interface, quotas, visible cultivation.
 ///
-/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
-/// * **Nothing under the palette bar.** The sand bed is raised to y 4–26 (was
-///   y 4–14): the seeds (y 27) and the watering row (y 28) sit clear of the
-///   bottom bar band (y 0–13) — the whole cultivation reads on the board.
-/// * **No dead decoration.** The old board carried a stray tenth seed east of
-///   the containment wall (x 486, floating over bedrock off the sand bed — it
-///   could never sprout and read as a bug). The bed now runs to x 490 with the
-///   wall at x 492: all ten seeds rest on the bed, each able to sprout.
-/// * **Distinct from the dissolve/blast levels.** This is the only level where
-///   the player's element GROWS the goal: no reservoir, no wall to break —
-///   ten dry seeds, one watering each.
+/// Clarity standard (shared with the round-2 rework):
+/// * **Nothing under the palette bar.** The sand bed is y 4–26: the seeds
+///   (y 27) and the watering row (y 29) sit clear of the bottom bar band
+///   (y 0–13) — the whole cultivation reads on the board.
+/// * **No dead decoration.** Every seed rests on the bed (x 70–478, bed
+///   x 40–490, walls x 38/492) and every watered cell can sprout.
+/// * **Distinct from the dissolve/blast levels.** This is the only level
+///   where the player's element GROWS the goal: no reservoir, no wall to
+///   break — a dry sowing and the water.
 ///
 /// The seed/water rows live with the shared winning-run script
 /// (`powder::game::runs`), so terrain and solution agree on where the seeds
@@ -1149,10 +1157,14 @@ pub fn sprouts() -> LevelFile {
         g.set(38, y, ParticalType::Rock);
         g.set(492, y, ParticalType::Rock);
     }
-    // Ten dry plant seeds resting on the bed (y 27), each touching sand below
-    // and air above/beside — dry seeds never grow (no water).
-    for sx in SPROUT_SEED_X {
+    // A dense sowing of dry plant seeds resting on the bed (y 27), each
+    // touching sand below and air above/beside — dry seeds never grow (no
+    // water). The sowing is dense (step 7) so the grown garden reads on the
+    // board: the old ten-seed sowing grew four cells and read as nothing.
+    let mut sx = SPROUT_SEED_X0;
+    while sx <= SPROUT_SEED_X1 {
         g.set(sx, SPROUT_SEED_Y, ParticalType::Plant);
+        sx += SPROUT_SEED_STEP;
     }
 
     LevelFile {
@@ -1164,16 +1176,17 @@ pub fn sprouts() -> LevelFile {
         zones: vec![],
         goal: Goal::GrowTo {
             element: "Plant".into(),
-            need: 14,
+            need: 120,
         },
         // No Plant in the palette: GrowTo counts world-wide Plant cells, so a
         // Plant chip would let the player paint the goal instead of growing it.
         // No em dash / arrows: FONT8X8 has no glyph for them (the
         // font-coverage test in render.rs fails the build if one returns).
         goal_sentence: Some(
-            "Water the dry seeds to grow them. Each watered seed sprouts into the air.".into(),
+            "Water the dry seeds to grow a thick garden. Every watered seed sprouts and spreads."
+                .into(),
         ),
-        palette: vec![PaletteEntry::new("Water", 24)],
+        palette: vec![PaletteEntry::new("Water", 800)],
         par_ticks: 500,
         stars: Stars {
             one: 900,
