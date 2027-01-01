@@ -30,12 +30,13 @@ pub enum ParticalType {
     /// touches and cools to rock when it meets water.
     Lava,
     /// Phase 2 corrosive family: a liquid that flows like water and dissolves
-    /// rock, sand, wood and plant on contact — consuming itself as it feeds —
-    /// but is neutralised by water and resists fire and lava.
+    /// rock, sand, wood, plant, oil and gunpowder on contact — consuming
+    /// itself as it feeds. Water does not dilute or neutralise it (v1), and it
+    /// resists fire and lava.
     Acid,
-    /// Phase 2 living family: a static solid that creeps into neighbouring
-    /// soil (sand) and water cells over time, growing more readily near water.
-    /// Flammable like wood and dissolved by acid.
+    /// Phase 2 living family: a static solid that grows into adjacent Air when
+    /// touching Water and Sand (soil); it never replaces sand or water. Burns
+    /// like wood and is dissolved by acid.
     Plant,
 }
 
