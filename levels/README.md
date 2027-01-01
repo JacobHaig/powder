@@ -31,7 +31,7 @@ winning level *i* unlocks level *i+1* sequentially. Three chapters of four:
 | File | Level | Goal | Teaches |
 |---|---|---|---|
 | `09-acid-bath.json` | Acid Bath | `ZoneFill` cistern ← 45 Water | acid dissolves the wood bulkhead; dissolve-then-flow (dissolve verb) |
-| `10-the-green-clog.json` | The Green Clog | `ZoneFill` cistern ← 40 Water | acid dissolves a plant clog; inert biomass under the §5 no-grow rule (mixed) |
+| `10-the-green-clog.json` | The Drip Garden | `KeepAlive` Plant ≥ 46 to tick 600 | cultivate under a threat: an acid seep wells up through the garden; watered plants outgrow it (§5 growth rule) |
 | `11-sprouts.json` | Sprouts | `GrowTo` ≥ 14 Plant | the §5 sparse growth interface: Water+Sand contact sprouts ~1 cell per seed |
 | `12-blast-the-ridge.json` | Blast the Ridge | `ZoneFill` cistern ← 50 Water | gunpowder blast blows through the ridge; demolish-then-flow (mixed) |
 
@@ -218,9 +218,10 @@ Properties checked (see `tools/levelgen/src/playtest.rs`):
 - **L9 Acid Bath** pour acid onto the wood bulkhead ⇒ it dissolves at the
   waterline, the reservoir drains into the cistern, `ZoneFill` ≥ 45 (winnable);
   no action ⇒ the bulkhead dams the pool, the cistern stays dry (unwinnable).
-- **L10 The Green Clog** pour acid onto the plant clog ⇒ it dissolves, the
-  reservoir drains, `ZoneFill` ≥ 40 (winnable); no action ⇒ the clog holds the
-  water back (unwinnable).
+- **L10 The Drip Garden** water the garden while the acid seep eats it ⇒
+  watered plants touch Water+Sand and grow into the air, refilling the gaps the
+  acid opens, `KeepAlive` Plant ≥ 46 to t600 (winnable); no action ⇒ the seep
+  out-eats the garden and it drops below 46 at t24 (losable).
 - **L11 Sprouts** water the dry seeds ⇒ a seed touching Water+Sand sprouts into
   the adjacent air, `GrowTo` ≥ 14 Plant (winnable); no action ⇒ dry seeds never
   grow under the §5 rule (unwinnable).
@@ -286,7 +287,7 @@ by efficient play.
 | L7 | Steam and Stone | 500 | 700 / 900 | t116 | Lava 60 + Water 60 (44 rock made, need 30) |
 | L8 | The Oil Cache | 700 | 850 / 1000 | t700 (holds to the clock) | Rock 60 + Sand 20 (scripted berm: 12 rock) |
 | L9 | Acid Bath | 700 | 900 / 1100 | t322 | Acid 140 (script pours 91 → 35 % slack) |
-| L10 | The Green Clog | 700 | 900 / 1100 | t490 | Acid 100 (100 poured — see note) |
+| L10 | The Drip Garden | 600 | 700 / 900 | t600 (holds to the clock) | Water 800 (all poured by t100) |
 | L11 | Sprouts | 500 | 700 / 900 | t112 | Water 24 (10 poured → 58 % slack) |
 | L12 | Blast the Ridge | 700 | 900 / 1100 | t470 | Gunpowder 30 + Fire 4 (charge + fuse) |
 
@@ -295,10 +296,10 @@ Notes on the tighter spots:
 - **L3 Pyre** spends its whole Fire 5 quota by design (every pyre stack needs a
   fire), so 3★ hinges on the tick bar alone — burn them all inside par 800
   (script: t290). This is intentional: the coverage puzzle *is* the level.
-- **L10 The Green Clog**'s script pours its whole Acid 100 before the clog
-clears; a player who pours only until the outlet opens (as L9's script does)
-finishes with slack. The quota is deliberately generous so the dissolve lesson
-isn't gated on acid accounting.
+- **L10 The Drip Garden** wins *at* its `until_tick` (600 = par), so the tick
+rule always hands out 3★; the level carries `survival_stars` instead, rating
+the win by the garden still standing at t600 (the script's run ends at 92
+plant cells → 3★ on the 46/60/70 table).
 - **KeepAlive/Contain** levels (L2, L4, L8) win *at* their `until_tick`, which
 equals par — the clock is the challenge, and holding to it earns 3★ on ticks.
 
@@ -366,7 +367,8 @@ why:
 Each Phase 2 element (`Oil`, `Gunpowder`, `Lava`, `Acid`, `Plant`) appears in at
 least two levels (enforced by the `every_new_element_appears_in_at_least_two_levels`
 unit test): Oil L5/L8, Gunpowder L6/L12, Lava L7/L8, Acid L9/L10, Plant L10/L11.
-L10 and L12 are the mixed-verb levels (dissolve+flow, demolish+flow).
+L12 is the mixed-verb level (demolish+flow); L10 features acid as the
+supporting threat under a plant-cultivate core.
 
 - **L8 The Oil Cache — the slow lava ooze is the standout §5 finding; the rule
   was kept and the level designed around it.** Lava oozes sideways at only
@@ -394,12 +396,21 @@ L10 and L12 are the mixed-verb levels (dissolve+flow, demolish+flow).
   **wood bulkhead** damming a reservoir, and the reservoir drains into a cistern
   (≥ 45 water). The script pours only until the outlet opens (91 of 140 acid),
   which also demonstrates the 3★ slack rule.
-- **L10 The Green Clog — the clog never grows, by design (§5 no-grow rule).**
-  A plant seed only grows into adjacent Air while touching **both** Water and
-  Sand. The clog stands on bedrock (rock, not sand) and touches water but never
-  sand, so under the corrected §5 rule it is inert biomass — the level stays a
-  pure dissolve-then-flow puzzle with no surprise growth. Acid dissolves the
-  clog, the reservoir drains into the cistern (≥ 40 water).
+- **L10 The Drip Garden — the acid seep is the supporting threat; cultivation
+  is the core verb (round-3 redesign).** The old L10 (The Green Clog) was an
+  Acid Bath clone (acid dissolves a plug, water fills a cistern). The redesign
+  keeps acid featured but as an environmental threat: 26 single-cell acid wells
+  well up over seed columns in a contained sand bed (a shallow sand layer over
+  a rock base). The player's only element is Water — watered plants touch
+  Water+Sand and grow into the air (§5), refilling the gaps the acid eats; the
+  goal is `KeepAlive` Plant ≥ 46 to t600. Measured delivery options that failed:
+  a falling spout dumps ~16 cells/tick (a flash flood that consumes itself on
+  the bed in ~20 ticks); a surface pool oozes at ~0.2 cells/tick but eats
+  straight down and vanishes before reaching the seeds; dense multi-cell
+  clusters eat the garden faster than watered growth can ramp (a loss at tick
+  5). Single wells directly over seeds (the acid's down-neighbour scan hits the
+  seed first) put its bites on the garden at a rate growth can answer: no
+  action ⇒ Lost t24; the script's run dips to 51 and recovers to 92.
 - **L11 Sprouts — sparse, interface-local growth (§5 rule) shapes the whole
   level.** Each seed sprouts roughly one cell into adjacent Air while it touches
   Water+Sand, and a grown cell no longer touches them — so lush spreading is
@@ -452,8 +463,8 @@ Update this table whenever a level's numbers change.
 | L8 | scripted berm (winnable) | **PASS** | Won tick 700 — oil 294 → 294 (berm held the cascade) |
 | L9 | acid-on-bulkhead (winnable) | **PASS** | cistern ZoneFill won tick 322 (par 700); peak 62/45; 91 of 140 acid (3★ slack ok) |
 | L9 | no-action (unwinnable) | **PASS** | goal unsettled within 1000 ticks |
-| L10 | acid-on-clog (winnable) | **PASS** | cistern ZoneFill won tick 490 (par 700); peak 55/40; 100 acid poured |
-| L10 | no-action (unwinnable) | **PASS** | goal unsettled within 700 ticks |
+| L10 | water-the-garden (winnable) | **PASS** | KeepAlive Plant won tick 600 (par 600); plant 57 → 92 (low 51 ≥ 46); 800 water poured; deterministic (2 runs, same hash) |
+| L10 | no-action (losable) | **PASS** | Lost tick 24 — plant 57 → 45 < 46 (the seep out-eats the garden) |
 | L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 112 (par 500); 14 plant cells, need 14; 10 water poured |
 | L11 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
 | L12 | charge-and-blast (winnable) | **PASS** | cistern ZoneFill won tick 470 (par 700); peak 61/50 |

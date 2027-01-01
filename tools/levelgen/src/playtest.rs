@@ -811,11 +811,11 @@ pub fn run(args: &[String]) -> i32 {
             ],
             10 => vec![
                 (
-                    "acid-on-clog (must be winnable)",
+                    "water-the-garden (must be winnable)",
                     shared_win_scenario(
                         &level,
-                        powder::game::runs::green_clog_acid_run,
-                        "acid-on-clog",
+                        powder::game::runs::drip_garden_water_run,
+                        "drip garden",
                     ),
                 ),
                 (

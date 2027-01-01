@@ -19,10 +19,10 @@ pub use powder::game::runs::{
     BLAST_CISTERN_X, BLAST_CISTERN_Y, BLAST_RESERVOIR_H, BLAST_RESERVOIR_W, BLAST_RESERVOIR_X,
     BLAST_RESERVOIR_Y, BLAST_RIDGE_W, BLAST_RIDGE_X, BLAST_RIDGE_Y0, BLAST_RIDGE_Y1,
     DAM_LAKE_H, DAM_LAKE_W, DAM_LAKE_X, DAM_LAKE_Y, DAM_MOUTH_X, DAM_MOUTH_Y0, DAM_MOUTH_Y1,
-    DAM_TUNNEL_X1, GREEN_CLOG_BASIN_WALL_X, GREEN_CLOG_BASIN_WALL_Y0, GREEN_CLOG_BASIN_WALL_Y1,
-    GREEN_CLOG_CISTERN_H, GREEN_CLOG_CISTERN_W, GREEN_CLOG_CISTERN_X, GREEN_CLOG_CISTERN_Y,
-    GREEN_CLOG_RESERVOIR_H, GREEN_CLOG_RESERVOIR_W, GREEN_CLOG_RESERVOIR_X, GREEN_CLOG_RESERVOIR_Y,
-    GREEN_CLOG_W, GREEN_CLOG_X, GREEN_CLOG_Y0, GREEN_CLOG_Y1, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W,
+    DAM_TUNNEL_X1, DRIP_GARDEN_ACID_CLUSTERS, DRIP_GARDEN_BASE_Y0, DRIP_GARDEN_BASE_Y1,
+    DRIP_GARDEN_BED_W, DRIP_GARDEN_BED_X, DRIP_GARDEN_BED_Y0, DRIP_GARDEN_BED_Y1,
+    DRIP_GARDEN_SAND_Y0, DRIP_GARDEN_SAND_Y1, DRIP_GARDEN_SEED_STEP, DRIP_GARDEN_SEED_X0,
+    DRIP_GARDEN_SEED_X1, DRIP_GARDEN_SEED_Y, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W,
     OIL_RUN_BRAZIER_X, OIL_RUN_BRAZIER_Y, OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y, OIL_RUN_SHAFT_EAST_X,
     OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0, OIL_RUN_SHAFT_Y1, SPROUT_SEED_X, SPROUT_SEED_Y,
     STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0, STEAM_BASIN_Y1,
@@ -981,107 +981,132 @@ pub fn acid_bath() -> LevelFile {
         survival_stars: None,
     }
 }
-/// L10 — The Green Clog (zone_fill, Acid + Plant — mixed verb) — round-2
-/// clarity rework.
+/// L10 — The Drip Garden (keep_alive, Plant — cultivate under a threat) —
+/// round-3 redesign.
 ///
-/// A plant clog plugs the outlet of a water reservoir; the cistern downstream
-/// is dry. Acid dissolves the plant (plant is on acid's menu), opening the
-/// outlet so water flows into the cistern — the dissolve and flow verbs mixed
-/// in one level. The clog stands on rock (never sand) and touches water but
-/// never sand, so under the §5 growth rule it never grows — it is inert
-/// biomass waiting to be dissolved. Teaches: acid dissolves plant, flow.
+/// The manager's finding: the old L10 (The Green Clog) was an Acid Bath
+/// clone — acid dissolves a plug, water fills a cistern. The redesign keeps
+/// Acid featured but as the SUPPORTING threat; the core idea and verb are
+/// PLANTS: acid seeps up through a plant garden and dissolves the plants it
+/// wells up under, and the player's only element is Water — watered plants
+/// touch Water+Sand and grow into the air (§5 growth rule), refilling the
+/// gaps the acid opens. Keep the garden at or above `min_count` plants until
+/// `until_tick`. Teaches: plant growth as regeneration, acid dissolves plant,
+/// sustained quotas.
 ///
-/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
-/// * **Nothing under the palette bar.** Reservoir, clog and cistern all sit
-///   on a full-width rock pedestal (top y 15): the water pools at y 16–26 and
-///   the cistern zone (y 16–31) is clear of the bottom bar band (y 0–13).
-/// * **The board fills.** The pedestal band (y 4–15) runs to both edges and
-///   the reservoir wall rises to y 42: the puzzle spans x 80–400 instead of
-///   hugging the bedrock in the west half.
-/// * **No dead decoration.** Nothing inert on the old board; the clog is the
-///   puzzle (the dissolve target), not scenery.
-/// * **Distinct from Acid Bath / Blast the Ridge.** The verb is poured acid on
-///   a PLANT plug that dissolves gradually from the top down; the clog is a
-///   short broad pillar in a shallow wide reservoir, and the water walks east
-///   across flat pedestal rock into the cistern — no gates, no fall, no
-///   charge. Acid Bath is a staged two-gate cascade with a vertical torrent;
-///   Blast the Ridge is a packed charge fired at a rock base.
-/// * **No id leak.** The zone carries the display label "Cistern".
+/// Why this is not the Acid Bath / old-Clog puzzle: no gate, no plug to
+/// dissolve, no reservoir, no cistern, and the player never pours acid. The
+/// acid is an environmental seep (terrain, not palette); the player's verb is
+/// cultivate — water the bed so the garden outgrows the acid. L9 shows acid
+/// as a precision tool on wood; this shows plants living (and being eaten).
 ///
-/// The clog/reservoir/cistern geometry lives with the shared winning-run
-/// script (`powder::game::runs`), so terrain and solution agree on where the
+/// Clarity standard (shared with the round-2 rework):
+/// * **Nothing under the palette bar.** Pedestal (top y 15), garden bed
+///   (y 16–30) and the seep pool (y 31+) all sit clear of the bottom bar
+///   band (y 0–13).
+/// * **The board fills.** The garden bed spans x 100–400 and the acid seep
+///   wells up among the seeds across it: the threat (seep), the target
+///   (garden) and the tool (water pour) all read at board scale.
+/// * **No dead decoration.** Bed, end walls, seeds and the acid clusters are
+///   all load-bearing. No Plant in the palette: KeepAlive counts world-wide
+///   Plant cells, so a Plant chip would let the player paint the goal
+///   instead of cultivating it.
+/// * **No id leak.** Zoneless level; the goal sentence names the threat and
+///   the verb.
+///
+/// The garden/seep geometry lives with the shared winning-run script
+/// (`powder::game::runs`), so terrain and solution agree on where the
 /// puzzle's moving parts are.
-pub fn green_clog() -> LevelFile {
+pub fn drip_garden() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — reservoir,
-    // clog and cistern all sit above the palette-bar band.
+    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — garden and
+    // spout sit above the palette-bar band.
     g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
-    // Reservoir: rock west wall x 80 (y 16–42); water pooled x 81–244,
-    // y 16–26 (the surface is 2 cells below the clog top y 28, so the clog
-    // holds the water back).
-    for y in 16..=42 {
-        g.set(80, y, ParticalType::Rock);
-    }
-    g.fill_rect(
-        GREEN_CLOG_RESERVOIR_X,
-        GREEN_CLOG_RESERVOIR_Y,
-        GREEN_CLOG_RESERVOIR_W,
-        GREEN_CLOG_RESERVOIR_H,
-        ParticalType::Water,
-    );
 
-    // The clog: a plant pillar plugging the reservoir outlet at x 245–252,
-    // y 16–28 (taller than the water surface y 26, so it holds the water
-    // back). Air above it (y 29+) is where acid is poured.
+    // Garden bed: a shallow sand layer (y 28–30) over a rock base (y 16–27),
+    // x 100–400 on the pedestal; rock end walls (x 98–99 / x 401–402,
+    // y 16–40) keep the bed and the poured water in place. The rock base
+    // stops the acid seep eating down through the bed and consuming itself
+    // (measured: a deep sand bed lets the pool drain straight down).
     g.fill_rect(
-        GREEN_CLOG_X,
-        GREEN_CLOG_Y0,
-        GREEN_CLOG_W,
-        GREEN_CLOG_Y1 - GREEN_CLOG_Y0 + 1,
-        ParticalType::Plant,
+        DRIP_GARDEN_BED_X,
+        DRIP_GARDEN_BASE_Y0,
+        DRIP_GARDEN_BED_W,
+        DRIP_GARDEN_BASE_Y1 - DRIP_GARDEN_BASE_Y0 + 1,
+        ParticalType::Rock,
     );
-    // Cistern basin containment: a rock east wall (x 400–401) so the drained
-    // water pools in the cistern instead of spreading out of the zone.
-    for y in GREEN_CLOG_BASIN_WALL_Y0..=GREEN_CLOG_BASIN_WALL_Y1 {
-        g.set(GREEN_CLOG_BASIN_WALL_X, y, ParticalType::Rock);
-        g.set(GREEN_CLOG_BASIN_WALL_X + 1, y, ParticalType::Rock);
+    g.fill_rect(
+        DRIP_GARDEN_BED_X,
+        DRIP_GARDEN_SAND_Y0,
+        DRIP_GARDEN_BED_W,
+        DRIP_GARDEN_SAND_Y1 - DRIP_GARDEN_SAND_Y0 + 1,
+        ParticalType::Sand,
+    );
+    for y in DRIP_GARDEN_BED_Y0..=40 {
+        g.set(98, y, ParticalType::Rock);
+        g.set(99, y, ParticalType::Rock);
+        g.set(401, y, ParticalType::Rock);
+        g.set(402, y, ParticalType::Rock);
+    }
+
+    // The seeds: dry plant cells resting on the bed (y 31), spaced
+    // DRIP_GARDEN_SEED_STEP apart. Dry seeds never grow (no water) — the
+    // garden only moves when the player waters it or the acid eats it.
+    let mut x = DRIP_GARDEN_SEED_X0;
+    while x <= DRIP_GARDEN_SEED_X1 {
+        g.set(x, DRIP_GARDEN_SEED_Y, ParticalType::Plant);
+        x += DRIP_GARDEN_SEED_STEP;
+    }
+
+    // The acid seep: single-cell wells welling up over seed columns. Each
+    // well sits directly over a seed at (s, 31): the acid's down-neighbour
+    // scan hits the seed first, so its bites land on the garden instead of
+    // the bed. Measured alternatives failed: a falling spout dumps ~16
+    // cells/tick (a flash flood), a surface pool oozes at ~0.2 cells/tick
+    // but eats straight down and vanishes before reaching the seeds, and
+    // dense multi-cell clusters eat the garden faster than watered growth
+    // can ramp (a loss at tick 5).
+    for s in DRIP_GARDEN_ACID_CLUSTERS {
+        g.set(s, DRIP_GARDEN_SEED_Y + 1, ParticalType::Acid);
     }
 
     LevelFile {
-        name: "The Green Clog".into(),
+        name: "The Drip Garden".into(),
         chapter: 3,
         size: [500, 250],
         seed: 1010,
         terrain: Terrain::Rle(g.rle()),
-        zones: vec![Zone {
-            id: "cistern".into(),
-            x: GREEN_CLOG_CISTERN_X,
-            y: GREEN_CLOG_CISTERN_Y,
-            w: GREEN_CLOG_CISTERN_W,
-            h: GREEN_CLOG_CISTERN_H,
-            label: Some("Cistern".into()),
-        }],
-        goal: Goal::ZoneFill {
-            zone: "cistern".into(),
-            element: "Water".into(),
-            need: 40,
+        zones: vec![],
+        goal: Goal::KeepAlive {
+            protect: "Plant".into(),
+            min_count: 46,
+            until_tick: 600,
         },
         // No em dash / arrows: FONT8X8 has no glyph for them (the
         // font-coverage test in render.rs fails the build if one returns).
         goal_sentence: Some(
-            "Acid eats plant. Dissolve the clog and let the reservoir wash into the cistern."
+            "Acid seeps up through the garden. Water it and let the plants outgrow the acid."
                 .into(),
         ),
-        palette: vec![PaletteEntry::new("Acid", 100)],
-        par_ticks: 700,
+        // No Plant in the palette: KeepAlive counts world-wide Plant cells,
+        // so a Plant chip would let the player paint the goal instead of
+        // growing it.
+        palette: vec![PaletteEntry::new("Water", 800)],
+        par_ticks: 600,
         stars: Stars {
-            one: 1100,
-            two: 900,
-            three: 700,
+            one: 900,
+            two: 700,
+            three: 600,
         },
-        survival_stars: None,
+        // Fixed-tick win: rate the defence by the garden still standing at
+        // the win tick (the script's notes carry the measured curve).
+        survival_stars: Some(SurvivalStars {
+            one: 46,
+            two: 60,
+            three: 70,
+        }),
     }
 }
 
@@ -1177,10 +1202,10 @@ pub fn sprouts() -> LevelFile {
 /// * **The board fills.** The pedestal band (y 4–15) runs to both edges and
 ///   the ridge rises to y 42: a tall thin spire against the deep reservoir —
 ///   the demolition target reads at board scale.
-/// * **Distinct from The Green Clog.** The verb is a PACKED charge fired at a
-///   ROCK ridge base (instant breach, low gap); the clog level's verb is acid
-///   poured on a plant plug (gradual dissolve from the top). Different
-///   element, different placement, different breach.
+/// * **Distinct from The Drip Garden.** The verb is a PACKED charge fired at
+///   a ROCK ridge base (instant breach, low gap); the drip garden's verb is
+///   cultivating plants against an acid drip (no breach at all). Different
+///   element, different placement, different threat.
 /// * **No id leak.** The zone carries the display label "Cistern".
 ///
 /// The ridge/charge/cistern geometry lives with the shared winning-run script
@@ -1273,7 +1298,7 @@ pub fn build_all() -> Vec<LevelFile> {
         steam_and_stone(),
         oil_cache(),
         acid_bath(),
-        green_clog(),
+        drip_garden(),
         sprouts(),
         blast_the_ridge(),
     ]
@@ -1353,7 +1378,7 @@ mod tests {
                 "Steam and Stone",
                 "The Oil Cache",
                 "Acid Bath",
-                "The Green Clog",
+                "The Drip Garden",
                 "Sprouts",
                 "Blast the Ridge",
             ]

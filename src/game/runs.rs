@@ -262,40 +262,66 @@ pub const STEAM_POUR_Y: i32 = 35;
 pub const STEAM_MAX_TICKS: u32 = 800;
 
 // ---------------------------------------------------------------------------
-// L10 — The Green Clog: the acid-on-plant clog (shared with the level
-// builder). A plant pillar plugs the reservoir's east edge; acid poured on
-// the clog top dissolves it down through the waterline and the reservoir
-// drains east across the pedestal top into the cistern zone.
+// L10 — The Drip Garden: the acid-seep cultivation race (shared with the
+// level builder). A plant garden rests on a contained sand bed; acid seeps up
+// through it in clusters welling up among the seeds, dissolving the plants it
+// touches. The player has water only: watered plants touch Water+Sand and
+// grow into the air (§5 growth rule), refilling the gaps the acid opens. The
+// goal (KeepAlive Plant) holds the garden above min_count until until_tick —
+// the core verb is cultivate; acid is the supporting threat, never the
+// player's tool.
 // ---------------------------------------------------------------------------
 
-/// The clog: plant pillar x 245-252, y 16-28 on the pedestal (top y 15),
-/// two cells above the water surface (y 26) so it holds the water back.
-pub const GREEN_CLOG_X: i32 = 245;
-pub const GREEN_CLOG_W: i32 = 8;
-pub const GREEN_CLOG_Y0: i32 = 16;
-pub const GREEN_CLOG_Y1: i32 = 28;
-/// Acid pour point: above the clog top (y 28), rotated across its width —
-/// poured on top every dissolve target is plant.
-pub const GREEN_CLOG_POUR_Y: i32 = 30;
-/// The reservoir: water pooled x 81-244, y 16-26 behind the clog; west wall
-/// x 80 (y 16-42).
-pub const GREEN_CLOG_RESERVOIR_X: i32 = 81;
-pub const GREEN_CLOG_RESERVOIR_W: i32 = 164;
-pub const GREEN_CLOG_RESERVOIR_Y: i32 = 16;
-pub const GREEN_CLOG_RESERVOIR_H: i32 = 11;
-/// The cistern: zone x 280-399, y 16-31 on the pedestal top (y 15) — clear
-/// of the palette-bar band. A rock east wall (x 400-401) contains the drained
-/// water in the basin so the cistern actually holds what washes into it
-/// (an open floor lets the thin drain sheet spread out of the zone).
-pub const GREEN_CLOG_CISTERN_X: i32 = 280;
-pub const GREEN_CLOG_CISTERN_W: i32 = 120;
-pub const GREEN_CLOG_CISTERN_Y: i32 = 16;
-pub const GREEN_CLOG_CISTERN_H: i32 = 16;
-pub const GREEN_CLOG_BASIN_WALL_X: i32 = 400;
-pub const GREEN_CLOG_BASIN_WALL_Y0: i32 = 16;
-pub const GREEN_CLOG_BASIN_WALL_Y1: i32 = 30;
-/// Tick budget for the acid-on-clog script.
-pub const GREEN_CLOG_MAX_TICKS: u32 = 1000;
+/// The garden bed: contained sand bed x 100-400, y 16-30 (top y 30) on the
+/// pedestal (top y 15). Rock end walls (x 98-99 / x 401-402, y 16-40) keep
+/// the bed and the poured water in place.
+pub const DRIP_GARDEN_BED_X: i32 = 100;
+pub const DRIP_GARDEN_BED_W: i32 = 301;
+pub const DRIP_GARDEN_BED_Y0: i32 = 16;
+pub const DRIP_GARDEN_BED_Y1: i32 = 30;
+/// The seeds: dry plant cells resting on the bed (top y 30), one cell row at
+/// y 31, spaced [`DRIP_GARDEN_SEED_STEP`] apart across x 110-390 (57 seeds).
+/// Dry seeds never grow (no water) — the garden only moves when the player
+/// waters it or the acid eats it.
+pub const DRIP_GARDEN_SEED_Y: i32 = 31;
+pub const DRIP_GARDEN_SEED_X0: i32 = 110;
+pub const DRIP_GARDEN_SEED_X1: i32 = 390;
+pub const DRIP_GARDEN_SEED_STEP: i32 = 5;
+/// The acid seep: clusters of acid welling up among the seeds (the bed is
+/// a shallow sand layer over a rock base). Measured alternatives all failed:
+/// a falling spout dumps ~16 cells/tick (a flash flood that consumes itself
+/// on the bed in ~20 ticks), and a surface pool oozes at ~0.2 cells/tick but
+/// eats straight down and vanishes before reaching the seeds. Clusters placed
+/// AT the seed rows put acid in cardinal contact with plants, so its bites
+/// land on the garden instead of the bed: the seep eats the plants it wells
+/// up under, and the player outgrows it with water.
+///
+/// Each well is a single acid cell directly over a seed column `s` — the
+/// acid's down-neighbour scan hits the seed at (s, 31) first, so its bites
+/// land on the garden instead of the bed (measured: multi-cell clusters bite
+/// the bed sand far more than the plants, and a dense set of them eats the
+/// garden faster than watered growth can ramp). One well per seed column,
+/// spread across the bed: a moderate, readable seep.
+pub const DRIP_GARDEN_ACID_CLUSTERS: [i32; 26] = [
+    115, 125, 135, 145, 155, 165, 175, 185, 195, 205, 215, 225, 235, 245, 255, 265, 275, 285,
+    295, 305, 315, 325, 335, 345, 355, 365,
+];
+/// The bed's sand layer: y 28-30 (3 rows) over a rock base (y 16-27) — deep
+/// enough for the seeds' growth contact, shallow enough that a seep cluster
+/// cannot eat down through the whole bed.
+pub const DRIP_GARDEN_SAND_Y0: i32 = 28;
+pub const DRIP_GARDEN_SAND_Y1: i32 = 30;
+pub const DRIP_GARDEN_BASE_Y0: i32 = 16;
+pub const DRIP_GARDEN_BASE_Y1: i32 = 27;
+/// Water pour: [`DRIP_GARDEN_POUR_PER_TICK`] cells per tick, spreading across
+/// the garden band above the seeds at y 50 — below the spout floor (y 66), so
+/// the pour never lands in the hopper; falling water crosses the drip stream
+/// untouched (water does not dilute acid, §5). Water never evaporates, so an
+/// early dump leaves a persistent wet film that keeps growing the garden.
+pub const DRIP_GARDEN_POUR_Y: i32 = 35;
+pub const DRIP_GARDEN_POUR_PER_TICK: u32 = 8;
+/// Tick budget for the water-the-garden script.
+pub const DRIP_GARDEN_MAX_TICKS: u32 = 800;
 
 // ---------------------------------------------------------------------------
 // L11 — Sprouts: the watered-seed cultivation (shared with the level
@@ -1330,56 +1356,60 @@ pub fn steam_and_stone_two_pour_run(
 }
 
 // ---------------------------------------------------------------------------
-// L10 — The Green Clog: the scripted acid-on-clog dissolve
+// L10 — The Drip Garden: the scripted water-the-garden run
 // ---------------------------------------------------------------------------
 
-/// Run the Green Clog winning script: pour acid onto the plant clog top
-/// ([`GREEN_CLOG_POUR_Y`], rotated across the clog width), one cell per tick,
-/// until the quota is spent. As the clog dissolves below the waterline the
-/// reservoir drains east into the cistern; the goal (ZoneFill Water ≥ need)
-/// must settle Won by [`GREEN_CLOG_MAX_TICKS`].
+/// Run the Drip Garden winning script: pour the water quota
+/// ([`DRIP_GARDEN_POUR_PER_TICK`] cells per tick) spreading across the
+/// garden band ([`DRIP_GARDEN_POUR_Y`], x [`DRIP_GARDEN_SEED_X0`]..=
+/// [`DRIP_GARDEN_SEED_X1`]) until the quota is spent. Watered plants touch
+/// Water+Sand and grow into the air (§5), refilling the gaps the acid seep
+/// eats; the goal (KeepAlive Plant ≥ min_count) must hold Won until the
+/// goal's `until_tick` (within [`DRIP_GARDEN_MAX_TICKS`]).
 ///
-/// The middle capture moment is 5 ticks after the first water reaches the
-/// cistern — the clog visibly eaten down, the reservoir draining.
+/// The middle capture moment is 5 ticks after the first regrowth — the seep
+/// biting, the watered bed sprouting, the race visibly on.
 ///
 /// `stop_after`, when set, halts the script after that tick (the capture path
 /// uses it to reproduce the middle moment deterministically).
-pub fn green_clog_acid_run(
+pub fn drip_garden_water_run(
     level: &Level,
     world: &mut World,
     stop_after: Option<u32>,
 ) -> WinRunReport {
     let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let acid_quota = level
+    let water_quota = level
         .palette
         .iter()
-        .find(|p| p.element == ParticalType::Acid)
+        .find(|p| p.element == ParticalType::Water)
         .map(|p| p.quota as u64)
         .unwrap_or(0);
+    let plant_start = count_world(world, &ParticalType::Plant);
     let mut poured = 0u64;
     let mut won_at = None;
     let mut mid_tick = None;
     let mut lost: Option<String> = None;
-    let mut peak = 0usize;
-    for tick in 0..=GREEN_CLOG_MAX_TICKS {
-        if poured < acid_quota {
-            let cx = GREEN_CLOG_X + (tick as i32) % GREEN_CLOG_W;
-            world.spawn_at(cx, GREEN_CLOG_POUR_Y, ParticalType::Acid);
-            poured += 1;
+    let mut plant_low = plant_start;
+    let mut traj: Vec<String> = Vec::new();
+    let band = DRIP_GARDEN_SEED_X1 - DRIP_GARDEN_SEED_X0 + 1;
+    for tick in 0..=DRIP_GARDEN_MAX_TICKS {
+        // Water POUR_PER_TICK cells per tick, spreading across the band — the
+        // player dumps the water early to wet the whole bed (water persists,
+        // so the wet film outgrows the acid drip).
+        if poured < water_quota {
+            for i in 0..DRIP_GARDEN_POUR_PER_TICK {
+                let idx = (tick * DRIP_GARDEN_POUR_PER_TICK + i) % band as u32;
+                let px = DRIP_GARDEN_SEED_X0 + idx as i32;
+                world.spawn_at(px, DRIP_GARDEN_POUR_Y, ParticalType::Water);
+                poured += 1;
+            }
         }
         update(world);
-        let z = count_in_rect(
-            world,
-            GREEN_CLOG_CISTERN_X,
-            GREEN_CLOG_CISTERN_Y,
-            GREEN_CLOG_CISTERN_W,
-            GREEN_CLOG_CISTERN_H,
-            &ParticalType::Water,
-        );
-        peak = peak.max(z);
-        // The middle moment: the reservoir is draining — the first water has
-        // reached the cistern.
-        if mid_tick.is_none() && z > 0 {
+        let plant = count_world(world, &ParticalType::Plant);
+        plant_low = plant_low.min(plant);
+        // The middle moment: the first regrowth — a watered seed has sprouted
+        // past the seep's first bite; the race is visibly on.
+        if mid_tick.is_none() && plant > plant_start {
             mid_tick = Some(tick + 5);
         }
         match ev.evaluate(world, tick) {
@@ -1393,21 +1423,24 @@ pub fn green_clog_acid_run(
             }
             GoalOutcome::InProgress { .. } => {}
         }
+        if tick % 50 == 0 {
+            traj.push(format!("t{}:plant={}", tick, plant));
+        }
         if stop_after == Some(tick) {
             break;
         }
     }
-    let clog_left = count_in_rect(
-        world,
-        GREEN_CLOG_X,
-        GREEN_CLOG_Y0,
-        GREEN_CLOG_W,
-        GREEN_CLOG_Y1 - GREEN_CLOG_Y0 + 1,
-        &ParticalType::Plant,
-    );
+    let plant_end = count_world(world, &ParticalType::Plant);
+    let acid_left = count_world(world, &ParticalType::Acid);
     let mut notes = format!(
-        "acid poured {} of {}; clog plant left {}; peak {} water in cistern",
-        poured, acid_quota, clog_left, peak
+        "water poured {} of {}; plant {} → {} (low {}); acid left {}; [{}]",
+        poured,
+        water_quota,
+        plant_start,
+        plant_end,
+        plant_low,
+        acid_left,
+        traj.join(" ")
     );
     if let Some(reason) = &lost {
         notes = format!("LOST — {}; {}", reason, notes);
@@ -1614,7 +1647,7 @@ pub fn win_run(level: &Level, world: &mut World, stop_after: Option<u32>) -> Opt
         "Steam and Stone" => Some(steam_and_stone_two_pour_run(level, world, stop_after)),
         "The Oil Cache" => Some(oil_cache_berm_run(level, world, stop_after)),
         "Acid Bath" => Some(acid_bath_two_gate_run(level, world, stop_after)),
-        "The Green Clog" => Some(green_clog_acid_run(level, world, stop_after)),
+        "The Drip Garden" => Some(drip_garden_water_run(level, world, stop_after)),
         "Sprouts" => Some(sprouts_water_run(level, world, stop_after)),
         "Blast the Ridge" => Some(blast_the_ridge_charge_run(level, world, stop_after)),
         _ => None,
