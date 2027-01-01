@@ -831,6 +831,67 @@ mod tests {
         assert_eq!(text_width("héllo", 3), 5 * 8 * 3); // 'é' still one cell
     }
 
+    /// True when FONT8X8 can actually draw `ch`: printable ASCII *and* a
+    /// non-blank glyph (space excepted). Characters outside the table (an
+    /// em dash — U+2014) or mapped to an all-zero glyph ('#', '&', …) render
+    /// as a gap — the bug class this test exists to prevent.
+    fn glyph_renders(ch: char) -> bool {
+        if !(32..=126).contains(&(ch as u32)) {
+            return false;
+        }
+        ch == ' ' || glyph_rows(ch).iter().any(|&r| r != 0)
+    }
+
+    /// The manager's finding #3 regression gate: every character of every
+    /// level's goal text — the authored `goal_sentence` AND the generated
+    /// `GoalSpec::objective()` fallback — plus every zone display label must
+    /// be a character FONT8X8 can draw. An em dash (or any unmapped/blank
+    /// glyph) in goal text shows on screen as a gap; this test fails the
+    /// build so it can never regress.
+    #[test]
+    fn goal_texts_use_only_font_covered_chars() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("levels");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {}", dir.display(), e))
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        assert!(
+            !paths.is_empty(),
+            "no level files found in {}",
+            dir.display()
+        );
+
+        for path in &paths {
+            let level = powder::game::levels::load_level(path)
+                .unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+            let mut texts: Vec<(String, String)> = vec![
+                (
+                    "objective (sentence or generated)".into(),
+                    level.objective(),
+                ),
+                ("GoalSpec::objective".into(), level.goal.objective()),
+            ];
+            for z in &level.zones {
+                texts.push((format!("zone label '{}'", z.id), z.display_label()));
+            }
+            for (what, text) in &texts {
+                for ch in text.chars() {
+                    assert!(
+                        glyph_renders(ch),
+                        "{}: {} contains {:?} (U+{:04X}), which FONT8X8 cannot \n\
+                         render — replace it with a supported character (an \n                         em dash shows as a gap)",
+                        path.display(),
+                        what,
+                        ch,
+                        ch as u32
+                    );
+                }
+            }
+        }
+    }
+
     // NOTE: all SDL-touching assertions live in ONE test: the first
     // `sdl3::init()` call declares its thread as SDL's main thread, and
     // parallel test threads would otherwise fail the check.
