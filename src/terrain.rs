@@ -196,10 +196,16 @@ const SAND_WAVELENGTH: f64 = 61.0;
 /// Rock outcrops: noise patches that replace sand — and poke a few cells
 /// above the surface — within this band around it.
 const OUTCROP_BELOW: i32 = 16;
-const OUTCROP_ABOVE: i32 = 5;
+const OUTCROP_ABOVE: i32 = 7;
 const OUTCROP_WAVELENGTH: f64 = 23.0;
 /// ~24 % of the near-surface band (measured) — rocky patches, not rock everywhere.
 const OUTCROP_THRESHOLD: f64 = 0.66;
+/// How much the outcrop threshold climbs across the crown of the above-surface
+/// band. The lower half of the band keeps the base threshold, so a patch holds
+/// its height; across the top half the threshold climbs, so rocky caps dome
+/// and taper into the sky instead of ending on a flat cut at OUTCROP_ABOVE
+/// (the old block-with-a-flat-top look).
+const OUTCROP_TAPER: f64 = 0.30;
 
 /// Caves: noise-threshold air pockets carved into the underground, kept
 /// `CAVE_CEILING` below the surface and never below `CAVE_FLOOR`.
@@ -327,6 +333,12 @@ const WATER_SURFACE: [u8; 3] = [138, 184, 204];
 /// Depth (cells) over which water reaches its darkest.
 const WATER_DEPTH_NORM: f64 = 24.0;
 
+/// Representative water colour for UI swatches (the material bar's Water
+/// chip). Matches the calm blue the world's water actually renders in, so the
+/// chip no longer shows the old strong (0, 50, 255) that the terrain left
+/// behind.
+pub const WATER_SWATCH: [u8; 3] = [74, 116, 154];
+
 /// Thin grass/soil crust on top of dry sand: one grass cell, one soil cell.
 const GRASS: [u8; 3] = [92, 124, 62];
 const SOIL: [u8; 3] = [98, 76, 52];
@@ -397,16 +409,26 @@ pub fn sand_depth_at(wx: i32, seed: u64) -> i32 {
 
 /// Whether (`wx`, `wy`) is a rock outcrop: noise patches near the surface
 /// that replace sand and poke a few cells above it, breaking up the hillsides.
+/// Above the surface the threshold climbs with height ([`OUTCROP_TAPER`]), so
+/// a patch rounds off into a dome instead of ending on a flat cap.
 pub fn is_outcrop(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
     if wy < h - OUTCROP_BELOW || wy > h + OUTCROP_ABOVE {
         return false;
+    }
+    let mut threshold = OUTCROP_THRESHOLD;
+    if wy > h {
+        let t = ((wy - h) as f64 / OUTCROP_ABOVE as f64).clamp(0.0, 1.0);
+        // Round only the crown: base threshold through the lower half, then a
+        // smooth climb across the top half into a dome.
+        let crown = ((t - 0.5) * 2.0).clamp(0.0, 1.0);
+        threshold += smoothstep(crown) * OUTCROP_TAPER;
     }
     fbm_2d(
         wx as f64 / OUTCROP_WAVELENGTH,
         wy as f64 / OUTCROP_WAVELENGTH,
         mix64(seed ^ DOMAIN_OUTCROP),
         2,
-    ) > OUTCROP_THRESHOLD
+    ) > threshold
 }
 
 /// Lowest world-y a cave may occupy in column `wx`: `CAVE_FLOOR` raised by a
