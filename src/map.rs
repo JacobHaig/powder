@@ -29,6 +29,14 @@ pub enum ParticalType {
     /// Phase 2 combustion family: a heavy, slow liquid that ignites what it
     /// touches and cools to rock when it meets water.
     Lava,
+    /// Phase 2 corrosive family: a liquid that flows like water and dissolves
+    /// rock, sand, wood and plant on contact — consuming itself as it feeds —
+    /// but is neutralised by water and resists fire and lava.
+    Acid,
+    /// Phase 2 living family: a static solid that creeps into neighbouring
+    /// soil (sand) and water cells over time, growing more readily near water.
+    /// Flammable like wood and dissolved by acid.
+    Plant,
 }
 
 impl ParticalType {
@@ -37,6 +45,10 @@ impl ParticalType {
     /// `Air`, `Rock` and `Wood` are inert: the simulators treat them as static
     /// scenery, so a chunk containing only inert particles never needs to be
     /// simulated. This is the basis of the dirty-chunk skip in `sim::update`.
+    ///
+    /// Phase 2 adds the combustibles family (Oil/Gunpowder/Lava — they flow,
+    /// soak, detonate or cool) and the corrosive/living family (Acid flows and
+    /// dissolves; Plant grows a tick per cell), all of which simulate.
     #[inline]
     pub fn is_active(&self) -> bool {
         matches!(
@@ -48,6 +60,8 @@ impl ParticalType {
                 | ParticalType::Oil
                 | ParticalType::Gunpowder
                 | ParticalType::Lava
+                | ParticalType::Acid
+                | ParticalType::Plant
         )
     }
 
@@ -65,6 +79,8 @@ impl ParticalType {
             ParticalType::Oil => "Oil",
             ParticalType::Gunpowder => "Gunpowder",
             ParticalType::Lava => "Lava",
+            ParticalType::Acid => "Acid",
+            ParticalType::Plant => "Plant",
         }
     }
 }
@@ -177,6 +193,21 @@ fn color_lookup_with_rng(p_type: &ParticalType, rng: &mut impl Rng) -> [u8; 3] {
             (196u8).saturating_add_signed(rng.random_range(-14i8..14)),
             (66u8).saturating_add_signed(rng.random_range(-10i8..10)),
             (22u8).saturating_add_signed(rng.random_range(-6i8..6)),
+        ],
+        // Phase 2 corrosive/living family. Acid is a corrosive yellow-green —
+        // saturated enough to read as "eating" the terrain, and far from
+        // water-blue, oil-amber and the grey-green of smoke. Plant is a deep
+        // leafy green — darker and bluer than acid's yellow-green, and clearly
+        // not wood-brown.
+        ParticalType::Acid => [
+            (120u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (200u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (40u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        ParticalType::Plant => [
+            (40u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (115u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (55u8).saturating_add_signed(rng.random_range(-8i8..8)),
         ],
     }
 }

@@ -31,7 +31,8 @@ pub struct Chunk {
     pub incoming: Vec<(u16, u16, Partical)>,
 
     /// Bitmap of cells holding a simulation-active particle (see
-    /// [`ParticalType::is_active`]: Sand/Water/Fire/Smoke/Oil/Gunpowder/Lava).
+    /// [`ParticalType::is_active`]: Sand/Water/Fire/Smoke/Oil/Gunpowder/Lava/
+    /// Acid/Plant).
     /// Bit `i` corresponds
     /// to cell index `i` (`lx + ly * CHUNK_SIZE`).
     ///

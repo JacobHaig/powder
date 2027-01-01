@@ -138,9 +138,10 @@ const HOTKEY_LABELS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", 
 /// Sandbox palette: all current elements with unlimited paint. Air is kept in
 /// the list (the original element cycle contained it); painting Air erases,
 /// though right-click erase now covers that too. Phase 2 adds the heat &
-/// combustibles family (Oil, Gunpowder, Lava) ahead of Air, keeping the
-/// original 1–6 hotkeys stable.
-const SANDBOX_PALETTE: [ParticalType; 10] = [
+/// combustibles family (Oil, Gunpowder, Lava) and the corrosive & living
+/// family (Acid, Plant) ahead of Air, keeping the original 1–6 hotkeys
+/// stable. Twelve entries fill the 1–9/0/-/= hotkeys exactly.
+const SANDBOX_PALETTE: [ParticalType; 12] = [
     ParticalType::Sand,
     ParticalType::Rock,
     ParticalType::Water,
@@ -150,6 +151,8 @@ const SANDBOX_PALETTE: [ParticalType; 10] = [
     ParticalType::Oil,
     ParticalType::Gunpowder,
     ParticalType::Lava,
+    ParticalType::Acid,
+    ParticalType::Plant,
     ParticalType::Air,
 ];
 
@@ -170,6 +173,9 @@ fn swatch_for(t: &ParticalType) -> [u8; 3] {
         ParticalType::Oil => [92, 70, 38],
         ParticalType::Gunpowder => [62, 60, 66],
         ParticalType::Lava => [196, 66, 22],
+        // Phase 2 corrosive/living family — calm versions of the sim colours.
+        ParticalType::Acid => [120, 200, 40],
+        ParticalType::Plant => [40, 115, 55],
     }
 }
 

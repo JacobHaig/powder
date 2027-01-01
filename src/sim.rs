@@ -352,7 +352,14 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
     simulate_powder(ctx, wx, wy, &ParticalType::Sand);
 }
 
-fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+/// Water-like liquid flow, shared by Water and Acid.
+///
+/// Falls under gravity and spreads sideways when its pile is supported:
+/// velocity-based motion along the Bresenham path, swapping only with Air.
+/// `kind` names the liquid this cell belongs to — the path walk refuses to
+/// move through any other type, so a water stream never carries acid along
+/// and vice versa.
+fn simulate_liquid(ctx: &mut ChunkCtx, wx: i32, wy: i32, kind: &ParticalType) {
     let is_occupied_down = !ctx.is_available(wx, wy - 1);
     let is_occupied_down_left = !ctx.is_available(wx - 1, wy - 1);
     let is_occupied_down_right = !ctx.is_available(wx + 1, wy - 1);
@@ -420,11 +427,11 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         let (x1, y1) = prev;
         let (x2, y2) = cur;
 
-        let p1_is_water = ctx
+        let p1_is_kind = ctx
             .get_at(x1, y1)
-            .map(|p| p.partical_type == ParticalType::Water)
+            .map(|p| &p.partical_type == kind)
             .unwrap_or(false);
-        if !p1_is_water {
+        if !p1_is_kind {
             return;
         }
 
@@ -441,6 +448,10 @@ fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         }
         prev = cur;
     }
+}
+
+fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    simulate_liquid(ctx, wx, wy, &ParticalType::Water);
 }
 
 /// Decay a Fire/Smoke particle's lifetime by one. Returns `true` if the
@@ -567,6 +578,14 @@ fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
                 if ctx.rng.random_bool(FIRE_IGNITES_OIL) {
                     let mut fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
                     fire.lifetime = ctx.rng.random_range(OIL_FIRE_LIFETIME);
+                    ctx.write_at(nx, ny, fire);
+                }
+            }
+            // Plant burns like wood — the same 2 %/tick spread rate. Writes go
+            // through `write_at` so ignition works across chunk boundaries too.
+            Some(ParticalType::Plant) => {
+                if ctx.rng.random_bool(FIRE_IGNITES_PLANT) {
+                    let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
                     ctx.write_at(nx, ny, fire);
                 }
             }
@@ -907,6 +926,13 @@ fn simulate_lava(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
                     ctx.write_at(nx, ny, fire);
                 }
             }
+            // Plant burns like wood — the same 5 %/tick ignition rate.
+            Some(ParticalType::Plant) => {
+                if ctx.rng.random_bool(LAVA_IGNITES_PLANT) {
+                    let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                    ctx.write_at(nx, ny, fire);
+                }
+            }
             _ => {}
         }
     }
@@ -929,6 +955,152 @@ fn simulate_lava(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2 — the corrosive & living family: Acid, Plant
+// ---------------------------------------------------------------------------
+
+/// Per-tick, per-soluble-neighbour chance acid dissolves a Rock/Sand/Wood/
+/// Plant cell it touches. Dissolving is gradual, not instant: a pool eats
+/// through material over many ticks, so cause -> effect stays readable.
+const ACID_DISSOLVE_CHANCE: f64 = 0.10;
+/// Chance a dissolving acid cell is consumed by the reaction. Acid that
+/// survives a bite can feed again, so a pool eats a meaningful amount of
+/// material before it is used up (rather than vanishing cell-for-cell).
+const ACID_CONSUME_CHANCE: f64 = 0.25;
+/// Per-tick chance a plant cell creeps into an adjacent soil (sand) cell.
+const PLANT_GROW_SOIL: f64 = 0.02;
+/// Per-tick chance a plant cell creeps into an adjacent water cell — plant
+/// grows more readily near water than in dry soil.
+const PLANT_GROW_WATER: f64 = 0.06;
+/// Per-tick chance fire spreads to an adjacent plant cell — plant burns like
+/// wood (the same rate as wood fire spread).
+const FIRE_IGNITES_PLANT: f64 = 0.02;
+/// Per-tick chance lava ignites an adjacent plant cell (same as wood).
+const LAVA_IGNITES_PLANT: f64 = 0.05;
+
+/// Materials acid dissolves on contact: the solid building blocks — rock,
+/// sand, wood — plus plant. Everything else is acid-resistant or neutral:
+/// lava and fire do not destroy acid (it resists both), and water dilutes it
+/// into plain water (see [`simulate_acid`]).
+fn acid_dissolves(t: &ParticalType) -> bool {
+    matches!(
+        t,
+        ParticalType::Rock | ParticalType::Sand | ParticalType::Wood | ParticalType::Plant
+    )
+}
+
+/// Acid — a corrosive liquid that flows exactly like water.
+///
+/// Readable rules, in order:
+/// 1. **Neutralised by water**: any cardinal water neighbour dilutes this
+///    acid cell into Water. Water always wins — acid can never sit on, in or
+///    through a body of water.
+/// 2. **Dissolves**: rock, sand, wood and plant on a cardinal neighbour are
+///    eaten at [`ACID_DISSOLVE_CHANCE`]/tick. A dissolve empties the target
+///    cell, puffs smoke where the material stood (gas feedback), and consumes
+///    the acid cell with [`ACID_CONSUME_CHANCE`] probability — a pool eats a
+///    meaningful amount of material before it is used up.
+/// 3. **Resists fire and lava**: acid is neither fuel nor dissolved by them —
+///    the fire/lava simulators simply never act on it.
+/// 4. **Flow**: identical to water (rule order above runs first, so acid eats
+///    or is neutralised before it moves).
+///
+/// All interaction writes go through [`ChunkCtx::write_at`], so dissolving
+/// works across chunk boundaries exactly like the combustibles family.
+fn simulate_acid(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // 1. Water neutralises acid: the acid cell loses its bite and becomes
+    //    plain water (the water itself is unaffected).
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        let is_water = ctx
+            .get_at(nx, ny)
+            .map(|n| n.partical_type == ParticalType::Water)
+            .unwrap_or(false);
+        if is_water {
+            let water = Partical::new_with_rng(ParticalType::Water, &mut ctx.rng);
+            ctx.write_at(wx, wy, water);
+            return;
+        }
+    }
+
+    // 2. Dissolve one soluble neighbour per tick at best: the target cell is
+    //    eaten down to Air, a smoke puff marks where the material stood, and
+    //    the acid may be consumed by the reaction.
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        let is_soluble = ctx
+            .get_at(nx, ny)
+            .map(|n| acid_dissolves(&n.partical_type))
+            .unwrap_or(false);
+        if !is_soluble || !ctx.rng.random_bool(ACID_DISSOLVE_CHANCE) {
+            continue;
+        }
+        // The target dissolves away...
+        let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+        ctx.write_at(nx, ny, air);
+        // ...and gives off a puff of gas above the spot it stood (if free).
+        let above_is_air = ctx
+            .get_at(nx, ny + 1)
+            .map(|a| a.partical_type == ParticalType::Air)
+            .unwrap_or(false);
+        if above_is_air {
+            let mut smoke = Partical::new_with_rng(ParticalType::Smoke, &mut ctx.rng);
+            smoke.is_updated = true; // prevent double-simulation on birth tick
+            ctx.write_at(nx, ny + 1, smoke);
+        }
+        // Feeding on the material consumes the acid — probabilistically, so a
+        // pool eats a meaningful amount before it is used up.
+        if ctx.rng.random_bool(ACID_CONSUME_CHANCE) {
+            let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+            ctx.write_at(wx, wy, air);
+        }
+        return;
+    }
+
+    // 3. Flow: exactly like water.
+    simulate_liquid(ctx, wx, wy, &ParticalType::Acid);
+}
+
+/// Plant — a living, growing solid. It does not fall or flow; it claims
+/// ground.
+///
+/// Readable rules:
+/// 1. **Creeps**: at most one neighbouring cell per tick. Plant grows into
+///    water at [`PLANT_GROW_WATER`]/tick and into soil (sand) at
+///    [`PLANT_GROW_SOIL`]/tick — water is the preferred substrate, so plant
+///    claims wet ground more readily than dry. The chosen cell becomes Plant;
+///    the growth write goes through [`ChunkCtx::write_at`], so creeping works
+///    across chunk boundaries.
+/// 2. **Burns like wood**: fire ignites it at [`FIRE_IGNITES_PLANT`]/tick and
+///    lava at [`LAVA_IGNITES_PLANT`]/tick (see the fire/lava simulators).
+/// 3. **Dissolved by acid**: plant is on acid's menu like rock, sand and wood.
+fn simulate_plant(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // Collect the claimable cardinal neighbours: soil (sand) and water.
+    let mut water_targets: Vec<(i32, i32)> = Vec::new();
+    let mut soil_targets: Vec<(i32, i32)> = Vec::new();
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        match ctx.get_at(nx, ny).map(|n| n.partical_type.clone()) {
+            Some(ParticalType::Sand) => soil_targets.push((nx, ny)),
+            Some(ParticalType::Water) => water_targets.push((nx, ny)),
+            _ => {}
+        }
+    }
+
+    // Water is the preferred substrate and gets the first roll; if it fails
+    // (or there is no water), the soil roll gets its chance. At most one cell
+    // is claimed per tick.
+    let target = if !water_targets.is_empty() && ctx.rng.random_bool(PLANT_GROW_WATER) {
+        Some(water_targets[ctx.rng.random_range(0..water_targets.len())])
+    } else if !soil_targets.is_empty() && ctx.rng.random_bool(PLANT_GROW_SOIL) {
+        Some(soil_targets[ctx.rng.random_range(0..soil_targets.len())])
+    } else {
+        None
+    };
+
+    if let Some((tx, ty)) = target {
+        let plant = Partical::new_with_rng(ParticalType::Plant, &mut ctx.rng);
+        ctx.write_at(tx, ty, plant);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // simulate_chunk — run one chunk's cells, return cross-chunk outgoing moves
 // ---------------------------------------------------------------------------
 
@@ -940,7 +1112,8 @@ fn simulate_chunk(
     tick: u64,
 ) -> (ChunkWrites, ChunkWrites) {
     // Dirty-chunk skip: a chunk with no active particles (Sand/Water/Fire/
-    // Smoke/Oil/Gunpowder/Lava) has nothing for the simulators to act on
+    // Smoke/Oil/Gunpowder/Lava/Acid/Plant) has nothing for the simulators to
+    // act on
     // (Air/Rock/Wood are inert), so we can return without scanning its 1024
     // cells. This is what keeps empty world space nearly free to simulate.
     if !chunk.has_active() {
@@ -993,6 +1166,8 @@ fn simulate_chunk(
                 ParticalType::Oil => simulate_oil(&mut ctx, wx, wy),
                 ParticalType::Gunpowder => simulate_gunpowder(&mut ctx, wx, wy),
                 ParticalType::Lava => simulate_lava(&mut ctx, wx, wy),
+                ParticalType::Acid => simulate_acid(&mut ctx, wx, wy),
+                ParticalType::Plant => simulate_plant(&mut ctx, wx, wy),
             }
 
             // Pick up bits set above the current position during the simulation.
@@ -1355,16 +1530,18 @@ fn active_bitmap_stays_in_sync_with_grid() {
             for _ in 0..20 {
                 let lx = rng.range(0, 31) as i32;
                 let ly = rng.range(8, 31) as i32;
-                // Mix in the Phase 2 combustion family too: oil soaks/flows,
-                // gunpowder detonates (exercising the overwrite channel), and
-                // lava flows/cools — every write site must keep the bitmap in
-                // sync.
-                let t = match rng.range(0, 5) {
+                // Mix in the Phase 2 families too: oil soaks/flows, gunpowder
+                // detonates (exercising the overwrite channel), lava
+                // flows/cools, acid falls/dissolves/neutralises and plant
+                // creeps — every write site must keep the bitmap in sync.
+                let t = match rng.range(0, 7) {
                     0 => ParticalType::Fire,
                     1 => ParticalType::Smoke,
                     2 => ParticalType::Oil,
                     3 => ParticalType::Gunpowder,
-                    _ => ParticalType::Lava,
+                    4 => ParticalType::Lava,
+                    5 => ParticalType::Acid,
+                    _ => ParticalType::Plant,
                 };
                 let mut p = Partical::new(t.clone());
                 if t == ParticalType::Fire || t == ParticalType::Smoke {
@@ -1616,6 +1793,24 @@ fn count_type(world: &World, t: ParticalType) -> usize {
         .flat_map(|c| c.cells.iter())
         .filter(|p| p.partical_type == t)
         .count()
+}
+
+/// Count cells of type `t` inside the inclusive world-space rect.
+#[cfg(test)]
+fn count_type_in_rect(world: &World, x0: i32, y0: i32, x1: i32, y1: i32, t: ParticalType) -> usize {
+    let mut n = 0;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if world
+                .get_at(x, y)
+                .map(|p| p.partical_type == t)
+                .unwrap_or(false)
+            {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// A fresh seeded world whose chunks are in-memory only (never disk).
@@ -2164,6 +2359,418 @@ fn lava_falls_and_oozes_slowly() {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2 — the corrosive & living family: Acid, Plant
+// ---------------------------------------------------------------------------
+
+// --- Acid ----------------------------------------------------------------------
+
+/// Acid dissolves the rock it touches: the pillar is eaten down over time,
+/// the acid is consumed by feeding (probabilistically — not every bite costs
+/// an acid cell, so a pool eats a meaningful amount before it is used up),
+/// and dissolving gives off smoke as gas feedback.
+#[test]
+fn acid_dissolves_rock_and_is_gradually_consumed() {
+    let mut world = test_world(30, &[(0, 0)]);
+
+    // Rock floor and pillar; an acid pool hugging the pillar.
+    for x in 15..35 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for y in 11..16 {
+        world.set_at(24, y, Partical::new(ParticalType::Rock));
+    }
+    for x in 18..24 {
+        for y in 11..15 {
+            world.set_at(x, y, Partical::new(ParticalType::Acid));
+        }
+    }
+    let rock0 = count_type(&world, ParticalType::Rock);
+    let acid0 = count_type(&world, ParticalType::Acid);
+    assert_eq!(acid0, 24);
+
+    let mut saw_smoke = false;
+    for _ in 0..400 {
+        update(&mut world);
+        if count_type(&world, ParticalType::Smoke) > 0 {
+            saw_smoke = true;
+        }
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Rock) < rock0,
+        "acid must dissolve the rock it touches"
+    );
+    assert!(
+        count_type(&world, ParticalType::Acid) < acid0,
+        "dissolving must consume some acid"
+    );
+    assert!(
+        count_type(&world, ParticalType::Acid) > 0,
+        "consumption is probabilistic: a pool eats a meaningful amount, not all at once"
+    );
+    assert!(saw_smoke, "dissolving must give off smoke/gas feedback");
+}
+
+/// Water neutralises acid: an acid cell touching water loses its bite and
+/// becomes plain Water. The water itself is unaffected.
+#[test]
+fn acid_is_neutralised_by_water() {
+    let mut world = test_world(31, &[(0, 0)]);
+
+    // Walled basin: water below, an acid layer resting on it.
+    for x in 18..27 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for y in 11..20 {
+        world.set_at(18, y, Partical::new(ParticalType::Rock));
+        world.set_at(26, y, Partical::new(ParticalType::Rock));
+    }
+    for x in 19..26 {
+        for y in 11..15 {
+            world.set_at(x, y, Partical::new(ParticalType::Water));
+        }
+        for y in 15..17 {
+            world.set_at(x, y, Partical::new(ParticalType::Acid));
+        }
+    }
+    let water0 = count_type(&world, ParticalType::Water);
+    assert_eq!((water0, count_type(&world, ParticalType::Acid)), (28, 14));
+
+    update(&mut world);
+
+    assert_eq!(
+        count_type(&world, ParticalType::Acid),
+        0,
+        "acid touching water must be neutralised"
+    );
+    assert_eq!(
+        count_type(&world, ParticalType::Water),
+        water0 + 14,
+        "neutralised acid becomes water; the water itself is unaffected"
+    );
+}
+
+/// Acid resists fire and lava: neither destroys it, and acid does not dissolve
+/// them. The acid block is embedded in a lava pool resting on the world floor
+/// (y < 0 is solid, so the pool cannot collapse) with fire pressed against it
+/// — no water, no soluble material anywhere — so the only thing the tick can
+/// do is the (non-)interaction under test. Both counts must be unchanged.
+#[test]
+fn acid_resists_fire_and_lava() {
+    let mut world = test_world(32, &[(0, 0)]);
+
+    // Lava pool on the world floor; an acid block embedded in it; fire in the
+    // pool touching the acid.
+    for x in 10..26 {
+        for y in 0..2 {
+            world.set_at(x, y, Partical::new(ParticalType::Lava));
+        }
+    }
+    for x in 15..19 {
+        for y in 0..2 {
+            world.set_at(x, y, Partical::new(ParticalType::Acid));
+        }
+    }
+    world.set_at(14, 1, Partical::new(ParticalType::Fire));
+
+    // Pool 32, less the 8 acid cells and the fire notch that overwrite it.
+    let lava0 = count_type(&world, ParticalType::Lava);
+    let acid0 = count_type(&world, ParticalType::Acid);
+    assert_eq!((lava0, acid0), (23, 8));
+
+    for _ in 0..150 {
+        update(&mut world);
+    }
+
+    assert_eq!(
+        count_type(&world, ParticalType::Acid),
+        acid0,
+        "fire and lava must not destroy acid, and acid must not eat lava"
+    );
+    assert_eq!(
+        count_type(&world, ParticalType::Lava),
+        lava0,
+        "acid resists lava: the lava pool is untouched"
+    );
+}
+
+/// Acid flows exactly like water: the same 2×2 blob dropped from the same
+/// height onto the same world floor (y < 0 is treated as solid — the only
+/// surface acid cannot dissolve, since every solid material is on its menu)
+/// must spread to exactly the same extent. Both share one flow simulator, the
+/// same seeded streams and the same conserved particle count.
+#[test]
+fn acid_flows_exactly_like_water() {
+    fn drop_blob_and_measure(t: ParticalType) -> (i32, usize) {
+        let mut world = test_world(33, &[(0, 0)]);
+        for dx in 0..2i32 {
+            for dy in 0..2i32 {
+                world.set_at(23 + dx, 20 + dy, Partical::new(t.clone()));
+            }
+        }
+        for _ in 0..60 {
+            update(&mut world);
+        }
+        let mut extent = 0i32;
+        let mut count = 0usize;
+        for y in 0..10i32 {
+            for x in 0..32i32 {
+                if world
+                    .get_at(x, y)
+                    .map(|p| p.partical_type == t)
+                    .unwrap_or(false)
+                {
+                    extent = extent.max((x - 23).abs());
+                    count += 1;
+                }
+            }
+        }
+        (extent, count)
+    }
+
+    let (water_extent, water_count) = drop_blob_and_measure(ParticalType::Water);
+    let (acid_extent, acid_count) = drop_blob_and_measure(ParticalType::Acid);
+
+    assert_eq!(water_count, 4, "scene sanity: the water blob is conserved");
+    assert_eq!(
+        acid_count, 4,
+        "acid, like water, is conserved while it flows"
+    );
+    assert!(
+        water_extent > 0,
+        "scene sanity: the water blob must spread at all"
+    );
+    assert_eq!(
+        acid_extent, water_extent,
+        "acid must flow exactly like water (extent {} vs {})",
+        acid_extent, water_extent
+    );
+}
+
+/// Acid dissolves across chunk boundaries: a deep acid mass at the edge of
+/// chunk (0, 0) eats a rock wall standing in chunk (1, 0) (the write_at
+/// channel), and the smoke feedback lands in the far chunk too. The mass rests
+/// on the world floor (y < 0 is solid, so nothing collapses) and is five rows
+/// deep, so its wall-facing column stays charged: every wall cell keeps a
+/// bitier pressed against it until it dissolves.
+#[test]
+fn acid_dissolves_across_chunk_boundary() {
+    let mut world = test_world(34, &[(0, 0), (1, 0)]);
+
+    // Acid mass hugging the x=31/32 boundary; rock wall in chunk (1, 0).
+    for x in 25..32 {
+        for y in 0..5 {
+            world.set_at(x, y, Partical::new(ParticalType::Acid));
+        }
+    }
+    for y in 0..3 {
+        world.set_at(32, y, Partical::new(ParticalType::Rock));
+    }
+
+    let mut saw_smoke = false;
+    for _ in 0..500 {
+        update(&mut world);
+        if count_type_in_rect(&world, 32, 0, 40, 30, ParticalType::Smoke) > 0 {
+            saw_smoke = true;
+        }
+    }
+
+    assert_eq!(
+        count_type(&world, ParticalType::Rock),
+        0,
+        "acid must dissolve the rock wall across the chunk boundary"
+    );
+    assert!(
+        saw_smoke,
+        "the dissolve smoke must also land across the boundary"
+    );
+}
+
+// --- Plant ---------------------------------------------------------------------
+
+/// Plant creeps into soil: a seed on a sand bed claims the bed cell by cell —
+/// plant count grows, sand shrinks, and the growth is deterministic.
+#[test]
+fn plant_creeps_into_soil() {
+    // The bed straddles the x=31/32 chunk boundary — load both chunks or the
+    // far half of the bed would be silently dropped by `set_at`.
+    let mut world = test_world(35, &[(0, 0), (1, 0)]);
+
+    // Rock floor with a sand bed; a plant seed resting on the bed.
+    for x in 10..40 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 12..38 {
+        for y in 11..13 {
+            world.set_at(x, y, Partical::new(ParticalType::Sand));
+        }
+    }
+    world.set_at(24, 13, Partical::new(ParticalType::Plant));
+
+    let sand0 = count_type(&world, ParticalType::Sand);
+    assert_eq!(sand0, 52);
+
+    for _ in 0..400 {
+        update(&mut world);
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Plant) > 1,
+        "plant must creep into the soil (more than the seed remains)"
+    );
+    assert!(
+        count_type(&world, ParticalType::Sand) < sand0,
+        "creeping converts sand cells into plant"
+    );
+}
+
+/// Plant grows more readily near water: an identical dry bed and a bed with a
+/// water pool lapped against it grow over the same ticks, but the wet bed
+/// claims far more cells (6 %/tick into water vs 2 %/tick into soil).
+#[test]
+fn plant_grows_more_readily_near_water() {
+    // The plots straddle the x=31/32 chunk boundary — load both chunks.
+    let mut world = test_world(36, &[(0, 0), (1, 0)]);
+
+    // Shared rock floor.
+    for x in 5..50 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+
+    // Dry plot: sand bed + seed, nothing wet nearby.
+    for x in 8..17 {
+        for y in 11..13 {
+            world.set_at(x, y, Partical::new(ParticalType::Sand));
+        }
+    }
+    world.set_at(12, 13, Partical::new(ParticalType::Plant));
+
+    // Wet plot: sand bed in a shallow rock basin with water pooled on it; the
+    // seed pokes up through the water so it has water neighbours to claim.
+    for y in 11..16 {
+        world.set_at(26, y, Partical::new(ParticalType::Rock));
+        world.set_at(38, y, Partical::new(ParticalType::Rock));
+    }
+    for x in 27..38 {
+        for y in 11..13 {
+            world.set_at(x, y, Partical::new(ParticalType::Sand));
+        }
+        for y in 13..15 {
+            world.set_at(x, y, Partical::new(ParticalType::Water));
+        }
+    }
+    world.set_at(32, 15, Partical::new(ParticalType::Plant));
+
+    let water0 = count_type_in_rect(&world, 26, 11, 39, 20, ParticalType::Water);
+    assert_eq!(water0, 22);
+
+    for _ in 0..300 {
+        update(&mut world);
+    }
+
+    let dry_growth = count_type_in_rect(&world, 6, 11, 20, 20, ParticalType::Plant);
+    let wet_growth = count_type_in_rect(&world, 25, 11, 40, 20, ParticalType::Plant);
+    assert!(dry_growth > 1, "the dry bed must grow too (soil creep)");
+    assert!(
+        wet_growth > dry_growth,
+        "plant must grow more readily near water (dry {} vs wet {})",
+        dry_growth,
+        wet_growth
+    );
+    assert!(
+        count_type_in_rect(&world, 26, 11, 39, 20, ParticalType::Water) < water0,
+        "plant near water claims water cells"
+    );
+}
+
+/// Plant burns like wood: fire ignites a plant column and the column burns
+/// down (the same 2 %/tick spread rate as wood).
+#[test]
+fn plant_burns_like_wood() {
+    let mut world = test_world(37, &[(0, 0)]);
+
+    for x in 15..35 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for y in 11..18 {
+        world.set_at(24, y, Partical::new(ParticalType::Plant));
+    }
+    world.set_at(23, 11, Partical::new(ParticalType::Fire));
+
+    for _ in 0..400 {
+        update(&mut world);
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Plant) < 7,
+        "fire must burn the plant column down (like wood)"
+    );
+}
+
+/// Acid dissolves plant: a plant column standing on the world floor is eaten
+/// by an acid mass pressed against it. The mass's edge cells are pinned
+/// against the column (each one's only soluble neighbour is a plant cell), so
+/// every plant cell is guaranteed to be dissolved.
+#[test]
+fn plant_is_dissolved_by_acid() {
+    let mut world = test_world(38, &[(0, 0)]);
+
+    // Plant column on the world floor (plant is a static solid — it neither
+    // falls nor grows here); a deep acid mass beside it, so the column is
+    // dissolved well before the mass could be used up.
+    for y in 0..3 {
+        world.set_at(25, y, Partical::new(ParticalType::Plant));
+    }
+    for x in 15..25 {
+        for y in 0..5 {
+            world.set_at(x, y, Partical::new(ParticalType::Acid));
+        }
+    }
+
+    for _ in 0..800 {
+        update(&mut world);
+    }
+
+    assert_eq!(
+        count_type(&world, ParticalType::Plant),
+        0,
+        "acid must dissolve the plant column"
+    );
+}
+
+/// Plant growth crosses chunk boundaries: a seed at the edge of chunk (0, 0)
+/// claims bed cells in chunk (1, 0) (the write_at channel), exactly like the
+/// combustibles family.
+#[test]
+fn plant_growth_crosses_chunk_boundary() {
+    let mut world = test_world(39, &[(0, 0), (1, 0)]);
+
+    // Rock floor + sand bed straddling the x=31/32 boundary; seed in chunk
+    // (0, 0) so growth must write into chunk (1, 0).
+    for x in 25..45 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 26..44 {
+        for y in 11..12 {
+            world.set_at(x, y, Partical::new(ParticalType::Sand));
+        }
+    }
+    world.set_at(31, 12, Partical::new(ParticalType::Plant));
+
+    for _ in 0..400 {
+        update(&mut world);
+    }
+
+    let near = count_type_in_rect(&world, 25, 11, 31, 15, ParticalType::Plant);
+    let far = count_type_in_rect(&world, 32, 11, 44, 15, ParticalType::Plant);
+    assert!(near > 1, "the home chunk must grow too");
+    assert!(
+        far > 0,
+        "plant growth must cross the chunk boundary into chunk (1, 0)"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Determinism: seeded replay test
 // ---------------------------------------------------------------------------
 
@@ -2186,9 +2793,12 @@ fn paint_disc(world: &mut World, cx: i32, cy: i32, r: i32, t: ParticalType) {
 ///
 /// The script is pure `set_at`/`spawn_at` at fixed coords (no input timing):
 /// sand and water discs that fall and churn across chunk boundaries, a wood
-/// column with fire on top (spread + expiry + smoke), and a water disc beside
-/// the column (the extinguish interaction). Everything the sim draws from RNG
-/// — velocities, spread rolls, lifetimes, colour jitter — comes from the seeded
+/// column with fire on top (spread + expiry + smoke), a water disc beside
+/// the column (the extinguish interaction), the Phase 2 combustibles family
+/// (oil soak/float, powder blast + chain, lava cooling) and the Phase 2
+/// corrosive/living family (acid dissolving/neutralising, plant creeping into
+/// water across a chunk boundary). Everything the sim draws from RNG —
+/// velocities, spread rolls, lifetimes, colour jitter — comes from the seeded
 /// per-(chunk, tick) streams, so the final [`World::hash_deterministic`] must
 /// match exactly.
 #[test]
@@ -2220,6 +2830,11 @@ fn seeded_replay_produces_identical_world_hash() {
         world.spawn_at(63, 40, ParticalType::Fire);
         paint_disc(&mut world, 45, 60, 3, ParticalType::Lava);
         paint_disc(&mut world, 48, 63, 3, ParticalType::Water);
+        // Phase 2 corrosive/living family: an acid disc falling through the
+        // scene (dissolving whatever it lands on) and a plant disc lapped by
+        // the water disc (growth creeping into water across the boundary).
+        paint_disc(&mut world, 35, 30, 3, ParticalType::Acid);
+        paint_disc(&mut world, 52, 20, 3, ParticalType::Plant);
 
         for _ in 0..150 {
             update(&mut world);
@@ -2432,6 +3047,8 @@ fn baseline_simulate_chunk(
                 ParticalType::Oil => simulate_oil(&mut ctx, wx, wy),
                 ParticalType::Gunpowder => simulate_gunpowder(&mut ctx, wx, wy),
                 ParticalType::Lava => simulate_lava(&mut ctx, wx, wy),
+                ParticalType::Acid => simulate_acid(&mut ctx, wx, wy),
+                ParticalType::Plant => simulate_plant(&mut ctx, wx, wy),
             }
         }
     }
