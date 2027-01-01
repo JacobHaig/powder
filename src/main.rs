@@ -28,10 +28,10 @@
 //! are driven by a real-time accumulator capped at [`MAX_TICKS_PER_FRAME`],
 //! rendering happens every frame, and the loop paces itself to ~100 Hz.
 
-use powder::game::goals::{GoalEvaluator, GoalOutcome, GoalSpec, StarThresholds, SurvivalStars};
+use powder::game::campaign::{self, Campaign, GoalSettled};
 use powder::game::layout;
-use powder::game::levels::{apply_level, load_level, Level};
-use powder::game::runs;
+use powder::game::levels::Level;
+use powder::game::paint::{erase_circle, paint_circle, BRUSH_SIZES};
 use powder::map::{self, ParticalType};
 use powder::{sim, terrain, world};
 use sdl3::keyboard::Keycode;
@@ -129,11 +129,8 @@ pub struct OverlayState<'a> {
 // Input / palette constants (B3, game plan §4.8)
 // ---------------------------------------------------------------------------
 
-/// Brush radii in cells, cycled with the mouse wheel. The smallest entry
-/// (radius 1) paints exactly one cell — the precise-placement brush: level 3
-/// (Pyre) and level 6 (Powder Cache) hand out five Fire for five far-apart
-/// targets, which a radius-4 disc would waste in a single click.
-const BRUSH_SIZES: [i32; 5] = [1, 4, 8, 12, 20];
+// The brush vocabulary (BRUSH_SIZES) lives with the paint primitives in the
+// library (powder::game::paint) so headless drivers share the real radii.
 /// Default brush index (radius 8) — the sandbox default and the index fresh
 /// saves start at.
 const DEFAULT_BRUSH: usize = 2;
@@ -286,26 +283,8 @@ impl Default for SaveData {
     }
 }
 
-/// One in-flight campaign attempt.
-struct Campaign {
-    /// Index into the sorted level list.
-    index: usize,
-    /// Remaining quota per palette entry (painting is blocked at 0; refunds
-    /// are capped at the initial quota, so this never goes negative).
-    quota: Vec<i32>,
-    /// Initial quota per palette entry — erase refunds cap here.
-    initial_quota: Vec<u32>,
-    /// Total quota across the palette (star slack rule, see [`award_stars`]).
-    total_quota: u32,
-    /// Goal evaluator for this attempt (rebuilt on start).
-    evaluator: GoalEvaluator,
-    /// Latest `InProgress` progress string — the HUD goal line.
-    goal_text: String,
-    /// Static objective statement ("what to do") for the HUD objective line.
-    goal_objective: String,
-    /// Latest `Lost` reason - the lose overlay line.
-    lose_reason: String,
-}
+// The campaign attempt state (quota, evaluator, HUD strings) lives in the
+// library: powder::game::campaign::Campaign — imported above.
 
 /// Save file location: `%APPDATA%/powder/save.json`, falling back to
 /// `<home>/.powder/save.json` when APPDATA is unset. `None` only when no home
@@ -339,163 +318,36 @@ fn write_save(save: &SaveData) {
     }
 }
 
-/// Scan `levels/*.json`, load and validate each, sort by (chapter, filename).
-///
-/// Unreadable or invalid files are skipped rather than bricking the campaign;
-/// the skipped count is surfaced on the level-select screen. Returns the
-/// sorted levels plus the number of files that failed to load.
-fn load_campaign() -> (Vec<Level>, usize) {
-    let mut loaded: Vec<(u32, String, Level)> = Vec::new();
-    let mut skipped = 0usize;
-    if let Ok(entries) = std::fs::read_dir("levels") {
-        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            match load_level(&path) {
-                Ok(level) => {
-                    // Order within a chapter follows the filename: the
-                    // zero-padded numeric prefix (01-, 02-, ...) is the
-                    // designed play order. Sorting by display *name* instead
-                    // scrambles it alphabetically (First Rain, Pyre, The Dam,
-                    // The Grove), breaking the tutorial progression.
-                    let order = path
-                        .file_name()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    loaded.push((level.chapter, order, level));
-                }
-                Err(e) => {
-                    eprintln!("skipping level {:?}: {}", path, e);
-                    skipped += 1;
-                }
-            }
-        }
-    }
-    loaded.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    (loaded.into_iter().map(|(_, _, l)| l).collect(), skipped)
-}
+// The campaign loader lives in the library: powder::game::campaign::
+// load_campaign — the shell and the headless proof harness share the exact
+// level order (index = sorted campaign position).
 
-/// Star rule (game plan §4.3 + B4 spec): 3★ requires finishing at or below
-/// `stars.three` ticks AND leaving at least 10 % of the total palette quota
-/// unspent. The slack rule is a documented design choice: it rewards solving
-/// the level with material to spare, not just fast ticks (a speedrun that
-/// burns every grain of sand earns 2★ at best). 2★/1★ come from the `two`/
-/// `one` tick thresholds alone; every win earns at least 1★.
-///
-/// This is the *tick* rule — it cannot rate skill on fixed-tick goals
-/// (`KeepAlive`/`Contain`), where every win settles at the same tick and
-/// trivially reaches the 3★ tick. Such levels may instead carry a
-/// [`SurvivalStars`] table (the level's `survival_stars` field), rated by
-/// [`award_survival_stars`].
-fn award_stars(ticks: u64, stars: &StarThresholds, total_quota: u32, spent: u32) -> u8 {
-    let slack_ok = total_quota.saturating_sub(spent) * 10 >= total_quota;
-    if ticks <= stars.three as u64 && slack_ok {
-        3
-    } else if ticks <= stars.two as u64 {
-        2
-    } else {
-        1
-    }
-}
-
-/// Star rule for fixed-tick survival wins (`KeepAlive` / `Contain`): rate
-/// *how cleanly the goal was met* — the preserved element's count at the win
-/// tick — instead of the (identical-for-every-win) tick. A `KeepAlive` win
-/// already guarantees the goal's `min_count`; a `Contain` win's preserved
-/// body is rated against the level's absolute thresholds. Either way every
-/// win earns at least 1★; a near-pristine defence earns 3★. See
-/// [`SurvivalStars`].
-fn award_survival_stars(survived: usize, ss: &SurvivalStars) -> u8 {
-    let survived = survived as u32;
-    if survived >= ss.three {
-        3
-    } else if survived >= ss.two {
-        2
-    } else {
-        1
-    }
-}
-
-/// Count cells of `t` anywhere in the loaded world — used to rate a
-/// fixed-tick win by how much of the protected element survived.
-fn count_element(world: &world::World, t: &ParticalType) -> usize {
-    world
-        .chunks
-        .values()
-        .flat_map(|chunk| chunk.cells.iter())
-        .filter(|p| &p.partical_type == t)
-        .count()
-}
-
-/// Count cells of `t` inside a world rect `(x, y, w, h)` — used to rate a
-/// fixed-tick `Contain` win by how much of the contained element is still
-/// held in the level's reservoir (the Dam's lake; the rect is shared via
-/// [`runs`]), not by how much of it escaped.
-fn count_element_in_rect(
-    world: &world::World,
-    rect: (i32, i32, i32, i32),
-    t: &ParticalType,
-) -> usize {
-    let (x, y, w, h) = rect;
-    let mut n = 0usize;
-    world.for_each_cell_in_rect(x, y, w, h, |_wx, _wy, p| {
-        if &p.partical_type == t {
-            n += 1;
-        }
-    });
-    n
-}
+// The star rules and element counters live in the library:
+// powder::game::campaign::{award_stars, award_survival_stars, count_element,
+// count_element_in_rect} — the shell no longer needs them directly.
 
 /// Start campaign level `idx`: fresh deterministic board from the level data,
 /// quotas reset, tick counter reset, goal evaluator built.
 ///
-/// `world/chunks/` is cleared first: [`apply_level`] only pre-creates chunks
-/// inside the level rect, and [`world::World::update_active_chunks`] would
-/// otherwise reload stale sandbox chunks from disk at the viewport margin —
-/// they could flow into the level (see the levels.rs docs).
+/// `world/chunks/` is cleared first: [`campaign::start_campaign`] (via
+/// [`levels::apply_level`]) only pre-creates chunks inside the level rect, and
+/// [`world::World::update_active_chunks`] would otherwise reload stale sandbox
+/// chunks from disk at the viewport margin — they could flow into the level
+/// (see the levels.rs docs).
 ///
 /// Returns `None` if the level index is out of range or the level fails to
 /// apply (validated at load, so this should not happen for loaded levels).
 fn start_level(world: &mut world::World, levels: &[Level], idx: usize) -> Option<Campaign> {
     let level = levels.get(idx)?;
     let _ = std::fs::remove_dir_all("world/chunks");
-    if apply_level(world, level).is_err() {
-        eprintln!("level {} failed to apply", level.name);
-        return None;
-    }
-    // Levels fit one viewport: park the camera at the level origin.
-    world.camera.x = 0.0;
-    world.camera.y = 0.0;
-    // Campaign levels are framed for the fixed viewport.
-    world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
-
-    let quota: Vec<i32> = level.palette.iter().map(|p| p.quota as i32).collect();
-    let initial_quota: Vec<u32> = level.palette.iter().map(|p| p.quota).collect();
-    let total_quota: u32 = initial_quota.iter().sum();
-    let evaluator = GoalEvaluator::new(&level.goal, &level.zones);
-    Some(Campaign {
-        index: idx,
-        quota,
-        initial_quota,
-        total_quota,
-        evaluator,
-        goal_text: String::new(),
-        // The authored plain sentence when the level carries one; the goal
-        // spec's generated text otherwise (never an internal zone id for
-        // reworked levels).
-        goal_objective: level.objective(),
-        lose_reason: String::new(),
-    })
+    campaign::start_campaign(world, level, idx)
 }
 
 /// Evaluate the campaign goal once. Returns `None` while the goal is in
 /// progress (the HUD goal line is refreshed), `Some(true)` on Won (stars
-/// computed, best ticks/unlock recorded in the save), `Some(false)` on Lost
-/// (the goal's reason is stored for the lose overlay).
+/// computed by the library's star rule, best ticks/unlock recorded in the
+/// save), `Some(false)` on Lost (the goal's reason is stored for the lose
+/// overlay).
 fn evaluate_goal(
     camp: &mut Campaign,
     world: &world::World,
@@ -503,49 +355,14 @@ fn evaluate_goal(
     levels: &[Level],
     save: &mut SaveData,
 ) -> Option<bool> {
-    let outcome = camp
-        .evaluator
-        .evaluate(world, tick.min(u32::MAX as u64) as u32);
-    match outcome {
-        GoalOutcome::InProgress { progress } => {
-            camp.goal_text = progress;
-            None
-        }
-        GoalOutcome::Won => {
-            let level = levels.get(camp.index)?;
-            let ticks = tick;
-            // Quota spent = initial - remaining, per entry.
-            let spent: u32 = camp
-                .initial_quota
-                .iter()
-                .zip(camp.quota.iter())
-                .map(|(init, rem)| (*init as i32 - *rem).max(0) as u32)
-                .sum();
-            // Fixed-tick survival levels with a survival table rate the win
-            // by how much was preserved (skill), not by ticks — every such
-            // win settles at `until_tick`, so the tick rule alone would hand
-            // out 3★ for any win. KeepAlive rates the surviving protected
-            // count; Contain rates the preserved body held in the level's
-            // reservoir (the Dam's lake — geometry shared via `runs`).
-            let earned = match (&level.goal, &level.survival_stars) {
-                (GoalSpec::KeepAlive { protect, .. }, Some(ss)) => {
-                    award_survival_stars(count_element(world, protect), ss)
-                }
-                (GoalSpec::Contain { element, .. }, Some(ss)) => award_survival_stars(
-                    count_element_in_rect(
-                        world,
-                        (
-                            runs::DAM_LAKE_X,
-                            runs::DAM_LAKE_Y,
-                            runs::DAM_LAKE_W,
-                            runs::DAM_LAKE_H,
-                        ),
-                        element,
-                    ),
-                    ss,
-                ),
-                _ => award_stars(ticks, &level.stars, camp.total_quota, spent),
-            };
+    // The library evaluates the goal and awards stars (campaign::Campaign::
+    // evaluate); the shell only records the win in the save. (camp.index is
+    // always a valid level index — set by start_level — so the lookup cannot
+    // fail for a live campaign.)
+    let level = levels.get(camp.index)?;
+    match camp.evaluate(world, tick, level) {
+        GoalSettled::InProgress => None,
+        GoalSettled::Won { stars: earned } => {
             // Record: unlock the next level, keep best ticks + best stars.
             save.unlocked = save
                 .unlocked
@@ -555,18 +372,15 @@ fn evaluate_goal(
                 save.levels.push(LevelRecord::default());
             }
             let rec = &mut save.levels[camp.index];
-            if !rec.won || ticks < rec.best_ticks {
+            if !rec.won || tick < rec.best_ticks {
                 rec.won = true;
-                rec.best_ticks = ticks;
+                rec.best_ticks = tick;
             }
             rec.stars = rec.stars.max(earned);
             write_save(save);
             Some(true)
         }
-        GoalOutcome::Lost { reason } => {
-            camp.lose_reason = reason;
-            Some(false)
-        }
+        GoalSettled::Lost => Some(false),
     }
 }
 
@@ -654,7 +468,7 @@ pub fn main() {
     world.update_active_chunks(map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 
     // --- session state ---
-    let (levels, skipped_levels) = load_campaign();
+    let (levels, skipped_levels) = campaign::load_campaign();
     let mut save = load_save();
     let mut mode = Mode::Menu;
     let mut paused = false;
@@ -1070,32 +884,16 @@ pub fn main() {
                         if let Some(camp) = campaign.as_mut() {
                             let palette = &levels[camp.index].palette;
                             if input.mouse_left {
-                                // Paint costs quota; blocked at 0.
-                                if let Some(entry) = palette.get(selected) {
-                                    let budget = camp.quota[selected].max(0) as u32;
-                                    let painted = paint_circle(
-                                        &mut world,
-                                        wx,
-                                        wy,
-                                        entry.element.clone(),
-                                        radius,
-                                        Some(budget),
-                                    );
-                                    camp.quota[selected] -= painted as i32;
-                                }
+                                // Paint costs quota; blocked at 0. The campaign
+                                // mouse path lives in the library
+                                // (campaign::Campaign::paint) so headless
+                                // drivers run the exact code the mouse drives.
+                                camp.paint(&mut world, palette, selected, wx, wy, radius);
                             } else if input.mouse_right {
-                                // Erase refunds the painted quota: one unit per
-                                // erased palette element, capped at the initial
-                                // quota (so erasing terrain can never inflate a
-                                // quota past what the level granted). Non-palette
-                                // elements refund nothing.
-                                let erased = erase_circle(&mut world, wx, wy, radius);
-                                for t in erased {
-                                    if let Some(i) = palette.iter().position(|p| p.element == t) {
-                                        camp.quota[i] =
-                                            (camp.quota[i] + 1).min(camp.initial_quota[i] as i32);
-                                    }
-                                }
+                                // Erase refunds the painted quota (the campaign
+                                // mouse path lives in the library —
+                                // campaign::Campaign::erase).
+                                camp.erase(&mut world, palette, wx, wy, radius);
                             }
                         }
                     }
@@ -1543,62 +1341,6 @@ fn reset_sandbox(world: &mut world::World) {
     enter_sandbox(world, map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 }
 
-/// Paint a filled disc of `p_type` into Air cells around (`wx`, `wy`).
-///
-/// Scan order is deterministic (rows top-to-bottom, columns left-to-right).
-/// Spawns go through [`world::World::spawn_at`] so particle colours/lifetimes
-/// draw from the world's seeded spawn stream (replay determinism, §4.3).
-///
-/// `budget` caps how many cells may be painted (campaign quota); `None` means
-/// unlimited (sandbox). Returns the number of cells actually painted.
-fn paint_circle(
-    world: &mut world::World,
-    wx: i32,
-    wy: i32,
-    p_type: ParticalType,
-    radius: i32,
-    budget: Option<u32>,
-) -> u32 {
-    let mut painted = 0u32;
-    for yy in -radius..radius {
-        for xx in -radius..radius {
-            if xx * xx + yy * yy < radius * radius {
-                if let Some(b) = budget {
-                    if painted >= b {
-                        return painted;
-                    }
-                }
-                let tx = wx + xx;
-                let ty = wy + yy;
-                if world.is_available(tx, ty) {
-                    world.spawn_at(tx, ty, p_type.clone());
-                    painted += 1;
-                }
-            }
-        }
-    }
-    painted
-}
-
-/// Erase: set every non-Air cell in the disc around (`wx`, `wy`) back to Air.
-///
-/// Returns the erased element types in deterministic scan order — campaign
-/// levels refund quota per type (capped at initial); sandbox erases free.
-fn erase_circle(world: &mut world::World, wx: i32, wy: i32, radius: i32) -> Vec<ParticalType> {
-    let mut erased = Vec::new();
-    for yy in -radius..radius {
-        for xx in -radius..radius {
-            if xx * xx + yy * yy < radius * radius {
-                let tx = wx + xx;
-                let ty = wy + yy;
-                if let Some(p) = world.get_at(tx, ty) {
-                    if p.partical_type != ParticalType::Air {
-                        erased.push(p.partical_type.clone());
-                        world.spawn_at(tx, ty, ParticalType::Air);
-                    }
-                }
-            }
-        }
-    }
-    erased
-}
+// The painting primitives live in the library: powder::game::paint::{
+// paint_circle, erase_circle} — imported above; the sandbox and campaign
+// branches above call them directly.

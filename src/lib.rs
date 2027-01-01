@@ -23,8 +23,12 @@
 //!   the sandbox: hills, lakes, rock outcrops, caves, and wood trees, generated
 //!   per chunk or as a guaranteed starting region.
 //! * [`game`] — the game layer on top of the engine: [`game::goals`] (goal specs,
-//!   zones, the win/lose evaluator) and [`game::levels`] (the JSON level format,
-//!   RLE terrain, level loading/application).
+//!   zones, the win/lose evaluator), [`game::levels`] (the JSON level format,
+//!   RLE terrain, level loading/application), [`game::campaign`] (the campaign
+//!   rules — quotas, goal evaluation, stars — the mouse's code path),
+//!   [`game::paint`] (the painting primitives — quota-budgeted paint,
+//!   refunding erase, brush sizes), [`game::runs`] (the scripted winning runs)
+//!   and [`game::layout`] (the campaign world→screen layout contract).
 //!
 //! ## A tick
 //!
