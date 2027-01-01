@@ -173,16 +173,32 @@ pub fn first_rain() -> LevelFile {
 // which would make the level unwinnable. The columns here start at y 8 and the
 // fire sits at y 7 directly beneath each column base: still "at the base of the
 // column", but side-exposed so water poured on the floor beside the column can
-// reach it. Each threatened column gets a three-cell fire line across its base
-// (one fire per column can fail to catch — 2 %/tick spread — making the lose
-// condition probabilistic; a full base line makes it near-certain).
+// reach it.
+//
+// Round-4 rework (the margin pass): each threatened column's base line is now
+// TWO fires flanking a centre gap — (cx-1, 7) and (cx+1, 7), the centre cell
+// (cx, 7) left as Air. The old three-cell line put a live fire directly under
+// the column base with no water-reachable cell of its own: the snuff had to be
+// two-phase (ends first, then the emptied end cells), and during the player's
+// reaction window the centre fire's 2 %/tick ignition of the base made the win
+// a knife-edge — one column was sacrificed on click timing, landing wood
+// exactly on min_count (1★), and an earlier-clicking player could settle below
+// it (Lost). The gap fixes the idea, not the rule (§5 untouched): the gap cell
+// is itself a cardinal neighbour of BOTH flanking fires, so one water drop
+// snuffs a whole line, and because the sim checks water BEFORE it spreads, a
+// line snuffed on its first tick never ignites the column at all. The intended
+// play — water placed beside/below the fires in the opening pause — saves the
+// grove intact: wood stays on 375, clear room over min_count 300, and the
+// survival-star 3★ (≥ 365) is reachable with water alone. Doing nothing still
+// loses: the flanking fires ignite the column bases and burn both threatened
+// columns down (the playtest's no-water scenario).
 //
 // Clarity pass (chapter-1 rework): fixed-tick stars measured nothing — every
 // win settles at tick 1000 — so the win is rated by the wood still standing
 // at the win tick: `survival_stars` (one = min_count 300: every win earns at
 // least 1★; three = 365 of the 375 starting cells: a near-pristine snuff —
-// the scripted two-line snuff loses no wood at all). The firefight and the
-// puzzle are unchanged.
+// the scripted snuff loses no wood at all). The firefight and the puzzle are
+// unchanged.
 // ---------------------------------------------------------------------------
 
 pub const GROVE_COLUMNS: [i32; 5] = [60, 130, 200, 270, 340];
@@ -197,9 +213,13 @@ pub fn the_grove() -> LevelFile {
     for cx in GROVE_COLUMNS {
         g.fill_rect(cx - 1, 8, 3, 25, ParticalType::Wood);
     }
-    // Fire lines at the base of columns 2 and 4 (y 7, under the column bases).
+    // Fire lines at the base of columns 2 and 4 (y 7, under the column
+    // bases): two fires flanking the centre gap — the gap cell is a cardinal
+    // neighbour of both fires, so one water drop snuffs the whole line (and a
+    // line snuffed on its first tick never ignites the column; see the
+    // round-4 rework note above).
     for cx in GROVE_FIRE_COLUMNS {
-        for dx in -1..=1 {
+        for dx in [-1, 1] {
             g.set(cx + dx, 7, ParticalType::Fire);
         }
     }
@@ -256,6 +276,16 @@ pub fn the_grove() -> LevelFile {
 // generated objective. The tick stars stay — EraseAll is a speed goal, so
 // ticks rate it meaningfully (the scripted ignition burns all 330 cells by
 // tick 290, par 800). The five-fire coverage puzzle is unchanged.
+//
+// Round-4 rework (the spare-fire quota): the Fire quota is 8 — five for the
+// pyres plus three spares. A fire lives 100–300 ticks and ignites wood at
+// 2 %/tick, so a single fire expires before its stack catches ~3 % of the
+// time; with a quota of exactly 5 one expired fire ended the attempt with no
+// redo. The spares let the player relight a dead stack (each relight is an
+// independent ~97 % shot, so three spares make a failed attempt essentially
+// impossible), and the unspent spares also satisfy the 3★ slack rule (≥ 10 %
+// of the palette quota unspent — the canonical five-fire play leaves 3/8,
+// which a 5-quota could never afford: it spent all five).
 // ---------------------------------------------------------------------------
 
 /// Five pyre stack centres (x). Each stack is a solid wood block 11 wide ×
@@ -292,7 +322,10 @@ pub fn pyre() -> LevelFile {
             "Five pyres stand in the field. Light one fire on each and let every stack burn to ash."
                 .into(),
         ),
-        palette: vec![PaletteEntry::new("Fire", 5)],
+        // Five pyres + three spares: an expired fire (2 %/tick ignition vs a
+        // 100–300-tick lifetime, ~3 % per fire) is relightable instead of
+        // attempt-ending, and the unspent spares carry the 3★ slack rule.
+        palette: vec![PaletteEntry::new("Fire", 8)],
         par_ticks: 800,
         stars: Stars {
             one: 1000,

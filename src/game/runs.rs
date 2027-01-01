@@ -56,28 +56,41 @@ pub const FIRST_RAIN_OUTLET_H: i32 = 16;
 pub const FIRST_RAIN_MAX_TICKS: u32 = 600;
 
 // ---------------------------------------------------------------------------
-// L2 — The Grove: the two-line snuff (shared with the playtest script).
+// L2 — The Grove: the single-drop snuff (shared with the playtest script).
 //
 // Five wood columns (x 59–61, 129–131, 199–201, 269–271, 339–341, y 8–32)
 // stand on a sand floor (top y 6). Fires burn at the base of columns 2 and
-// 4: three-cell lines at y 7 under the column bases. Water poured beside a
-// fire snuffs it (the extinguish rule); water never paints onto a live fire
-// cell, so the snuff is two-phase — the outer ends first (tick 0), then the
-// emptied end cells become cardinal neighbours of the centre fires (ticks
-// 2–6). The goal (KeepAlive Wood ≥ min_count) settles at `until_tick`; the
-// star rule rates the win by the wood still standing (`survival_stars`).
+// 4: two-cell lines at y 7 flanking a centre gap under each column base —
+// (129, 7) + (131, 7) and (269, 7) + (271, 7). Water poured beside a fire
+// snuffs it (the extinguish rule); the gap cell is itself a cardinal
+// neighbour of BOTH flanking fires, so one water drop in the gap (or one per
+// side) snuffs a whole line — and because the sim checks the water before it
+// spreads, fires snuffed on their first tick never ignite the columns at all.
+//
+// Why the gap (the round-4 rework): the old three-cell lines put a live fire
+// directly under each column base with no water-reachable cell of its own —
+// the snuff had to be two-phase (ends first, then the emptied end cells), and
+// the centre fire's 2 %/tick ignition of the base during the player's
+// reaction window made the win a knife-edge: one column was sacrificed on
+// click timing, landing wood exactly on min_count. With the centre cell empty,
+// the intended play (water placed beside/below the fires in the opening
+// pause) snuffs every fire on its first tick — the grove is saved intact and
+// the win carries clear room over min_count. Doing nothing still loses: the
+// flanking fires ignite the column bases and burn both threatened columns
+// down (the playtest's no-water scenario).
+//
+// The goal (KeepAlive Wood ≥ min_count) settles at `until_tick`; the star
+// rule rates the win by the wood still standing (`survival_stars`).
 // ---------------------------------------------------------------------------
 
-/// Tick-0 snuff spots: one cell outside each fire line's ends (cardinal
-/// neighbours of the outer fire cells).
+/// Snuff spots: the cells beside each two-cell fire line — one cell outside
+/// each fire (cardinal neighbours of the fire cells). Water placed here on
+/// the level's opening pause snuffs the whole line on the fires' first tick.
 pub const GROVE_SNUFF_SPOTS: [(i32, i32); 4] = [(128, 7), (132, 7), (268, 7), (272, 7)];
-/// Inner snuff spots: the fire lines' own end cells — empty once the outer
-/// fires are snuffed, cardinal neighbours of the centre fires.
-pub const GROVE_INNER_SPOTS: [(i32, i32); 4] = [(129, 7), (131, 7), (269, 7), (271, 7)];
-/// Snuff ticks: the outer line at tick 0, the inner line at ticks 2, 4, 6
-/// (the playtest's proven cadence).
-pub const GROVE_OUTER_TICK: u32 = 0;
-pub const GROVE_INNER_TICKS: [u32; 3] = [2, 4, 6];
+/// The snuff tick: every line is snuffed at tick 0 — the fires are checked
+/// against adjacent water before they can spread, so a line snuffed on its
+/// first tick never ignites the column.
+pub const GROVE_SNUFF_TICK: u32 = 0;
 /// The middle capture moment: the water is on the board and both fire lines
 /// are snuffed — material placed, the threat out, the grove standing.
 pub const GROVE_MID_TICK: u32 = 10;
@@ -90,6 +103,14 @@ pub const GROVE_MID_TICK: u32 = 10;
 // spreads through dense wood in 2D, but a misplaced fire leaves its stack
 // standing and EraseAll fails. The goal settles when the last wood cell
 // burns; the star rule is tick-based (a speed goal).
+//
+// The Fire quota is 8 — five for the pyres plus three spares (the round-4
+// rework). A fire lives 100–300 ticks and ignites wood at 2 %/tick, so a
+// single fire expires before its stack catches ~3 % of the time; with a
+// quota of exactly 5 one expired fire ended the attempt with no redo. The
+// spares let the player relight a dead stack (each relight is an independent
+// ~97 % shot), and the unspent spares also satisfy the 3★ slack rule (≥ 10 %
+// of the palette quota unspent: the canonical five-fire play leaves 3/8).
 // ---------------------------------------------------------------------------
 
 /// Ignition points: the centre of each pyre stack — one fire per pyre.
@@ -594,13 +615,13 @@ pub fn first_rain_pour_run(
 }
 
 // ---------------------------------------------------------------------------
-// L2 — The Grove: the scripted two-line snuff
+// L2 — The Grove: the scripted single-drop snuff
 // ---------------------------------------------------------------------------
 
-/// Run the Grove winning script: snuff the outer fire cells at tick 0
-/// ([`GROVE_SNUFF_SPOTS`]), then the centre fires via the emptied end cells
-/// ([`GROVE_INNER_SPOTS`], [`GROVE_INNER_TICKS`]), until the water quota is
-/// spent. The goal (KeepAlive Wood ≥ min_count) must settle Won by
+/// Run the Grove winning script: snuff both fire lines at tick 0
+/// ([`GROVE_SNUFF_SPOTS`]) — water beside the fires is checked before they
+/// can spread, so the lines go out on their first tick without igniting the
+/// columns. The goal (KeepAlive Wood ≥ min_count) must settle Won by
 /// `until_tick`; the star rule rates the win by the wood still standing
 /// (`survival_stars`), reported here as the surviving count.
 ///
@@ -632,17 +653,10 @@ pub fn grove_waterfight_run(
     let mut lost: Option<String> = None;
     let mut traj: Vec<String> = Vec::new();
     for tick in 0..=until {
-        if poured < water_quota {
-            if tick == GROVE_OUTER_TICK {
-                for (sx, sy) in GROVE_SNUFF_SPOTS {
-                    world.spawn_at(sx, sy, ParticalType::Water);
-                    poured += 1;
-                }
-            } else if GROVE_INNER_TICKS.contains(&tick) {
-                for (sx, sy) in GROVE_INNER_SPOTS {
-                    world.spawn_at(sx, sy, ParticalType::Water);
-                    poured += 1;
-                }
+        if poured < water_quota && tick == GROVE_SNUFF_TICK {
+            for (sx, sy) in GROVE_SNUFF_SPOTS {
+                world.spawn_at(sx, sy, ParticalType::Water);
+                poured += 1;
             }
         }
         if tick == GROVE_MID_TICK && mid_tick.is_none() {
