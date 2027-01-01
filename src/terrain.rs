@@ -612,9 +612,7 @@ pub fn air_colour_at(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
 /// come out in a different order. Pure function of (band, seed).
 fn strata_shade(band: f64, seed: u64) -> usize {
     let b = band.floor() as i64;
-    let h = mix64(
-        seed ^ DOMAIN_STRATA_ORDER ^ (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
-    );
+    let h = mix64(seed ^ DOMAIN_STRATA_ORDER ^ (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     (h % ROCK_SHADES.len() as u64) as usize
 }
 
