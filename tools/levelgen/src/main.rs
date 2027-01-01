@@ -681,7 +681,7 @@ fn cmd_show(args: &[String]) -> i32 {
                 let cells = level::decode_rle(&level)
                     .unwrap_or_else(|e| fail(&format!("{}: terrain: {}", rel, e)));
                 let mut counts: Vec<String> = Vec::new();
-                for name in level::PHASE1_ELEMENTS {
+                for name in level::LEVEL_ELEMENTS {
                     let t = level::element_from_name(name).unwrap();
                     let n = cells.iter().filter(|c| **c == t).count();
                     if n > 0 {
@@ -756,6 +756,9 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
         ParticalType::Wood => 'T',
         ParticalType::Fire => '*',
         ParticalType::Smoke => '%',
+        ParticalType::Oil => 'o',
+        ParticalType::Gunpowder => 'g',
+        ParticalType::Lava => 'L',
         ParticalType::Air => ' ',
     };
 
@@ -765,7 +768,7 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
     for by in 0..rows {
         for bx in 0..cols {
             let mut best: Option<(usize, char)> = None;
-            for name in level::PHASE1_ELEMENTS {
+            for name in level::LEVEL_ELEMENTS {
                 if name == "Air" {
                     continue;
                 }
@@ -845,7 +848,7 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
         out.push('\n');
     }
     out.push_str(
-        "  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  (space) Air  [+---+] zone\n",
+        "  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  o Oil  g Gunpowder  L Lava  (space) Air  [+---+] zone\n",
     );
     out
 }

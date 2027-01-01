@@ -369,7 +369,7 @@ pub fn build_all() -> Vec<LevelFile> {
 pub fn summarize(level: &LevelFile) -> String {
     let cells = crate::level::decode_rle(level).expect("generated level decodes");
     let mut counts: Vec<String> = Vec::new();
-    for name in crate::level::PHASE1_ELEMENTS {
+    for name in crate::level::LEVEL_ELEMENTS {
         let t = crate::level::element_from_name(name).unwrap();
         let n = cells.iter().filter(|c| **c == t).count();
         if n > 0 {

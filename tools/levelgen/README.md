@@ -81,7 +81,7 @@ levelgen show --file levels/04-the-dam.json --ascii
                                                                                         +outlet--+
                                                                                         |        |
                                                                                         +--------+
-  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  (space) Air  [+---+] zone
+  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  o Oil  g Gunpowder  L Lava  (space) Air  [+---+] zone
 ```
 
 It only parses JSON and decodes RLE — no engine simulation — so it is the
