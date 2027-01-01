@@ -1,9 +1,14 @@
-# `levels/` — chapter 1 campaign levels
+# `levels/` — campaign levels (chapters 1–3)
 
 Data-driven level files for the powder campaign, generated and validated by
 `tools/levelgen/` (a separate cargo project with a path dependency on the
 engine). Levels are JSON; the engine loads them through
-`powder::game::levels::load_level` (game-plan §4.4).
+`powder::game::levels::load_level` (game-plan §4.4). The campaign is ordered
+by the engine's `load_campaign` (`src/main.rs`): files are sorted by
+`(chapter, filename)`, so the zero-padded numeric prefix is the play order and
+winning level *i* unlocks level *i+1* sequentially. Three chapters of four:
+
+**Chapter 1 — the four basics (Phase 1).**
 
 | File | Level | Goal | Teaches |
 |---|---|---|---|
@@ -12,8 +17,27 @@ engine). Levels are JSON; the engine loads them through
 | `03-pyre.json` | Pyre | `EraseAll` Wood | fire spreads to adjacent wood, plan ignition coverage |
 | `04-the-dam.json` | The Dam | `Contain` Water ∉ zone for 800 ticks | containment, gaps and height, water pressure finds gaps |
 
-All four fit one 500×250 viewport (no scrolling), chapter 1, seeded
-(101/202/303/404).
+**Chapter 2 — the Phase 2 combustibles (Oil, Gunpowder, Lava).**
+
+| File | Level | Goal | Teaches |
+|---|---|---|---|
+| `05-oil-run.json` | Oil Run | `ZoneFill` brazier ← 30 Oil | oil floats on water, snuff the fire gate to let it run, pour quota |
+| `06-powder-cache.json` | Powder Cache | `EraseAll` Gunpowder | gunpowder chain-detonates; one fuse clears every cache (demolish) |
+| `07-steam-and-stone.json` | Steam and Stone | `Transform` ≥ 30 Rock | lava meets water → rock; transmute the pool (transform verb) |
+| `08-the-oil-cache.json` | The Oil Cache | `KeepAlive` Oil ≥ 150 to tick 700 | defend the cache from a slow lava ooze with a rock berm |
+
+**Chapter 3 — the Phase 2 corrosives/living (Acid, Plant) + mixed verbs.**
+
+| File | Level | Goal | Teaches |
+|---|---|---|---|
+| `09-acid-bath.json` | Acid Bath | `ZoneFill` cistern ← 45 Water | acid dissolves the wood bulkhead; dissolve-then-flow (dissolve verb) |
+| `10-the-green-clog.json` | The Green Clog | `ZoneFill` cistern ← 40 Water | acid dissolves a plant clog; inert biomass under the §5 no-grow rule (mixed) |
+| `11-sprouts.json` | Sprouts | `GrowTo` ≥ 14 Plant | the §5 sparse growth interface: Water+Sand contact sprouts ~1 cell per seed |
+| `12-blast-the-ridge.json` | Blast the Ridge | `ZoneFill` cistern ← 50 Water | gunpowder blast blows through the ridge; demolish-then-flow (mixed) |
+
+All twelve fit one 500×250 viewport (no scrolling). Seeds are fixed per level
+for determinism: chapter 1 keeps 101/202/303/404; chapters 2–3 follow the level
+number (505, 606, 707, 808, 909, 1010, 1111, 1212).
 
 ---
 
@@ -68,9 +92,17 @@ names.
 | `KeepAlive` | `protect, min_count, until_tick` | protected count ≥ `min_count` at `until_tick` | count drops below `min_count` |
 | `EraseAll` | `element` | every cell of `element` gone | — |
 | `Contain` | `element, zone, until_tick` | `element` never enters `zone` for `until_tick` ticks | `element` enters `zone` |
+| `GrowTo` | `element, need` | world-wide `element` count ≥ `need` | — |
+| `Transform` | `target, need` | world-wide `target` count ≥ `need` | — |
 
-`zone` fields reference a `zones[].id`; `element`/`protect` fields use the
-Phase 1 element names.
+`zone` fields reference a `zones[].id`; `element`/`protect`/`target` fields use
+element names (Phase 1 `Air/Sand/Rock/Water/Wood/Fire/Smoke` plus the Phase 2
+`Oil/Gunpowder/Lava/Acid/Plant`). `GrowTo` and `Transform` count cells anywhere
+in the loaded world, so a level that uses them keeps `need` **above** the
+starting count of that element (L11 starts with 10 Plant seeds and asks for 14;
+L7 starts with no Rock and asks for 30) — otherwise the goal would be met with
+zero action. Neither element is placed in the palette, so the count can only
+rise by playing the level (cultivating / transmuting), not by painting the goal.
 
 ---
 
@@ -142,10 +174,11 @@ nothing is an error, not a silent no-op.
 ## Headless playtest
 
 ```sh
-./target/release/levelgen playtest              # all four levels
+./target/release/levelgen playtest              # all twelve levels
 ./target/release/levelgen playtest --level 3    # one level
 ./target/release/levelgen playtest --pyre-spec  # L3 spec-lattice baseline (see below)
 ./target/release/levelgen playtest --dam-sweep  # sweep L4 conduit-mouth heights (tuning aid)
+./target/release/levelgen playtest --oil-cache-diag  # sweep L8 lava-cascade geometry (tuning aid)
 ```
 
 Each level is loaded through the engine's own `powder::game::levels::load_level`
@@ -170,6 +203,34 @@ Properties checked (see `tools/levelgen/src/playtest.rs`):
   report the tick it completes (par 800).
 - **L4** no dam ⇒ water enters the protected zone within 800 ticks (losable);
   scripted dam wall (rock + wood at x 320) ⇒ water never enters (winnable).
+- **L5 Oil Run** snuff the fire blocking the run (water), then pour the oil
+  quota ⇒ it floats and runs into the brazier, `ZoneFill` ≥ 30 (winnable);
+  no action ⇒ the goal never settles (unwinnable).
+- **L6 Powder Cache** touch one cache's fuse ⇒ the five caches chain-detonate
+  and `EraseAll` Gunpowder completes (winnable, by tick 2); no action ⇒ the
+  powder sits inert (unwinnable — gunpowder needs fire or lava, never time).
+- **L7 Steam and Stone** pour water onto the lava pool ⇒ lava+water → rock,
+  `Transform` ≥ 30 Rock (winnable); no action ⇒ no rock is ever made
+  (unwinnable).
+- **L8 The Oil Cache** no defence ⇒ the slow lava ooze reaches the cache and
+  oil drops below 150 before t700 (losable); a scripted rock berm blocking the
+  cascade at step 10 ⇒ the cache holds to t700 (winnable).
+- **L9 Acid Bath** pour acid onto the wood bulkhead ⇒ it dissolves at the
+  waterline, the reservoir drains into the cistern, `ZoneFill` ≥ 45 (winnable);
+  no action ⇒ the bulkhead dams the pool, the cistern stays dry (unwinnable).
+- **L10 The Green Clog** pour acid onto the plant clog ⇒ it dissolves, the
+  reservoir drains, `ZoneFill` ≥ 40 (winnable); no action ⇒ the clog holds the
+  water back (unwinnable).
+- **L11 Sprouts** water the dry seeds ⇒ a seed touching Water+Sand sprouts into
+  the adjacent air, `GrowTo` ≥ 14 Plant (winnable); no action ⇒ dry seeds never
+  grow under the §5 rule (unwinnable).
+- **L12 Blast the Ridge** pack gunpowder against the ridge's dry base and fire
+  it ⇒ the blast cavity blows through the ridge, the reservoir drains into the
+  cistern, `ZoneFill` ≥ 50 (winnable); no action ⇒ the ridge holds (unwinnable).
+
+Every chapter 2–3 level also runs a generic `scenario_no_action` check: left
+untouched, the goal must never reach `Won` within its tick budget — so no level
+is winnable by doing nothing.
 
 Exit code 1 if any property fails.
 
@@ -190,14 +251,56 @@ Exit code 1 if any property fails.
 ## Star-tuning notes
 
 - `stars.three` is the three-star threshold and should sit **at or below
-  `par_ticks`** (validator warns otherwise). Chapter 1 sets three = par.
-- `one > two > three` strictly; the gaps are the skill curve (L1: 600/450/300
-  is generous — it is the first level; later chapters tighten).
+  `par_ticks`** (validator warns otherwise). **Every level sets three = par** —
+  the par time *is* the three-star bar.
+- `one > two > three` strictly; the gaps are the skill curve. Early/tutorial
+  levels get generous gaps (L1: 600/450/300); later chapters tighten toward par
+  (L9–L12: 1100/900/700 over a 700 par).
+- The engine's star rule (`award_stars`, `src/main.rs`) is **3★ = finish at or
+  below `stars.three` ticks AND leave ≥ 10 % of the total palette quota
+  unspent**; 2★/1★ come from the `two`/`one` tick thresholds alone, and every
+  win earns at least 1★. The slack clause rewards solving a level with material
+  to spare, not just fast ticks.
 - Quotas are the main difficulty dial: raise a quota to make a level
   forgiving, lower it to force planning. `par_ticks` mainly affects stars, not
   solvability (except `KeepAlive`/`Contain`, whose `until_tick` is the clock).
 - Any change to a level's numbers must be justified by a playtest run
   (numbers below) and recorded here.
+
+### Per-level star tuning (all thresholds vs. the scripted playtest win)
+
+`par` = `stars.three`; the playtest column is the tick the headless scenario
+wins (or loses, for the losable half of `KeepAlive`/`Contain` levels). Every
+winning scenario finishes **at or below par**, so the three-star tick bar is
+attainable; the quotas below it leave the 3★ slack (≥ 10 % unspent) reachable
+by efficient play.
+
+| Lvl | Level | par = 3★ | 2★ / 1★ | Playtest win | Palette (3★ needs ≤ 90 % spent) |
+|---|---|---|---|---|---|
+| L1 | First Rain | 300 | 450 / 600 | t66 | Water 60 + Sand 20 (pour peaks 49/60 in zone) |
+| L2 | The Grove | 1000 | 1100 / 1200 | t1000 (holds to the clock) | Water 25 (script spends 16) |
+| L3 | Pyre | 800 | 900 / 1000 | t290 | Fire 5 (all five used — coverage puzzle) |
+| L4 | The Dam | 800 | 900 / 1000 | t800 (holds to the clock) | Wood 40 + Rock 30 (plug uses ~25 rock) |
+| L5 | Oil Run | 400 | 600 / 800 | t158 | Oil 50 + Water 15 (50 oil poured) |
+| L6 | Powder Cache | 700 | 900 / 1100 | t2 (chain is instant) | Fire 5 (one fuse, whole cache) |
+| L7 | Steam and Stone | 500 | 700 / 900 | t116 | Lava 60 + Water 60 (44 rock made, need 30) |
+| L8 | The Oil Cache | 700 | 850 / 1000 | t700 (holds to the clock) | Rock 60 + Sand 20 (scripted berm: 12 rock) |
+| L9 | Acid Bath | 700 | 900 / 1100 | t322 | Acid 140 (script pours 91 → 35 % slack) |
+| L10 | The Green Clog | 700 | 900 / 1100 | t490 | Acid 100 (100 poured — see note) |
+| L11 | Sprouts | 500 | 700 / 900 | t112 | Water 24 (10 poured → 58 % slack) |
+| L12 | Blast the Ridge | 700 | 900 / 1100 | t470 | Gunpowder 30 + Fire 4 (charge + fuse) |
+
+Notes on the tighter spots:
+
+- **L3 Pyre** spends its whole Fire 5 quota by design (every pyre stack needs a
+  fire), so 3★ hinges on the tick bar alone — burn them all inside par 800
+  (script: t290). This is intentional: the coverage puzzle *is* the level.
+- **L10 The Green Clog**'s script pours its whole Acid 100 before the clog
+clears; a player who pours only until the outlet opens (as L9's script does)
+finishes with slack. The quota is deliberately generous so the dissolve lesson
+isn't gated on acid accounting.
+- **KeepAlive/Contain** levels (L2, L4, L8) win *at* their `until_tick`, which
+equals par — the clock is the challenge, and holding to it earns 3★ on ticks.
 
 ## Design notes — deviations from the original brief (all playtest-justified)
 
@@ -258,6 +361,72 @@ why:
   49/60 water in the outlet (need 40); the engine's `ZoneFill` wins at tick 66
   (par 300), settled by tick 229.
 
+## Design notes — chapters 2–3 (Phase 2 elements, all playtest-justified)
+
+Each Phase 2 element (`Oil`, `Gunpowder`, `Lava`, `Acid`, `Plant`) appears in at
+least two levels (enforced by the `every_new_element_appears_in_at_least_two_levels`
+unit test): Oil L5/L8, Gunpowder L6/L12, Lava L7/L8, Acid L9/L10, Plant L10/L11.
+L10 and L12 are the mixed-verb levels (dissolve+flow, demolish+flow).
+
+- **L8 The Oil Cache — the slow lava ooze is the standout §5 finding; the rule
+  was kept and the level designed around it.** Lava oozes sideways at only
+  ~0.2 cells/tick and random-walks, so a flat pool is far too slow to threaten
+  anything (measured: horizontal ooze never reached the cache). A geometry sweep
+  (`levelgen playtest --oil-cache-diag`) found the fix: a **staircase cascade**
+  (3-wide treads × 12 drop × 18 steps) gives the lava a fast *vertical* fall
+  path that reaches the basin at tick 460 and burns the cache to 0. Two subtleties
+  fell out of the sweep: the rock body of each step blocks uphill ooze on the
+  treads below it, but the **top step needs a left wall** or the pocket leaks
+  straight onto the open bedrock. Shipped geometry: a 294-cell oil cache, a
+  12-cell lava trickle at the top of the staircase, `KeepAlive` Oil ≥ 150 to
+  t700, and a Rock 60 + Sand 20 palette whose scripted defence is a rock wall
+  blocking the cascade at step 10 (x 62, y 116–127). No defence ⇒ Lost t584;
+  berm ⇒ Won t700.
+- **L9 Acid Bath — acid ooze makes `EraseAll` unreliable, so the goal is a fill
+  threshold.** Acid oozes sideways (~50 %/tick for surface cells) far more
+  readily than it dissolves (10 %/tick), so an "erase every wood cell" goal
+  always strands a cell or two in the dissolution channels the acid opens for
+  itself — measured across six configurations: isolated 6-tall crates stranded
+  their bottom 4 rows, 420 acid still stranded 1 corner cell of an isolated
+  crate, and even one *contiguous* raft stranded 1 interior cell. A `ZoneFill`
+  threshold is what acid physics can actually guarantee: a partial dissolution
+  still opens a path. The level was rebuilt around that: acid dissolves a 4-wide
+  **wood bulkhead** damming a reservoir, and the reservoir drains into a cistern
+  (≥ 45 water). The script pours only until the outlet opens (91 of 140 acid),
+  which also demonstrates the 3★ slack rule.
+- **L10 The Green Clog — the clog never grows, by design (§5 no-grow rule).**
+  A plant seed only grows into adjacent Air while touching **both** Water and
+  Sand. The clog stands on bedrock (rock, not sand) and touches water but never
+  sand, so under the corrected §5 rule it is inert biomass — the level stays a
+  pure dissolve-then-flow puzzle with no surprise growth. Acid dissolves the
+  clog, the reservoir drains into the cistern (≥ 40 water).
+- **L11 Sprouts — sparse, interface-local growth (§5 rule) shapes the whole
+  level.** Each seed sprouts roughly one cell into adjacent Air while it touches
+  Water+Sand, and a grown cell no longer touches them — so lush spreading is
+  *not* assumed. Ten dry plant seeds rest on a contained sand bed (touching sand,
+  never water, so they never grow on their own) and the player brings the water.
+  The goal element is deliberately **not** in the palette: `GrowTo` counts
+  world-wide Plant, so a Plant chip would let the player paint the goal instead
+  of cultivating it. Water 24 quota; the script grows 10 → 14 with 10 water.
+- **L7 Steam and Stone — widened basin after a shielding failure.** A single-
+  point pour let the first rock pile shield the pour point (measured: 22/30 rock,
+  FAIL). Fixed by widening the basin (sand walls x 220 / x 280) and spreading the
+  pour across the basin mouth; now 44 rock at t116 (need 30). `Transform` counts
+  world rock and the level starts with none (sand floor), so "create 30 rock"
+  is purely the lava+water → rock transmute.
+- **L6 Powder Cache — gunpowder is inert until fired, then chains.** One fuse
+  chain-detonates all five caches (the blast fuses powder within radius 6 and
+  clears a cavity), so `EraseAll` Gunpowder completes by tick 2. No action never
+  wins — gunpowder needs fire or lava contact, never time.
+- **L5 Oil Run — oil floats and runs; snuff the gate.** Oil floats on water and
+  runs downhill into the brazier; a fire gate blocks the run until snuffed with
+  water. ZoneFill Oil ≥ 30.
+- **L12 Blast the Ridge — the charge goes on the dry side.** Painting only fills
+  Air cells, and the reservoir's wet face is underwater, so the gunpowder charge
+  is packed against the ridge's **dry** base and fired; the blast cavity (radius
+  4) blows through the four-cell ridge and the reservoir drains through the low
+  gap into the cistern (≥ 50 water). Demolish mixed with flow.
+
 ## Playtest results (latest run)
 
 From `levelgen playtest` (release build, engine A1–A3, seeded worlds —
@@ -273,3 +442,19 @@ Update this table whenever a level's numbers change.
 | L3 | spec-lattice baseline | report-only | 1592/2201 wood stranded after 6000 ticks — justifies the retune |
 | L4 | no-dam (losable) | **PASS** | Lost tick 712 — conduit overflow reached the zone (800 limit) |
 | L4 | scripted mouth plug (winnable) | **PASS** | Won tick 800 — water never entered the zone |
+| L5 | snuff-then-pour (winnable) | **PASS** | oil ZoneFill won tick 158 (par 400); peak 44/30 in brazier; 50 oil poured |
+| L5 | no-action (unwinnable) | **PASS** | goal unsettled within 600 ticks |
+| L6 | ignite-5-caches (winnable) | **PASS** | all 270 gunpowder chain-detonated by tick 2 (par 700) |
+| L6 | no-action (unwinnable) | **PASS** | goal unsettled within 600 ticks |
+| L7 | pour-water-then-lava (winnable) | **PASS** | rock Transform won tick 116 (par 500); 44 rock made, need 30 |
+| L7 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
+| L8 | no-defense (losable) | **PASS** | Lost tick 584 — oil 294 → 147 < 150 (lava reached the cache) |
+| L8 | scripted berm (winnable) | **PASS** | Won tick 700 — oil 294 → 294 (berm held the cascade) |
+| L9 | acid-on-bulkhead (winnable) | **PASS** | cistern ZoneFill won tick 322 (par 700); peak 62/45; 91 of 140 acid (3★ slack ok) |
+| L9 | no-action (unwinnable) | **PASS** | goal unsettled within 1000 ticks |
+| L10 | acid-on-clog (winnable) | **PASS** | cistern ZoneFill won tick 490 (par 700); peak 55/40; 100 acid poured |
+| L10 | no-action (unwinnable) | **PASS** | goal unsettled within 700 ticks |
+| L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 112 (par 500); 14 plant cells, need 14; 10 water poured |
+| L11 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
+| L12 | charge-and-blast (winnable) | **PASS** | cistern ZoneFill won tick 470 (par 700); peak 61/50 |
+| L12 | no-action (unwinnable) | **PASS** | goal unsettled within 700 ticks |
