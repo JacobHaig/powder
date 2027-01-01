@@ -478,6 +478,539 @@ fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
 }
 
 // ---------------------------------------------------------------------------
+// Chapter 2 scenarios (L5–L8) and chapter 3 scenarios (L9–L12).
+//
+// Each winnable scenario drives a scripted play through `World::spawn_at`
+// (the same paint stream the game uses) and judges the engine's own
+// `GoalEvaluator`. Each "no-action" scenario runs the level untouched and
+// asserts the goal does NOT win — winning requires player action.
+// ---------------------------------------------------------------------------
+
+/// Run a level untouched for `max_ticks`; the goal must not reach `Won`
+/// (a level that wins by doing nothing is broken). A `Lost` outcome or an
+/// unsettled goal both pass this check.
+fn scenario_no_action(level: &Level, max_ticks: u32) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    for tick in 0..=max_ticks {
+        update(&mut world);
+        match ev.evaluate(&world, tick) {
+            GoalOutcome::Won => {
+                return Outcome {
+                    status: Status::Fail,
+                    details: format!(
+                        "no action: Won at tick {} — the level is winnable by doing nothing",
+                        tick
+                    ),
+                }
+            }
+            GoalOutcome::Lost { reason } => {
+                return Outcome {
+                    status: Status::Pass,
+                    details: format!(
+                        "no action: Lost at tick {} — {} (not winnable by idling)",
+                        tick, reason
+                    ),
+                }
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+    }
+    Outcome {
+        status: Status::Pass,
+        details: format!(
+            "no action: goal unsettled within {} ticks (not winnable by doing nothing)",
+            max_ticks
+        ),
+    }
+}
+
+/// L5 Oil Run — winnable: snuff the shaft fire with water, then pour the oil
+/// quota down the pour shaft into the brazier. Also reports the hazard: oil
+/// poured past a burning fire ignites (checked in the no-fire variant below).
+fn scenario_oil_run(level: &Level, snuff: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Oil)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let mut poured = 0u64;
+    let mut won_at: Option<u32> = None;
+    let mut peak = 0usize;
+    for tick in 0..=600u32 {
+        // Tick 0: snuff the shaft fire (water beside it — the extinguish rule
+        // checks adjacency on the fire's own tick).
+        if snuff && tick == 0 {
+            world.spawn_at(105, 100, ParticalType::Water);
+            world.spawn_at(107, 100, ParticalType::Water);
+        }
+        // Pour oil down the shaft mouth once the fire is out (or from tick 5).
+        if tick >= 5 && poured < quota {
+            world.spawn_at(106, 135, ParticalType::Oil);
+            poured += 1;
+        }
+        update(&mut world);
+        let z = count_in_rect(&world, 90, 4, 130, 14, &ParticalType::Oil);
+        peak = peak.max(z);
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() && tick > won_at.unwrap() + 30 {
+            break;
+        }
+    }
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "snuff={} : oil ZoneFill won at tick {} (par {}); peak {} in brazier; {} oil poured",
+                snuff, t, level.par_ticks, peak, poured
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("oil ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "brazier never reached {} oil (peak {}; {} poured; snuff={})",
+                need, peak, poured, snuff
+            ),
+        },
+    }
+}
+
+/// L7 Steam and Stone — winnable: pour the water quota into the dry basin,
+/// then the lava quota into it; each lava-water contact cools to rock. The
+/// Transform goal wins at ≥ `need` rock cells.
+fn scenario_steam_and_stone(level: &Level, pour: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::Transform { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let water_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Water)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let lava_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Lava)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let mut won_at: Option<u32> = None;
+    for tick in 0..=800u32 {
+        if pour {
+            // Water first (ticks 0–59), then lava (ticks 60+). Both are spread
+            // across the basin mouth (x 222–278, one cell per tick rotating):
+            // a single-point pour lets the first rock pile up and shield the
+            // pour point from the water, wasting lava (measured: 22/45 rock).
+            let px = 222 + (tick as usize) % 57;
+            if (tick as u64) < water_quota {
+                world.spawn_at(px as i32, 35, ParticalType::Water);
+            } else if (tick as u64) < water_quota + lava_quota {
+                world.spawn_at(px as i32, 35, ParticalType::Lava);
+            }
+        }
+        update(&mut world);
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() && tick > won_at.unwrap() + 30 {
+            break;
+        }
+    }
+    let rock = count_type(&world, &ParticalType::Rock);
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "pour={} : rock Transform won at tick {} (par {}); {} rock cells (need {})",
+                pour, t, level.par_ticks, rock, need
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("rock Transform won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "rock never reached {} (have {}; pour={})",
+                need, rock, pour
+            ),
+        },
+    }
+}
+
+/// L8 The Oil Cache — no-defense must be losable (lava reaches the cache and
+/// burns the oil below `min_count`); a scripted rock berm in front of the
+/// cache must hold the flow and win at `until_tick`.
+fn scenario_oil_cache(level: &Level, defend: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let until = match &level.goal {
+        powder::game::goals::GoalSpec::KeepAlive { until_tick, .. } => *until_tick as u32,
+        _ => unreachable!(),
+    };
+    let oil_start = count_type(&world, &ParticalType::Oil);
+    let mut traj: Vec<String> = Vec::new();
+    let mut reached_cache: Option<u32> = None;
+    for tick in 0..=until {
+        if defend && tick == 20 {
+            // Block the cascade partway down: a 12-tall rock wall across the
+            // right edge of step 10 (tread y 115, x 60–62). The step above's rock
+            // body blocks lava oozing back uphill, so the flow pools on the tread
+            // behind the wall and never reaches the foot. (12 rock of the 60
+            // quota.)
+            for y in 116..=127 {
+                world.spawn_at(62, y, ParticalType::Rock);
+            }
+        }
+        update(&mut world);
+        if tick % 100 == 0 {
+            traj.push(format!(
+                "t{}:oil={} lava={}",
+                tick,
+                count_type(&world, &ParticalType::Oil),
+                count_type(&world, &ParticalType::Lava)
+            ));
+        }
+        // Detect lava reaching the cache basin interior (x 80–177, y 4–11).
+        if reached_cache.is_none()
+            && count_in_rect(&world, 80, 4, 98, 8, &ParticalType::Lava) > 0
+        {
+            reached_cache = Some(tick);
+        }
+        match ev.evaluate(&world, tick) {
+            GoalOutcome::Lost { reason } => {
+                if defend {
+                    return Outcome {
+                        status: Status::Fail,
+                        details: format!(
+                            "scripted berm leaked: Lost at tick {} — {} (geometry/quota needs 
+                             tuning) [{}]",
+                            tick, reason, traj.join(" ")
+                        ),
+                    };
+                }
+                return Outcome {
+                    status: Status::Pass,
+                    details: format!(
+                        "no defense: Lost at tick {} — {} (lava reached the cache ⇒ losable; 
+                         first lava in the basin tick {:?}) [{}]",
+                        tick, reason, reached_cache, traj.join(" ")
+                    ),
+                };
+            }
+            GoalOutcome::Won => {
+                if defend {
+                    return Outcome {
+                        status: Status::Pass,
+                        details: format!(
+                            "scripted berm held: Won at tick {} with oil {} → {} ⇒ winnable 
+                             [{}]",
+                            tick, oil_start, count_type(&world, &ParticalType::Oil), traj.join(" ")
+                        ),
+                    };
+                }
+                return Outcome {
+                    status: Status::Fail,
+                    details: format!(
+                        "no defense: Won at tick {} — lava never burned the oil below the 
+                         threshold within {} ticks; level is not losable",
+                        tick, until
+                    ),
+                };
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+    }
+    Outcome {
+        status: Status::Fail,
+        details: "goal never settled within the tick budget".into(),
+    }
+}
+
+/// L9 Acid Bath — winnable: pour acid onto the wood bulkhead; as the bulkhead
+/// dissolves below the waterline the reservoir drains toward the cistern.
+/// ZoneFill Water wins at ≥ `need` (a threshold, not a full erase — see the
+/// level doc for why acid physics can't guarantee EraseAll).
+fn scenario_acid_bath(level: &Level, pour: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let acid_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Acid)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let mut poured = 0u64;
+    let mut won_at: Option<u32> = None;
+    let mut peak = 0usize;
+    // Stop pouring once water reaches the cistern: that is what a player does
+    // (pour until the path opens, then let the reservoir drain). It also keeps
+    // `poured` at the true acid need, so the 3★ slack rule (spent ≤ 90 % of
+    // quota) can be checked against real play instead of a quota-exhausting
+    // flood.
+    let mut path_open = false;
+    for tick in 0..=1000u32 {
+        if pour && !path_open && poured < acid_quota {
+            // Rotate acid across the bulkhead width (x 211–214, top y 22): one
+            // cell per tick above the bulkhead, so all four columns dissolve down
+            // to the waterline (y 16) and open a path for the reservoir.
+            let cx = 211 + (tick as usize) % 4;
+            world.spawn_at(cx as i32, 24, ParticalType::Acid);
+            poured += 1;
+        }
+        update(&mut world);
+        let z = count_in_rect(&world, 230, 4, 160, 18, &ParticalType::Water);
+        peak = peak.max(z);
+        // Water just past the bulkhead (the channel, x 215–229) means the
+        // breakthrough happened — a player stops pouring there, not after the
+        // water has travelled the whole way to the cistern.
+        let channel = count_in_rect(&world, 215, 4, 15, 18, &ParticalType::Water);
+        if z > 0 || channel > 0 {
+            path_open = true;
+        }
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() && tick > won_at.unwrap() + 30 {
+            break;
+        }
+    }
+    let slack_ok = acid_quota.saturating_sub(poured) * 10 >= acid_quota;
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "pour={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern; \
+                 {} acid poured of {} (3★ slack {})",
+                pour, t, level.par_ticks, peak, poured, acid_quota,
+                if slack_ok { "ok" } else { "MISS" }
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "cistern never reached {} water (peak {}; {} acid poured; pour={})",
+                need, peak, poured, pour
+            ),
+        },
+    }
+}
+
+/// L10 The Green Clog — winnable: pour acid onto the plant clog top; as the
+/// clog dissolves below the waterline the reservoir drains into the cistern.
+/// ZoneFill Water wins at ≥ `need`.
+fn scenario_green_clog(level: &Level, pour: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let acid_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Acid)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let mut poured = 0u64;
+    let mut won_at: Option<u32> = None;
+    let mut peak = 0usize;
+    for tick in 0..=1000u32 {
+        if pour && poured < acid_quota {
+            // Rotate acid across the clog width (x 245–252, top y 16): pour
+            // one cell per tick above the clog.
+            let cx = 245 + (tick as usize) % 8;
+            world.spawn_at(cx as i32, 18, ParticalType::Acid);
+            poured += 1;
+        }
+        update(&mut world);
+        let z = count_in_rect(&world, 280, 4, 120, 16, &ParticalType::Water);
+        peak = peak.max(z);
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() && tick > won_at.unwrap() + 30 {
+            break;
+        }
+    }
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "pour={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern; {} 
+                 acid poured",
+                pour, t, level.par_ticks, peak, poured
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "cistern never reached {} water (peak {}; {} acid poured; pour={})",
+                need, peak, poured, pour
+            ),
+        },
+    }
+}
+
+/// L11 Sprouts — winnable: water each dry seed (a cell above it); a seed
+/// touching Water+Sand sprouts into the air. GrowTo Plant wins at ≥ `need`.
+fn scenario_sprouts(level: &Level, water: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::GrowTo { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let water_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Water)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let mut poured = 0u64;
+    let mut won_at: Option<u32> = None;
+    for tick in 0..=800u32 {
+        if water && poured < water_quota {
+            // Water each seed in turn (one cell above it), one per 3 ticks.
+            if tick % 3 == 0 {
+                let idx = (tick / 3) as usize;
+                if idx < levels::SPROUT_SEED_X.len() {
+                    world.spawn_at(levels::SPROUT_SEED_X[idx], 16, ParticalType::Water);
+                    poured += 1;
+                }
+            }
+        }
+        update(&mut world);
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() {
+            break;
+        }
+    }
+    let plant = count_type(&world, &ParticalType::Plant);
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "water={} : plant GrowTo won at tick {} (par {}); {} plant cells (need {}); {} 
+                 water poured",
+                water, t, level.par_ticks, plant, need, poured
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("plant GrowTo won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "plant never reached {} (have {}; {} water poured; water={})",
+                need, plant, poured, water
+            ),
+        },
+    }
+}
+
+/// L12 Blast the Ridge — winnable: pack a gunpowder charge against the ridge's
+/// dry base and fire it; the blast cavity blows through the four-cell ridge and
+/// the reservoir drains into the cistern. ZoneFill Water wins at ≥ `need`.
+fn scenario_blast_ridge(level: &Level, blast: bool) -> Outcome {
+    let mut world = build_world(level);
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let need = match &level.goal {
+        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
+        _ => unreachable!(),
+    };
+    let mut won_at: Option<u32> = None;
+    let mut peak = 0usize;
+    for tick in 0..=1000u32 {
+        if blast && tick == 10 {
+            // Pack the charge on the dry side of the ridge (x 249–253, y 4–7 —
+            // air cells the paint stream can fill), then fire it at tick 15.
+            for y in 4..=7 {
+                for x in 249..=253 {
+                    world.spawn_at(x, y, ParticalType::Gunpowder);
+                }
+            }
+        }
+        if blast && tick == 15 {
+            world.spawn_at(254, 6, ParticalType::Fire);
+        }
+        update(&mut world);
+        let z = count_in_rect(&world, 270, 4, 150, 16, &ParticalType::Water);
+        peak = peak.max(z);
+        if won_at.is_none() {
+            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
+                won_at = Some(tick);
+            }
+        }
+        if won_at.is_some() && tick > won_at.unwrap() + 30 {
+            break;
+        }
+    }
+    match won_at {
+        Some(t) if t <= level.par_ticks => Outcome {
+            status: Status::Pass,
+            details: format!(
+                "blast={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern",
+                blast, t, level.par_ticks, peak
+            ),
+        },
+        Some(t) => Outcome {
+            status: Status::Fail,
+            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+        },
+        None => Outcome {
+            status: Status::Fail,
+            details: format!(
+                "cistern never reached {} water (peak {}; blast={})",
+                need, peak, blast
+            ),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -512,6 +1045,10 @@ pub fn run(args: &[String]) -> i32 {
             }
             "--dam-sweep" => {
                 debug_dam_sweep();
+                return 0;
+            }
+            "--oil-cache-diag" => {
+                debug_oil_cache();
                 return 0;
             }
             other => {
@@ -625,6 +1162,107 @@ pub fn run(args: &[String]) -> i32 {
                     scenario_dam(&level, true),
                 ),
             ],
+            5 => vec![
+                (
+                    "snuff-then-pour (must be winnable)",
+                    scenario_oil_run(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 600),
+                ),
+            ],
+            6 => {
+                // L6 Powder Cache: the winnable run is the erase scenario (one
+                // fire above each cache); the no-action run must not win.
+                let mut world = build_world(&level);
+                let (details, burn_tick) =
+                    erase_scenario(&mut world, &level, &levels::POWDER_CACHE_FIRE_POINTS, 1000);
+                let win = match burn_tick {
+                    Some(t) if t <= level.par_ticks => Outcome {
+                        status: Status::Pass,
+                        details: format!(
+                            "all gunpowder chain-detonated by tick {} (par {}) — {}",
+                            t, level.par_ticks, details
+                        ),
+                    },
+                    Some(t) => Outcome {
+                        status: Status::Fail,
+                        details: format!(
+                            "gunpowder erased at tick {} but par is {} — {}",
+                            t, level.par_ticks, details
+                        ),
+                    },
+                    None => Outcome {
+                        status: Status::Fail,
+                        details: format!("gunpowder not erased within 1000 ticks — {}", details),
+                    },
+                };
+                vec![
+                    ("ignite-5-caches (must be winnable)", win),
+                    (
+                        "no-action (must not be winnable)",
+                        scenario_no_action(&level, 600),
+                    ),
+                ]
+            }
+            7 => vec![
+                (
+                    "pour-water-then-lava (must be winnable)",
+                    scenario_steam_and_stone(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 500),
+                ),
+            ],
+            8 => vec![
+                ("no-defense (must be losable)", scenario_oil_cache(&level, false)),
+                (
+                    "scripted-berm (must be winnable)",
+                    scenario_oil_cache(&level, true),
+                ),
+            ],
+            9 => vec![
+                (
+                    "acid-on-bulkhead (must be winnable)",
+                    scenario_acid_bath(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 1000),
+                ),
+            ],
+            10 => vec![
+                (
+                    "acid-on-clog (must be winnable)",
+                    scenario_green_clog(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 700),
+                ),
+            ],
+            11 => vec![
+                (
+                    "water-seeds (must be winnable)",
+                    scenario_sprouts(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 500),
+                ),
+            ],
+            12 => vec![
+                (
+                    "charge-and-blast (must be winnable)",
+                    scenario_blast_ridge(&level, true),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 700),
+                ),
+            ],
             _ => {
                 println!("  (no playtest script for level {} — skipped)", idx);
                 continue;
@@ -712,6 +1350,168 @@ fn debug_water_floor() {
         });
         println!("t{}: water (x,y,vx,vy) {:?}", tick, ws);
     }
+}
+
+/// L8 tuning diagnostic: run the shipped oil-cache terrain with no defense and
+/// report the lava's bounding box + the oil count over time, so the flow's
+/// speed and reach can be read directly (the staircase arrival tick is the
+/// tuning knob: it must reach the cache inside `until_tick` but leave a
+/// reaction window).
+fn debug_oil_cache() {
+    // First: a geometry sweep. Lava oozes sideways at ~0.2 cells/tick and
+    // random-walks, but *falls* fast and reliably — so the flow path's step
+    // width is the speed knob (narrow treads => quick falls). Try a range of
+    // step widths/drops and report the first tick the leading lava reaches the
+    // basin approach (x >= basin_x0 - 10) plus the oil count at tick 600.
+    println!("== L8 staircase sweep (no lips; arrival = lava reaching basin) ==");
+    for (width, drop, steps) in [(3, 12, 18), (4, 12, 16), (3, 10, 20), (4, 10, 20), (5, 12, 16)] {
+        println!("  step {}w x {}drop x {} steps: {}", width, drop, steps, stair_sweep(width, drop, steps));
+    }
+    println!();
+
+    let root = crate::find_repo_root();
+    let path = root.join("levels").join("08-the-oil-cache.json");
+    let level = powder::game::levels::load_level(&path).expect("load");
+    let mut world = build_world(&level);
+    println!("== L8 oil-cache flow diagnostic (shipped terrain, no defense) ==");
+    for tick in 0..=600u32 {
+        update(&mut world);
+        if tick % 50 == 0 {
+            let (mut min_x, mut max_x, mut min_y, mut max_y) =
+                (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            let mut lava = 0usize;
+            world.for_each_cell_in_rect(0, 0, 500, 250, |x, y, p| {
+                if p.partical_type == ParticalType::Lava {
+                    lava += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            });
+            println!(
+                "t{}: lava={} bbox x[{}..{}] y[{}..{}] oil={}",
+                tick,
+                lava,
+                if lava == 0 { -1 } else { min_x },
+                max_x,
+                if lava == 0 { -1 } else { min_y },
+                max_y,
+                count_type(&world, &ParticalType::Oil)
+            );
+        }
+    }
+}
+
+/// Build a parameterised lava-staircase world (narrow treads + lips, a finite
+/// pocket on the top step, and an oil basin at the foot) and report when the
+/// leading lava first reaches the basin approach, plus the oil count at tick
+/// 600. Used by `--oil-cache-diag` to pick the shipped step geometry.
+fn stair_sweep(width: i32, drop: i32, steps: i32) -> String {
+    use powder::game::levels::{Level, Terrain};
+    use powder::game::goals::{GoalSpec, StarThresholds};
+    let x0 = 30;
+    let y_top = 235;
+    let mut g = levels::Grid::new(500, 250);
+    g.fill_rect(0, 0, 500, 4, ParticalType::Rock); // bedrock
+    for i in 0..steps {
+        let sx = x0 + i * width;
+        let top = y_top - i * drop;
+        if top < 4 {
+            break;
+        }
+        // The step ABOVE's rock body (fill y 4..its tread) sits directly
+        // uphill-left of each lower tread and blocks lava oozing backwards, so
+        // only the TOP step (no step above it) needs a left wall — otherwise the
+        // pocket leaks off the top step's left edge onto the open bedrock.
+        g.fill_rect(sx, 4, width, top - 3, ParticalType::Rock);
+        if i == 0 {
+            for y in top + 1..top + 11 {
+                g.set(sx, y, ParticalType::Rock); // top-step left wall (10 tall)
+            }
+        }
+    }
+    let _ = y_top - (steps - 1) * drop;
+    let foot_x = x0 + (steps - 1) * width + width; // right edge of the last step
+    // Oil basin at the foot (carved after the staircase): interior
+    // [foot_x-5, foot_x+95], oil y 4-6.
+    let bx0 = foot_x - 5;
+    let bx1 = foot_x + 95;
+    for y in 4..=12 {
+        g.set(bx0, y, ParticalType::Rock);
+        g.set(bx1, y, ParticalType::Rock);
+    }
+    g.fill_rect(bx0 + 1, 4, bx1 - bx0 - 1, 3, ParticalType::Oil);
+    g.fill_rect(bx0 + 1, 7, bx1 - bx0 - 1, 5, ParticalType::Air);
+    // Lava pocket on the top step.
+    g.fill_rect(x0 + 1, y_top + 1, width - 2, 6, ParticalType::Lava);
+
+    let runs: Vec<(ParticalType, u32)> = g
+        .rle()
+        .into_iter()
+        .map(|(name, count)| (crate::level::element_from_name(&name).unwrap(), count as u32))
+        .collect();
+    let level = Level {
+        name: "stair sweep".into(),
+        chapter: 2,
+        size: (500, 250),
+        seed: 808,
+        terrain: Terrain::Rle(runs),
+        zones: vec![],
+        goal: GoalSpec::KeepAlive {
+            protect: ParticalType::Oil,
+            min_count: 120,
+            until_tick: 600,
+        },
+        palette: vec![],
+        par_ticks: 600,
+        stars: StarThresholds {
+            one: 900,
+            two: 750,
+            three: 600,
+        },
+    };
+    let mut world = build_world(&level);
+    // Arrival = leading lava entering the basin column (x >= bx0, any y).
+    let mut arrival: Option<u32> = None;
+    for tick in 0..=900u32 {
+        update(&mut world);
+        if arrival.is_none() {
+            let mut n = 0usize;
+            world.for_each_cell_in_rect(bx0, 4, bx1 - bx0 + 1, 30, |_, _, p| {
+                if p.partical_type == ParticalType::Lava {
+                    n += 1;
+                }
+            });
+            if n > 0 {
+                arrival = Some(tick);
+            }
+        }
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) =
+        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    let mut lava = 0usize;
+    world.for_each_cell_in_rect(0, 0, 500, 250, |x, y, p| {
+        if p.partical_type == ParticalType::Lava {
+            lava += 1;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    });
+    format!(
+        "arrival {:?}; oil@900={}; lava@900={} bbox x[{}..{}] y[{}..{}] (basin x{}..{})",
+        arrival,
+        count_type(&world, &ParticalType::Oil),
+        lava,
+        if lava == 0 { -1 } else { min_x },
+        max_x,
+        if lava == 0 { -1 } else { min_y },
+        max_y,
+        bx0,
+        bx1
+    )
 }
 
 /// L4 tuning sweep: rebuild the dam terrain in memory for a range of breach

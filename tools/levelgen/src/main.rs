@@ -29,11 +29,22 @@ use std::time::Instant;
 
 use level::{validate, LevelFile};
 
-const LEVEL_FILENAMES: [&str; 4] = [
+const LEVEL_FILENAMES: [&str; 12] = [
+    // Chapter 1 — fundamentals (flow, extinguish, erase, contain).
     "01-first-rain.json",
     "02-the-grove.json",
     "03-pyre.json",
     "04-the-dam.json",
+    // Chapter 2 — heat & powder (Oil, Gunpowder, Lava).
+    "05-oil-run.json",
+    "06-powder-cache.json",
+    "07-steam-and-stone.json",
+    "08-the-oil-cache.json",
+    // Chapter 3 — corrosion & life (Acid, Plant).
+    "09-acid-bath.json",
+    "10-the-green-clog.json",
+    "11-sprouts.json",
+    "12-blast-the-ridge.json",
 ];
 
 fn main() {
@@ -737,6 +748,12 @@ fn describe_goal(goal: &level::Goal) -> String {
             "Contain — no {} in zone '{}' for {} ticks",
             element, zone, until_tick
         ),
+        level::Goal::GrowTo { element, need } => {
+            format!("GrowTo — at least {} {} cells grown", need, element)
+        }
+        level::Goal::Transform { target, need } => {
+            format!("Transform — at least {} {} cells created", need, target)
+        }
     }
 }
 

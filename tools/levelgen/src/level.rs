@@ -66,6 +66,8 @@ pub struct Zone {
 }
 
 /// Externally tagged goal variants: `{"ZoneFill": {"zone": …, …}}`.
+/// Mirrors the engine's [`powder::game::goals::GoalSpec`] one-for-one —
+/// Phase 2 added `GrowTo` (cultivate) and `Transform` (transmute).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Goal {
     ZoneFill {
@@ -85,6 +87,21 @@ pub enum Goal {
         element: String,
         zone: String,
         until_tick: u64,
+    },
+    /// Grow at least `need` cells of `element` (Phase 2 — Plant). The count
+    /// is world-wide, so a `GrowTo` level must NOT put `element` in the
+    /// palette (painting it would satisfy the goal without cultivating).
+    GrowTo {
+        element: String,
+        need: u32,
+    },
+    /// Create at least `need` cells of `target` (Phase 2 — transmutation,
+    /// e.g. Water+Lava -> Rock). World-wide count: a `Transform` level's
+    /// terrain must not already contain `target` cells above `need`, or the
+    /// pre-existing cells would count toward the goal.
+    Transform {
+        target: String,
+        need: u32,
     },
 }
 
@@ -358,6 +375,22 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
                 err(&mut r, "goal Contain: until_tick must be > 0".into());
             }
         }
+        Goal::GrowTo { element, need } => {
+            if element_from_name(element).is_none() {
+                err(&mut r, format!("goal GrowTo: unknown element '{}'", element));
+            }
+            if *need == 0 {
+                err(&mut r, "goal GrowTo: need must be > 0".into());
+            }
+        }
+        Goal::Transform { target, need } => {
+            if element_from_name(target).is_none() {
+                err(&mut r, format!("goal Transform: unknown element '{}'", target));
+            }
+            if *need == 0 {
+                err(&mut r, "goal Transform: need must be > 0".into());
+            }
+        }
     }
 
     // Palette: known elements, no duplicates, sane quotas.
@@ -377,6 +410,23 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
             warn(
                 &mut r,
                 format!("palette: '{}' quota 0 (element disabled)", p.element),
+            );
+        }
+    }
+
+    // GrowTo counts world-wide cells: if the goal element is also in the
+    // palette, painting it would satisfy the goal without any cultivation —
+    // a design smell worth flagging (shipped GrowTo levels keep the goal
+    // element out of the palette by design).
+    if let Goal::GrowTo { element, .. } = &level.goal {
+        if palette_elements.contains(&element.as_str()) {
+            warn(
+                &mut r,
+                format!(
+                    "goal GrowTo counts '{}', but '{}' is also in the palette — \
+                     painting it would satisfy the goal without growing anything",
+                    element, element
+                ),
             );
         }
     }
@@ -680,5 +730,103 @@ mod tests {
             "{:?}",
             errs
         );
+    }
+
+    #[test]
+    fn validate_flags_grow_to_and_transform_problems() {
+        // GrowTo: unknown element, zero need.
+        let mut level = sample();
+        level.goal = Goal::GrowTo {
+            element: "Moss".into(),
+            need: 5,
+        };
+        assert!(
+            errors_of(level)
+                .iter()
+                .any(|e| e.contains("unknown element 'Moss'"))
+        );
+        let mut level = sample();
+        level.goal = Goal::GrowTo {
+            element: "Plant".into(),
+            need: 0,
+        };
+        assert!(errors_of(level).iter().any(|e| e.contains("need")));
+
+        // Transform: unknown target, zero need.
+        let mut level = sample();
+        level.goal = Goal::Transform {
+            target: "Glass".into(),
+            need: 5,
+        };
+        assert!(
+            errors_of(level)
+                .iter()
+                .any(|e| e.contains("unknown element 'Glass'"))
+        );
+        let mut level = sample();
+        level.goal = Goal::Transform {
+            target: "Rock".into(),
+            need: 0,
+        };
+        assert!(errors_of(level).iter().any(|e| e.contains("need")));
+    }
+
+    #[test]
+    fn validate_warns_grow_to_element_in_palette() {
+        // GrowTo counts world-wide cells — a palette entry for the same
+        // element would let the player paint the goal instead of growing it.
+        let mut level = sample();
+        level.goal = Goal::GrowTo {
+            element: "Plant".into(),
+            need: 10,
+        };
+        level.palette.push(PaletteEntry::new("Plant", 20));
+        let r = validate(&level, "test");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.contains("without growing anything")),
+            "{:?}",
+            r.warnings
+        );
+        // Without the palette entry: no warning.
+        let mut level = sample();
+        level.goal = Goal::GrowTo {
+            element: "Plant".into(),
+            need: 10,
+        };
+        let r = validate(&level, "test");
+        assert!(
+            !r.warnings
+                .iter()
+                .any(|w| w.contains("without growing anything")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn grow_to_and_transform_round_trip_through_json() {
+        // The engine's GoalSpec uses the same externally-tagged shape with
+        // string element names — verify the JSON the generator writes matches.
+        let mut level = sample();
+        level.goal = Goal::GrowTo {
+            element: "Plant".into(),
+            need: 15,
+        };
+        let json = serde_json::to_string(&level.goal).unwrap();
+        assert_eq!(json, r#"{"GrowTo":{"element":"Plant","need":15}}"#);
+        let back: Goal = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Goal::GrowTo { need: 15, .. }));
+
+        level.goal = Goal::Transform {
+            target: "Rock".into(),
+            need: 30,
+        };
+        let json = serde_json::to_string(&level.goal).unwrap();
+        assert_eq!(json, r#"{"Transform":{"target":"Rock","need":30}}"#);
+        let back: Goal = serde_json::from_str(&json).unwrap();
+        assert!(matches!(back, Goal::Transform { need: 30, .. }));
     }
 }

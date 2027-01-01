@@ -360,9 +360,497 @@ pub fn the_dam() -> LevelFile {
     }
 }
 
-/// All four chapter-1 levels, in play order.
+// ---------------------------------------------------------------------------
+// Chapter 2 — Heat & powder: Oil, Gunpowder, Lava (game-plan §5/§6).
+//
+// Each chapter-2 level introduces one new element and its verb, and the
+// chapter finale combines two of them. All fit one 500×250 viewport.
+// ---------------------------------------------------------------------------
+
+/// L5 — Oil Run (zone_fill, Oil).
+///
+/// Oil is a light, flammable liquid: it falls down a shaft and pools, and it
+/// burns with a long, steady fire. A fire burns inside the pour shaft — oil
+/// poured past it ignites (25 %/tick) and burns away — so the player must
+/// snuff it with water first (the Phase 1 extinguish rule) or pour around it.
+/// Teaches: oil flows/falls, oil is flammable, water extinguishes, quotas.
+///
+/// Geometry: a vertical pour shaft (rock walls x 100 / x 112, interior
+/// x 101–111, y 4–130) drops into a wide brazier basin (rock walls x 80 /
+/// x 230, y 4–20). A terrain fire sits in the shaft at (106, 100). The
+/// brazier zone is the basin interior.
+pub fn oil_run() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Brazier basin: rock walls x 80 and x 230 (y 4–20); interior x 81–229
+    // is open air down to the bedrock. Oil poured down the shaft pools here.
+    for y in 4..=20 {
+        g.set(80, y, ParticalType::Rock);
+        g.set(230, y, ParticalType::Rock);
+    }
+    // Pour shaft: rock walls x 100 and x 112 (y 21–130); interior x 101–111
+    // is the falling column. The shaft mouth opens into the basin (below
+    // y 21 is basin air).
+    for y in 21..=130 {
+        g.set(100, y, ParticalType::Rock);
+        g.set(112, y, ParticalType::Rock);
+    }
+    // The hazard: a fire burning in the shaft. Oil poured past it ignites;
+    // the player snuffs it with water first (or waits out its 100–300 tick
+    // lifetime, or pours around it).
+    g.set(106, 100, ParticalType::Fire);
+
+    LevelFile {
+        name: "Oil Run".into(),
+        chapter: 2,
+        size: [500, 250],
+        seed: 505,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![Zone {
+            id: "brazier".into(),
+            x: 90,
+            y: 4,
+            w: 130,
+            h: 14,
+        }],
+        goal: Goal::ZoneFill {
+            zone: "brazier".into(),
+            element: "Oil".into(),
+            need: 30,
+        },
+        palette: vec![PaletteEntry::new("Oil", 50), PaletteEntry::new("Water", 15)],
+        par_ticks: 400,
+        stars: Stars {
+            one: 800,
+            two: 600,
+            three: 400,
+        },
+    }
+}
+
+/// L6 — Powder Cache (erase_all, Gunpowder).
+///
+/// Gunpowder is inert until fire or lava touches it, then detonates — and a
+/// detonation fuses any powder within radius 6, so a packed cache chain-
+/// detonates from a single ignition. Five separated caches must each be
+/// ignited: the five-fire quota is the coverage puzzle (misplace a fire and
+/// that cache survives `EraseAll`). Teaches: gunpowder chains, plan ignition
+/// coverage. Caches are 90 cells apart — far beyond the radius-6 chain — so
+/// no cache can light another.
+pub fn powder_cache() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Five gunpowder caches (solid blocks, y 4–8) on the bedrock, centres
+    // 90 apart. Each is ≤ 14 wide, so one ignition chains the whole block
+    // (every cell is within the radius-6 fuse reach of a chain front).
+    const CACHE_CENTRES: [i32; 5] = [70, 160, 250, 340, 430];
+    const CACHE_HALFWIDTHS: [i32; 5] = [5, 6, 4, 7, 5];
+    for (cx, hw) in CACHE_CENTRES.iter().zip(CACHE_HALFWIDTHS.iter()) {
+        g.fill_rect(cx - hw, 4, hw * 2, 5, ParticalType::Gunpowder);
+    }
+
+    LevelFile {
+        name: "Powder Cache".into(),
+        chapter: 2,
+        size: [500, 250],
+        seed: 606,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![],
+        goal: Goal::EraseAll {
+            element: "Gunpowder".into(),
+        },
+        palette: vec![PaletteEntry::new("Fire", 5)],
+        par_ticks: 700,
+        stars: Stars {
+            one: 1100,
+            two: 900,
+            three: 700,
+        },
+    }
+}
+
+/// Ignition points for the L6 playtest: one fire above each cache top.
+pub const POWDER_CACHE_FIRE_POINTS: [(i32, i32); 5] =
+    [(70, 9), (160, 9), (250, 9), (340, 9), (430, 9)];
+
+/// L7 — Steam and Stone (transform, Lava).
+///
+/// The transmute verb: Water + Lava -> Rock + smoke. The board is deliberately
+/// rock-free (a sand floor and a dry sand-walled basin) so every rock cell in
+/// the world is player-created — `Transform` counts world-wide cells, and a
+/// rock bedrock would count toward the goal for free. The basin starts dry: the
+/// player must bring BOTH elements (pour water, then lava, or vice versa) to
+/// make rock. Teaches: lava + water -> rock, transmutation, quotas.
+pub fn steam_and_stone() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    // Sand floor (NOT rock — the Transform goal counts rock cells, and a rock
+    // bedrock would pre-fill the goal). Particles rest on y 0 (the world below
+    // y<0 is solid), so the sand floor is for readability, not containment.
+    g.fill_rect(0, 0, 500, 8, ParticalType::Sand);
+
+    // Dry mixing basin: sand walls x 220 and x 280 (y 8–40); interior
+    // x 221–279 is empty. Wide, so the poured water spreads into a thin film the
+    // lava meets wherever it lands (a narrow basin lets the first rock pile up
+    // and shield the pour point from the water — measured in playtest). The
+    // player pours water in (it pools on the sand floor, held by the walls —
+    // liquids only move into Air), then lava: each lava cell touching water
+    // cools to Rock.
+    for y in 8..=40 {
+        g.set(220, y, ParticalType::Sand);
+        g.set(280, y, ParticalType::Sand);
+    }
+
+    LevelFile {
+        name: "Steam and Stone".into(),
+        chapter: 2,
+        size: [500, 250],
+        seed: 707,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![],
+        goal: Goal::Transform {
+            target: "Rock".into(),
+            need: 30,
+        },
+        palette: vec![PaletteEntry::new("Lava", 60), PaletteEntry::new("Water", 60)],
+        par_ticks: 500,
+        stars: Stars {
+            one: 900,
+            two: 700,
+            three: 500,
+        },
+    }
+}
+
+/// L8 — The Oil Cache (keep_alive, Oil + Lava).
+///
+/// The chapter-2 finale combines the two remaining elements. A finite lava
+/// flow cascades down a rock staircase and drops into the oil cache basin from
+/// above; if lava reaches the oil it ignites it (25 %/tick) and the fire races
+/// through the cache — `KeepAlive` Oil fails. The player blocks the cascade
+/// with a rock wall partway down before the flow reaches the foot. Teaches:
+/// lava ignites oil, protection under a deadline.
+///
+/// Design note (playtest-driven, `levelgen playtest --oil-cache-diag`):
+/// lava *oozing* sideways creeps at ~0.2 cells/tick and random-walks, so a
+/// long horizontal flow path can never reach a distant cache inside
+/// `until_tick` — wide-tread staircases measured ~40 ticks/step, far too slow.
+/// Falling, by contrast, is fast and reliable, so the flow path is a staircase
+/// of **narrow** (3-cell) treads: each step above's rock body (fill y 4..its
+/// tread) sits uphill-left of every lower tread and blocks lava oozing back
+/// uphill, so only the TOP step needs a left wall (or the pocket leaks off its
+/// left edge onto the open bedrock and never cascades); lava oozes off the open
+/// right edge and falls to the next tread. The 3×12×18 staircase measured an
+/// arrival tick of 460 — a ~4 s reaction window — and the arriving lava burned
+/// the whole cache.
+pub fn oil_cache() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Rock staircase: 18 narrow (3-cell) steps dropping 12 each, left-to-right.
+    const STEPS: i32 = 18;
+    const WIDTH: i32 = 3;
+    const DROP: i32 = 12;
+    for i in 0..STEPS {
+        let x0 = 30 + i * WIDTH;
+        let top = 235 - i * DROP; // 235 down to 31
+        g.fill_rect(x0, 4, WIDTH, top - 3, ParticalType::Rock); // tread at y = top
+        if i == 0 {
+            for y in top + 1..top + 11 {
+                g.set(x0, y, ParticalType::Rock); // top-step left wall (10 tall)
+            }
+        }
+    }
+
+    // The oil cache basin at the staircase foot (carved out of the steps so the
+    // final drop, off step 17's right edge at x 84, lands inside it). Rock walls
+    // (not sand — oil soaks into sand) x 79 / x 179, y 4–12; oil pooled x 80–177,
+    // y 4–6, with headroom above for the falling lava.
+    for y in 4..=12 {
+        g.set(79, y, ParticalType::Rock);
+        g.set(179, y, ParticalType::Rock);
+    }
+    g.fill_rect(80, 4, 98, 3, ParticalType::Oil); // 294-cell cache
+    g.fill_rect(80, 7, 98, 5, ParticalType::Air); // headroom above the oil
+
+    // The lava flow: a finite pocket resting on the top step (contained by the
+    // step-0 left wall). Small on purpose — a trickle ignites the cache, and the
+    // oil fire (25 %/tick spread) does the burning.
+    g.fill_rect(31, 236, 2, 6, ParticalType::Lava); // 12-cell flow
+
+    LevelFile {
+        name: "The Oil Cache".into(),
+        chapter: 2,
+        size: [500, 250],
+        seed: 808,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![],
+        goal: Goal::KeepAlive {
+            protect: "Oil".into(),
+            min_count: 150,
+            until_tick: 700,
+        },
+        palette: vec![PaletteEntry::new("Rock", 60), PaletteEntry::new("Sand", 20)],
+        par_ticks: 700,
+        stars: Stars {
+            one: 1000,
+            two: 850,
+            three: 700,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chapter 3 — Corrosion & life: Acid, Plant (game-plan §5/§6).
+// ---------------------------------------------------------------------------
+
+/// L9 — Acid Bath (zone_fill, Acid — the dissolve verb).
+///
+/// A wood bulkhead damms a reservoir; the cistern downstream is dry. Acid is
+/// poured onto the bulkhead and dissolves the wood (wood is on acid's menu),
+/// opening a gap at the waterline so the reservoir drains toward the cistern —
+/// ZoneFill Water wins once enough has arrived. This is the pure "acid
+/// dissolves" lesson: acid eating a BUILT structure (wood), as opposed to L10's
+/// acid eating organic plant growth. The goal is deliberately a fill threshold,
+/// not `EraseAll`: playtesting showed acid oozes (~50 %/tick) far more readily
+/// than it dissolves (10 %/tick), so an erase-everything goal always strands a
+/// cell or two in dissolution channels no quota recovers — a fill threshold is
+/// what acid physics can actually guarantee. Teaches: acid dissolves wood,
+/// dissolve-then-flow, quotas.
+pub fn acid_bath() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Reservoir: rock left wall x 50 (y 4–30); water pooled x 51–210, y 4–16.
+    for y in 4..=30 {
+        g.set(50, y, ParticalType::Rock);
+    }
+    g.fill_rect(51, 4, 160, 13, ParticalType::Water);
+
+    // The bulkhead: a 4-wide wood wall (x 211–214, y 4–22) standing at the
+    // reservoir's right edge, taller than the water surface (y 16) so it holds
+    // the water back. Air above it (y 23+) is where acid is poured. Wood is
+    // static, so even a 4-wide wall dams the pool without collapsing.
+    g.fill_rect(211, 4, 4, 19, ParticalType::Wood);
+
+    // A rock right wall keeps drained water pooled inside the cistern band.
+    for y in 4..=24 {
+        g.set(391, y, ParticalType::Rock);
+    }
+
+    LevelFile {
+        name: "Acid Bath".into(),
+        chapter: 3,
+        size: [500, 250],
+        seed: 909,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![Zone {
+            id: "cistern".into(),
+            x: 230,
+            y: 4,
+            w: 160,
+            h: 18,
+        }],
+        goal: Goal::ZoneFill {
+            zone: "cistern".into(),
+            element: "Water".into(),
+            need: 45,
+        },
+        // Acid is consumed as it feeds (25 %/bite) and oozes, so the quota only
+        // has to open a gap through the 4-wide bulkhead at the waterline — a
+        // few dozen cells plus waste. Generous slack keeps the level fair.
+        palette: vec![PaletteEntry::new("Acid", 140)],
+        par_ticks: 700,
+        stars: Stars {
+            one: 1100,
+            two: 900,
+            three: 700,
+        },
+    }
+}
+
+/// L10 — The Green Clog (zone_fill, Acid + Plant — mixed verb).
+///
+/// A plant clog plugs the outlet of a water reservoir; the cistern downstream
+/// is dry. Acid dissolves the plant (plant is on acid's menu), opening the
+/// outlet so water flows into the cistern — the dissolve and flow verbs mixed
+/// in one level. The clog stands on bedrock (rock, not sand) and touches water
+/// but never sand, so under the §5 growth rule it never grows — it is inert
+/// biomass waiting to be dissolved. Teaches: acid dissolves plant, flow.
+pub fn green_clog() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Reservoir: rock left wall x 80 (y 4–30); water pooled x 81–244, y 4–14.
+    for y in 4..=30 {
+        g.set(80, y, ParticalType::Rock);
+    }
+    g.fill_rect(81, 4, 164, 11, ParticalType::Water);
+
+    // The clog: a plant pillar plugging the reservoir outlet at x 245–252,
+    // y 4–16 (taller than the water surface y 14, so it holds the water back).
+    // Air above it (y 17+) is where acid is poured.
+    g.fill_rect(245, 4, 8, 13, ParticalType::Plant);
+
+    LevelFile {
+        name: "The Green Clog".into(),
+        chapter: 3,
+        size: [500, 250],
+        seed: 1010,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![Zone {
+            id: "cistern".into(),
+            x: 280,
+            y: 4,
+            w: 120,
+            h: 16,
+        }],
+        goal: Goal::ZoneFill {
+            zone: "cistern".into(),
+            element: "Water".into(),
+            need: 40,
+        },
+        palette: vec![PaletteEntry::new("Acid", 100)],
+        par_ticks: 700,
+        stars: Stars {
+            one: 1100,
+            two: 900,
+            three: 700,
+        },
+    }
+}
+
+/// L11 — Sprouts (grow_to, Plant).
+///
+/// The cultivate verb. Plant growth is sparse and interface-local (§5): a seed
+/// only grows into an adjacent Air cell while it touches BOTH Water and Sand,
+/// and a grown cell no longer touches them — so each seed sprouts roughly one
+/// cell. This level therefore does NOT assume lush spreading: ten dry plant
+/// seeds rest on a contained sand bed (touching sand, never water — they never
+/// grow on their own), and the player brings the water. A seed watered beside
+/// or above touches Water+Sand and sprouts into the air. The goal element is
+/// deliberately NOT in the palette (painting Plant would satisfy `GrowTo`
+/// without cultivating). Teaches: the water+sand growth interface, quotas.
+pub const SPROUT_SEED_X: [i32; 10] =
+    [70, 118, 166, 214, 262, 310, 358, 406, 454, 490 - 4];
+
+pub fn sprouts() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Contained sand bed (x 40–470, y 4–14) with rock end walls so a watered
+    // bed (and any spilled water) stays put. Flat plateau: the top sand cells
+    // are supported, so the bed is stable without sloped repose.
+    g.fill_rect(40, 4, 431, 11, ParticalType::Sand);
+    for y in 4..=20 {
+        g.set(38, y, ParticalType::Rock);
+        g.set(472, y, ParticalType::Rock);
+    }
+    // Ten dry plant seeds resting on the bed (y 15), each touching sand below
+    // and air above/beside — dry seeds never grow (no water).
+    for sx in SPROUT_SEED_X {
+        g.set(sx, 15, ParticalType::Plant);
+    }
+
+    LevelFile {
+        name: "Sprouts".into(),
+        chapter: 3,
+        size: [500, 250],
+        seed: 1111,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![],
+        goal: Goal::GrowTo {
+            element: "Plant".into(),
+            need: 14,
+        },
+        // No Plant in the palette: GrowTo counts world-wide Plant cells, so a
+        // Plant chip would let the player paint the goal instead of growing it.
+        palette: vec![PaletteEntry::new("Water", 24)],
+        par_ticks: 500,
+        stars: Stars {
+            one: 900,
+            two: 700,
+            three: 500,
+        },
+    }
+}
+
+/// L12 — Blast the Ridge (zone_fill, Gunpowder — mixed verb).
+///
+/// The demolish verb mixed with flow. A rock ridge holds back a reservoir; the
+/// cistern downstream is dry. Gunpowder is inert until fire touches it — the
+/// player packs a charge against the ridge's DRY base and fires it: the blast
+/// cavity (radius 4) blows through the four-cell ridge, and the reservoir
+/// drains through the low gap into the cistern. The charge goes on the dry
+/// side because painting only fills Air cells (the wet face is underwater).
+/// Teaches: gunpowder demolition, blasting a way through, quotas.
+pub fn blast_the_ridge() -> LevelFile {
+    let mut g = Grid::new(500, 250);
+    bedrock(&mut g);
+
+    // Reservoir: rock left wall x 58 (y 4–30); water pooled x 61–244, y 4–16.
+    for y in 4..=30 {
+        g.set(58, y, ParticalType::Rock);
+    }
+    g.fill_rect(61, 4, 184, 13, ParticalType::Water);
+
+    // The ridge: four cells of rock (x 245–248, y 4–30) holding the water back.
+    // Thin enough that one well-placed charge's radius-4 cavity blows through.
+    for y in 4..=30 {
+        g.set(245, y, ParticalType::Rock);
+        g.set(246, y, ParticalType::Rock);
+        g.set(247, y, ParticalType::Rock);
+        g.set(248, y, ParticalType::Rock);
+    }
+
+    LevelFile {
+        name: "Blast the Ridge".into(),
+        chapter: 3,
+        size: [500, 250],
+        seed: 1212,
+        terrain: Terrain::Rle(g.rle()),
+        zones: vec![Zone {
+            id: "cistern".into(),
+            x: 270,
+            y: 4,
+            w: 150,
+            h: 16,
+        }],
+        goal: Goal::ZoneFill {
+            zone: "cistern".into(),
+            element: "Water".into(),
+            need: 50,
+        },
+        palette: vec![
+            PaletteEntry::new("Gunpowder", 30),
+            PaletteEntry::new("Fire", 4),
+        ],
+        par_ticks: 700,
+        stars: Stars {
+            one: 1100,
+            two: 900,
+            three: 700,
+        },
+    }
+}
+
+/// All twelve campaign levels, in play order (chapter 1, then 2, then 3).
 pub fn build_all() -> Vec<LevelFile> {
-    vec![first_rain(), the_grove(), pyre(), the_dam()]
+    vec![
+        first_rain(),
+        the_grove(),
+        pyre(),
+        the_dam(),
+        oil_run(),
+        powder_cache(),
+        steam_and_stone(),
+        oil_cache(),
+        acid_bath(),
+        green_clog(),
+        sprouts(),
+        blast_the_ridge(),
+    ]
 }
 
 /// Quick per-level content summary for the generator's report.
@@ -423,11 +911,27 @@ mod tests {
     }
 
     #[test]
-    fn build_all_produces_the_four_shipped_levels() {
+    fn build_all_produces_the_twelve_shipped_levels() {
         let built = build_all();
-        assert_eq!(built.len(), 4);
+        assert_eq!(built.len(), 12);
         let names: Vec<&str> = built.iter().map(|l| l.name.as_str()).collect();
-        assert_eq!(names, vec!["First Rain", "The Grove", "Pyre", "The Dam"]);
+        assert_eq!(
+            names,
+            vec![
+                "First Rain",
+                "The Grove",
+                "Pyre",
+                "The Dam",
+                "Oil Run",
+                "Powder Cache",
+                "Steam and Stone",
+                "The Oil Cache",
+                "Acid Bath",
+                "The Green Clog",
+                "Sprouts",
+                "Blast the Ridge",
+            ]
+        );
         for level in &built {
             // Every generated level must decode (coverage + element names).
             crate::level::decode_rle(level)
@@ -436,9 +940,36 @@ mod tests {
             let r = crate::level::validate(level, &level.name);
             assert!(r.errors.is_empty(), "{}: {:?}", level.name, r.errors);
         }
-        // Chapter-1 seeds are fixed (determinism contract).
+        // Seeds are fixed per level (determinism contract): chapter 1 keeps
+        // 101/202/303/404; chapters 2–3 follow the level number (505…1212).
         let seeds: Vec<u64> = built.iter().map(|l| l.seed).collect();
-        assert_eq!(seeds, vec![101, 202, 303, 404]);
+        assert_eq!(seeds, vec![101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1212]);
+        // Chapters are contiguous and ordered: 1×4, then 2×4, then 3×4.
+        let chapters: Vec<u32> = built.iter().map(|l| l.chapter).collect();
+        assert_eq!(chapters, vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+    }
+
+    #[test]
+    fn every_new_element_appears_in_at_least_two_levels() {
+        // Game-plan §6 acceptance: each Phase 2 element appears in ≥ 2 levels.
+        let built = build_all();
+        for element in ["Oil", "Gunpowder", "Lava", "Acid", "Plant"] {
+            let t = crate::level::element_from_name(element).unwrap();
+            let levels_with = built
+                .iter()
+                .filter(|l| {
+                    let cells = crate::level::decode_rle(l).unwrap();
+                    cells.iter().any(|c| *c == t)
+                        || l.palette.iter().any(|p| p.element == element)
+                })
+                .count();
+            assert!(
+                levels_with >= 2,
+                "element '{}' appears in only {} levels",
+                element,
+                levels_with
+            );
+        }
     }
 
     #[test]
