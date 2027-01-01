@@ -26,7 +26,7 @@
 //! are driven by a real-time accumulator capped at [`MAX_TICKS_PER_FRAME`],
 //! rendering happens every frame, and the loop paces itself to ~100 Hz.
 
-use powder::game::goals::{GoalEvaluator, GoalOutcome, StarThresholds};
+use powder::game::goals::{GoalEvaluator, GoalOutcome, GoalSpec, StarThresholds, SurvivalStars};
 use powder::game::levels::{apply_level, load_level, Level};
 use powder::map::{self, ParticalType};
 use powder::{sim, terrain, world};
@@ -70,12 +70,14 @@ pub struct ChipInfo {
 
 /// A goal zone: a world-space rect (y-up) for the tinted overlay. The tint is
 /// chosen by [`render::draw_zones`] (cycled by zone index), so zones carry no
-/// colour of their own.
-pub struct ZoneRect {
+/// colour of their own. `label` is the zone's player-facing display name
+/// (drawn inside the zone; empty string = no label, the pre-label behaviour).
+pub struct ZoneRect<'a> {
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    pub label: &'a str,
 }
 
 /// Per-frame HUD view state, consumed by the draw functions in render.rs.
@@ -89,7 +91,7 @@ pub struct HudState<'a> {
     pub par_ticks: Option<u64>,
     pub chips: &'a [ChipInfo],
     pub selected: usize,
-    pub zones: &'a [ZoneRect],
+    pub zones: &'a [ZoneRect<'a>],
     /// World coords of the viewport bottom-left (the camera).
     pub camera: (i32, i32),
     pub paused: bool,
@@ -357,6 +359,12 @@ fn load_campaign() -> (Vec<Level>, usize) {
 /// the level with material to spare, not just fast ticks (a speedrun that
 /// burns every grain of sand earns 2★ at best). 2★/1★ come from the `two`/
 /// `one` tick thresholds alone; every win earns at least 1★.
+///
+/// This is the *tick* rule — it cannot rate skill on fixed-tick goals
+/// (`KeepAlive`/`Contain`), where every win settles at the same tick and
+/// trivially reaches the 3★ tick. Such levels may instead carry a
+/// [`SurvivalStars`] table (the level's `survival_stars` field), rated by
+/// [`award_survival_stars`].
 fn award_stars(ticks: u64, stars: &StarThresholds, total_quota: u32, spent: u32) -> u8 {
     let slack_ok = total_quota.saturating_sub(spent) * 10 >= total_quota;
     if ticks <= stars.three as u64 && slack_ok {
@@ -366,6 +374,33 @@ fn award_stars(ticks: u64, stars: &StarThresholds, total_quota: u32, spent: u32)
     } else {
         1
     }
+}
+
+/// Star rule for fixed-tick `KeepAlive` wins: rate *how cleanly the goal was
+/// met* — the protected element's surviving count at the win tick — instead
+/// of the (identical-for-every-win) tick. A win already guarantees the goal's
+/// `min_count`, so every win earns at least 1★; a near-pristine defence earns
+/// 3★. See [`SurvivalStars`].
+fn award_survival_stars(survived: usize, ss: &SurvivalStars) -> u8 {
+    let survived = survived as u32;
+    if survived >= ss.three {
+        3
+    } else if survived >= ss.two {
+        2
+    } else {
+        1
+    }
+}
+
+/// Count cells of `t` anywhere in the loaded world — used to rate a
+/// fixed-tick win by how much of the protected element survived.
+fn count_element(world: &world::World, t: &ParticalType) -> usize {
+    world
+        .chunks
+        .values()
+        .flat_map(|chunk| chunk.cells.iter())
+        .filter(|p| &p.partical_type == t)
+        .count()
 }
 
 /// Start campaign level `idx`: fresh deterministic board from the level data,
@@ -402,7 +437,10 @@ fn start_level(world: &mut world::World, levels: &[Level], idx: usize) -> Option
         total_quota,
         evaluator,
         goal_text: String::new(),
-        goal_objective: level.goal.objective(),
+        // The authored plain sentence when the level carries one; the goal
+        // spec's generated text otherwise (never an internal zone id for
+        // reworked levels).
+        goal_objective: level.objective(),
         lose_reason: String::new(),
     })
 }
@@ -436,7 +474,16 @@ fn evaluate_goal(
                 .zip(camp.quota.iter())
                 .map(|(init, rem)| (*init as i32 - *rem).max(0) as u32)
                 .sum();
-            let earned = award_stars(ticks, &level.stars, camp.total_quota, spent);
+            // Fixed-tick KeepAlive levels with a survival table rate the win
+            // by how many protected cells survived (skill), not by ticks —
+            // every such win settles at `until_tick`, so the tick rule alone
+            // would hand out 3★ for any win.
+            let earned = match (&level.goal, &level.survival_stars) {
+                (GoalSpec::KeepAlive { protect, .. }, Some(ss)) => {
+                    award_survival_stars(count_element(world, protect), ss)
+                }
+                _ => award_stars(ticks, &level.stars, camp.total_quota, spent),
+            };
             // Record: unlock the next level, keep best ticks + best stars.
             save.unlocked = save
                 .unlocked
@@ -543,10 +590,11 @@ pub fn main() {
     let mut level_sel = 0usize;
     let mut tick: u64 = 0;
     let mut campaign: Option<Campaign> = None;
-    // Sandbox zoom: index into ZOOM_LEVELS, plus the pixels-per-cell the current
-    // world texture was built at (the texture is rebuilt when these diverge).
+    // Sandbox zoom: index into ZOOM_LEVELS, plus the viewport (in cells) the
+    // current world texture was built at (the texture is rebuilt when the
+    // viewport changes — e.g. campaign entry switches 500x250 -> 500x236).
     let mut zoom_level = DEFAULT_ZOOM_LEVEL;
-    let mut current_ppc = ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL];
+    let mut current_view = (map::GRID_WIDTH as i32, map::GRID_HEIGHT as i32);
 
     // Smoke-test hooks (mirror the env-gated bench mode): used for integration
     // checks and screenshot capture without driving the UI.
@@ -846,18 +894,32 @@ pub fn main() {
         }
 
         // Viewport for the current mode: campaign levels are framed for the
-        // fixed 4 px/cell viewport; the sandbox uses the owner's zoom level.
+        // fixed 4 px/cell viewport *minus the bottom palette bar* — the world
+        // is drawn into the region above the bar ([`render::HUD_BOTTOM_H`]),
+        // which is reserved empty space, so no world cell ever renders under
+        // the bar (the "nothing important under the bar" mechanism). The
+        // sandbox uses the owner's zoom level over the full window.
         // Computed after the wheel/keys handlers so a zoom or mode change this
         // frame takes effect immediately; the world texture is rebuilt whenever
-        // pixels-per-cell changes.
-        let ppc = if matches!(mode, Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay) {
+        // the viewport changes.
+        let in_campaign = matches!(mode, Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay);
+        let ppc = if in_campaign {
             ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL]
         } else {
             ZOOM_LEVELS[zoom_level]
         };
-        let view_w = (map::WINDOW_WIDTH / ppc as usize) as i32;
-        let view_h = (map::WINDOW_HEIGHT / ppc as usize) as i32;
-        if ppc != current_ppc {
+        let (view_w, view_h) = if in_campaign {
+            (
+                map::GRID_WIDTH as i32,
+                ((map::WINDOW_HEIGHT as i32 - render::HUD_BOTTOM_H) / ppc) as i32,
+            )
+        } else {
+            (
+                (map::WINDOW_WIDTH / ppc as usize) as i32,
+                (map::WINDOW_HEIGHT / ppc as usize) as i32,
+            )
+        };
+        if (view_w, view_h) != current_view {
             texture = texture_creator
                 .create_texture(
                     PixelFormat::XBGR8888,
@@ -867,8 +929,20 @@ pub fn main() {
                 )
                 .unwrap();
             texture.set_scale_mode(ScaleMode::Nearest);
-            current_ppc = ppc;
+            current_view = (view_w, view_h);
         }
+        // Where the world texture blits: campaign → the viewport region above
+        // the palette bar; sandbox → the full window.
+        let texture_dest = if in_campaign {
+            Some((
+                0,
+                0,
+                map::WINDOW_WIDTH as i32,
+                map::WINDOW_HEIGHT as i32 - render::HUD_BOTTOM_H,
+            ))
+        } else {
+            None
+        };
 
         // Panning (sandbox): arrow keys or WASD, Shift to move faster. Speed is
         // scaled by zoom so a held key moves a consistent number of screen
@@ -903,10 +977,14 @@ pub fn main() {
             let wx = world.camera.x as i32 + pos.x() / ppc;
             let wy = world.camera.y as i32 + (view_h - pos.y() / ppc);
             let radius = BRUSH_SIZES[brush];
+            // The cursor must be over the world viewport: in campaign the
+            // bottom palette bar sits over reserved space below the viewport,
+            // so clicks there must not paint into the world.
+            let cursor_in_world = pos.y() < view_h * ppc;
             match mode {
                 Mode::Sandbox => {
                     // Unlimited paint; erase is free.
-                    if input.mouse_left {
+                    if cursor_in_world && input.mouse_left {
                         paint_circle(
                             &mut world,
                             wx,
@@ -915,38 +993,40 @@ pub fn main() {
                             radius,
                             None,
                         );
-                    } else if input.mouse_right {
+                    } else if cursor_in_world && input.mouse_right {
                         erase_circle(&mut world, wx, wy, radius);
                     }
                 }
                 Mode::Playing => {
-                    if let Some(camp) = campaign.as_mut() {
-                        let palette = &levels[camp.index].palette;
-                        if input.mouse_left {
-                            // Paint costs quota; blocked at 0.
-                            if let Some(entry) = palette.get(selected) {
-                                let budget = camp.quota[selected].max(0) as u32;
-                                let painted = paint_circle(
-                                    &mut world,
-                                    wx,
-                                    wy,
-                                    entry.element.clone(),
-                                    radius,
-                                    Some(budget),
-                                );
-                                camp.quota[selected] -= painted as i32;
-                            }
-                        } else if input.mouse_right {
-                            // Erase refunds the painted quota: one unit per
-                            // erased palette element, capped at the initial
-                            // quota (so erasing terrain can never inflate a
-                            // quota past what the level granted). Non-palette
-                            // elements refund nothing.
-                            let erased = erase_circle(&mut world, wx, wy, radius);
-                            for t in erased {
-                                if let Some(i) = palette.iter().position(|p| p.element == t) {
-                                    camp.quota[i] =
-                                        (camp.quota[i] + 1).min(camp.initial_quota[i] as i32);
+                    if cursor_in_world {
+                        if let Some(camp) = campaign.as_mut() {
+                            let palette = &levels[camp.index].palette;
+                            if input.mouse_left {
+                                // Paint costs quota; blocked at 0.
+                                if let Some(entry) = palette.get(selected) {
+                                    let budget = camp.quota[selected].max(0) as u32;
+                                    let painted = paint_circle(
+                                        &mut world,
+                                        wx,
+                                        wy,
+                                        entry.element.clone(),
+                                        radius,
+                                        Some(budget),
+                                    );
+                                    camp.quota[selected] -= painted as i32;
+                                }
+                            } else if input.mouse_right {
+                                // Erase refunds the painted quota: one unit per
+                                // erased palette element, capped at the initial
+                                // quota (so erasing terrain can never inflate a
+                                // quota past what the level granted). Non-palette
+                                // elements refund nothing.
+                                let erased = erase_circle(&mut world, wx, wy, radius);
+                                for t in erased {
+                                    if let Some(i) = palette.iter().position(|p| p.element == t) {
+                                        camp.quota[i] =
+                                            (camp.quota[i] + 1).min(camp.initial_quota[i] as i32);
+                                    }
                                 }
                             }
                         }
@@ -1008,7 +1088,7 @@ pub fn main() {
                 render_level_select(&mut canvas, level_sel, &levels, &save, skipped_levels)
             }
             Mode::Sandbox => {
-                render::draw_texture(&mut canvas, &mut texture, &world, view_w, view_h);
+                render::draw_texture(&mut canvas, &mut texture, &world, view_w, view_h, None);
 
                 let chips: Vec<ChipInfo> = SANDBOX_PALETTE
                     .iter()
@@ -1039,7 +1119,14 @@ pub fn main() {
                 render::draw_hud_bottom(&mut canvas, &hud);
             }
             Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay => {
-                render::draw_texture(&mut canvas, &mut texture, &world, view_w, view_h);
+                render::draw_texture(
+                    &mut canvas,
+                    &mut texture,
+                    &world,
+                    view_w,
+                    view_h,
+                    texture_dest,
+                );
                 if let Some(camp) = &campaign {
                     if let Some(level) = levels.get(camp.index) {
                         let zones: Vec<ZoneRect> = level
@@ -1050,6 +1137,7 @@ pub fn main() {
                                 y: z.y,
                                 w: z.w,
                                 h: z.h,
+                                label: z.label.as_deref().unwrap_or(""),
                             })
                             .collect();
                         let chips: Vec<ChipInfo> = level

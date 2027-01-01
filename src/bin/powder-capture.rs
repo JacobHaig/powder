@@ -534,11 +534,15 @@ fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
     let right_w = text_width(&right, fs);
     img.draw_text(&right, iw - pad - right_w, 2 * fs, [200, 200, 200], fs);
 
-    // Objective line only when it fits between the title and the tick block.
+    // Objective line: centre it in the gap *between* the title and the tick
+    // block (not the whole image) so a long plain sentence still fits without
+    // colliding with either. Only skipped when it genuinely cannot fit.
     if !hud.objective.is_empty() {
         let ow = text_width(&hud.objective, fs);
-        let ox = (iw - ow) / 2;
-        if ox > pad + title_w + 2 * fs && ox + ow < iw - pad - right_w - 2 * fs {
+        let left = pad + title_w + 2 * fs;
+        let right = iw - pad - right_w - 2 * fs;
+        if right > left && right - left >= ow {
+            let ox = left + (right - left - ow) / 2;
             img.draw_text(&hud.objective, ox, 2 * fs, [255, 220, 120], fs);
         }
     }
@@ -1090,7 +1094,10 @@ fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64) -> HudInfo
             };
             HudInfo {
                 title: lvl.name.clone(),
-                objective: lvl.goal.objective(),
+                // Prefer the authored plain sentence over the raw goal string
+                // (which can leak internal zone ids); falls back to the goal's
+                // own objective() when no sentence is authored.
+                objective: lvl.objective(),
                 progress,
                 tick: world.tick,
                 par_ticks: if lvl.par_ticks > 0 {
@@ -1223,10 +1230,12 @@ mod tests {
                 y: 1,
                 w: 2,
                 h: 2,
+                label: None,
             }],
             goal: powder::game::goals::GoalSpec::EraseAll {
                 element: ParticalType::Water,
             },
+            goal_sentence: None,
             palette: vec![],
             par_ticks: 0,
             stars: StarThresholds {
@@ -1234,6 +1243,7 @@ mod tests {
                 two: 2,
                 three: 3,
             },
+            survival_stars: None,
         };
         let mut world = World::with_seed(0);
         apply_level(&mut world, &lvl).expect("apply test level");

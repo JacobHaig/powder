@@ -63,20 +63,27 @@ fn world_to_pixels(world: &World, width: i32, height: i32) -> Vec<u8> {
 /// cells) and blit it onto the window. The texture was created with nearest
 /// filtering, so the `view_w`×`view_h` → window upscale keeps every cell a crisp
 /// square block instead of interpolating.
+///
+/// `dest` is an optional destination rect `(x, y, w, h)` in window pixels: the
+/// whole texture is scaled into it. `None` blits over the full window (the
+/// sandbox path). The campaign passes the viewport region *above* the bottom
+/// palette bar (see `HUD_BOTTOM_H`), so no world cell ever renders under the
+/// bar — the reserved-space mechanism behind the "nothing important under the
+/// bar" rule.
 pub fn draw_texture(
     canvas: &mut Canvas<Window>,
     texture: &mut Texture<'_>,
     world: &World,
     view_w: i32,
     view_h: i32,
+    dest: Option<(i32, i32, i32, i32)>,
 ) {
     let pixels = world_to_pixels(world, view_w, view_h);
     texture
         .update(None, &pixels, (view_w as usize) * COLORS)
         .expect("Error updating texture");
-    canvas
-        .copy(texture, None, None)
-        .expect("Error copying texture");
+    let dst = dest.map(|(x, y, w, h)| FRect::new(x as f32, y as f32, w as f32, h as f32));
+    canvas.copy(texture, None, dst).expect("Error copying texture");
 }
 
 // ---------------------------------------------------------------------------
@@ -413,8 +420,10 @@ pub fn draw_star<T: RenderTarget>(
 
 /// Height in pixels of the top HUD bar.
 const HUD_TOP_H: i32 = 48;
-/// Height in pixels of the bottom HUD bar.
-const HUD_BOTTOM_H: i32 = 56;
+/// Height in pixels of the bottom HUD bar (the palette bar). Public: the game
+/// shell reserves this band — the campaign world viewport is drawn above it,
+/// so no world cell ever renders under the bar.
+pub const HUD_BOTTOM_H: i32 = 56;
 /// HUD text scale (glyphs are 8 px tall at scale 1 → 16 px here).
 const HUD_SCALE: i32 = 2;
 /// Tints cycled across goal zones so multiple zones stay distinguishable.
@@ -431,12 +440,14 @@ fn view_scale() -> f32 {
     map::WINDOW_WIDTH as f32 / map::GRID_WIDTH as f32
 }
 
-/// Tinted translucent rects over goal zones (world→screen via the camera).
+/// Tinted translucent rects over goal zones (world→screen via the camera),
+/// each with its player-facing label drawn inside the zone's top-left corner.
 ///
 /// Zones are y-up world rects; screen y grows downward, so a zone's top edge
 /// sits at world `y + h`. Drawn after the world texture and before the HUD
 /// bars. Zones partly or wholly outside the viewport clip naturally (SDL
-/// clips draws to the render target).
+/// clips draws to the render target). A zone whose `label` is empty gets no
+/// text (the pre-label behaviour — levels without labels keep working).
 pub fn draw_zones<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
     if hud.zones.is_empty() {
         return;
@@ -456,6 +467,19 @@ pub fn draw_zones<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
         // Opaque outline so the objective area reads at a glance.
         canvas.set_draw_color(Color::RGB(tint[0], tint[1], tint[2]));
         let _ = canvas.draw_rect(FRect::new(left, top, w, h));
+        // The zone's display label, inside its top-left corner — the board
+        // itself hints at what the zone is for, so the goal text never has to
+        // quote an internal id.
+        if !z.label.is_empty() {
+            draw_text(
+                canvas,
+                z.label,
+                (left + 4.0 * s) as i32,
+                (top + 4.0 * s) as i32,
+                Color::RGB(tint[0], tint[1], tint[2]),
+                2,
+            );
+        }
     }
     canvas.set_blend_mode(BlendMode::None);
 }
@@ -881,6 +905,7 @@ mod tests {
             y: 20,
             w: 40,
             h: 20,
+            label: "Cistern",
         }];
         let hud = HudState {
             level_name: "Test Level",
@@ -931,6 +956,15 @@ mod tests {
             .iter()
             .any(|&x| surface_pixel_rgb(&surface, x, 880) == cyan);
         assert!(on_outline, "zone outline not found at left edge");
+        // Zone label: "Cistern" drawn inside the zone's top-left corner —
+        // glyph pixels appear in cyan near the rect's top edge (label origin
+        // (400 + 16, 840 + 16), scale 2; 'C' row 1 cols 1–4 → x ≈ 420–427,
+        // y ≈ 848–850).
+        let label_px = cyan;
+        let has_label = (416..440u32).any(|x|
+            (844..860u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px)
+        );
+        assert!(has_label, "zone label not found inside the zone rect");
 
         // --- win/lose overlay (B2): panel stars ---
         use crate::OverlayState;

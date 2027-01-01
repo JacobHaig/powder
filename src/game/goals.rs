@@ -22,6 +22,11 @@ use crate::world::World;
 /// Covers cells `x in [x, x+w)`, `y in [y, y+h)`. Zones are referenced from
 /// [`GoalSpec`] variants by `id`; the level file defines them and the
 /// front-end draws a tinted overlay so the player sees the objective area.
+///
+/// `label` is an optional player-facing display name: when present the
+/// front-end draws it on the board over the zone and the goal progress
+/// strings use it instead of the internal `id` (which must never leak into
+/// the HUD). Absent ⇒ the id is shown, as before.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Zone {
     pub id: String,
@@ -29,6 +34,8 @@ pub struct Zone {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// What the player must achieve in a level.
@@ -122,8 +129,30 @@ pub enum GoalOutcome {
 /// Tick thresholds for the three star ratings. A level's stars are awarded by
 /// comparing ticks used against these (fewer ticks ⇒ more stars); the shell
 /// decides the exact award rule.
+///
+/// Note: for fixed-tick goals (`KeepAlive`, `Contain`) every win settles at
+/// the same tick, so tick thresholds alone cannot rate skill — such levels
+/// may carry a [`SurvivalStars`] table instead (the level's `survival_stars`
+/// field).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StarThresholds {
+    pub one: u32,
+    pub two: u32,
+    pub three: u32,
+}
+
+/// Minimum-count thresholds for rating a fixed-tick (`KeepAlive`) win by
+/// *how cleanly the goal was met* instead of by ticks: at the win tick the
+/// protected element's surviving count is compared against these. A win
+/// already guarantees `min_count` survivors, so `one` should sit at (or just
+/// above) `min_count` — every win then earns at least 1★, while a near-pristine
+/// defence (almost nothing lost) earns 3★. Stars reflect skill, not mere
+/// survival.
+///
+/// Award rule (shell side): 3★ if count ≥ `three`, 2★ if count ≥ `two`,
+/// otherwise 1★.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurvivalStars {
     pub one: u32,
     pub two: u32,
     pub three: u32,
@@ -143,6 +172,9 @@ pub struct GoalEvaluator {
     goal: GoalSpec,
     /// Zone id -> rect, resolved at construction.
     zones: HashMap<String, (i32, i32, i32, i32)>,
+    /// Zone id -> player-facing label (only zones that carry one), used by the
+    /// progress strings so internal ids never leak into the HUD.
+    zone_labels: HashMap<String, String>,
     /// Sticky final outcome once settled.
     settled: Option<GoalOutcome>,
 }
@@ -154,14 +186,29 @@ impl GoalEvaluator {
     /// Transform). Zone ids are resolved here; a zoneless-goal check happens
     /// at evaluate time (unknown id ⇒ Lost, never panic).
     pub fn new(goal: &GoalSpec, zones: &[Zone]) -> Self {
-        let zones = zones
+        let zone_labels: HashMap<String, String> = zones
+            .iter()
+            .filter_map(|z| z.label.as_ref().map(|l| (z.id.clone(), l.clone())))
+            .collect();
+        let zones: HashMap<String, (i32, i32, i32, i32)> = zones
             .iter()
             .map(|z| (z.id.clone(), (z.x, z.y, z.w, z.h)))
             .collect();
         GoalEvaluator {
             goal: goal.clone(),
             zones,
+            zone_labels,
             settled: None,
+        }
+    }
+
+    /// How a zone is named in player-facing progress strings: its display
+    /// label when the level defines one, otherwise the quoted internal id
+    /// (the pre-label behaviour).
+    fn zone_name(&self, id: &str) -> String {
+        match self.zone_labels.get(id) {
+            Some(label) => label.clone(),
+            None => format!("'{}'", id),
         }
     }
 
@@ -201,7 +248,13 @@ impl GoalEvaluator {
                     GoalOutcome::Won
                 } else {
                     GoalOutcome::InProgress {
-                        progress: format!("{}/{} {} in '{}'", count, need, element.name(), zone),
+                        progress: format!(
+                            "{}/{} {} in {}",
+                            count,
+                            need,
+                            element.name(),
+                            self.zone_name(zone)
+                        ),
                     }
                 }
             }
@@ -256,15 +309,19 @@ impl GoalEvaluator {
                 let count = self.count_in_zone(world, rect, element);
                 if count > 0 {
                     GoalOutcome::Lost {
-                        reason: format!("{} entered the protected zone '{}'", element.name(), zone),
+                        reason: format!(
+                            "{} entered the protected zone {}",
+                            element.name(),
+                            self.zone_name(zone)
+                        ),
                     }
                 } else if tick >= *until_tick {
                     GoalOutcome::Won
                 } else {
                     GoalOutcome::InProgress {
                         progress: format!(
-                            "zone '{}' clean — {} ticks to go",
-                            zone,
+                            "zone {} clean — {} ticks to go",
+                            self.zone_name(zone),
                             until_tick.saturating_sub(tick)
                         ),
                     }
@@ -357,6 +414,7 @@ mod tests {
             y: 4,
             w: 4,
             h: 4,
+            label: None,
         }];
         let goal = GoalSpec::ZoneFill {
             zone: "outlet".into(),
@@ -465,6 +523,7 @@ mod tests {
             y: 10,
             w: 3,
             h: 3,
+            label: Some("Garden".into()),
         }];
         let goal = GoalSpec::Contain {
             element: ParticalType::Water,
@@ -473,7 +532,14 @@ mod tests {
         };
         let mut ev = GoalEvaluator::new(&goal, &zones);
 
-        assert!(is_in_progress(&ev.evaluate(&world, 49)));
+        // The progress line names the zone by its label, never the internal id.
+        match ev.evaluate(&world, 49) {
+            GoalOutcome::InProgress { progress } => {
+                assert!(progress.contains("Garden"), "{}", progress);
+                assert!(!progress.contains("home"), "{}", progress);
+            }
+            other => panic!("expected InProgress, got {:?}", other),
+        }
         assert!(matches!(ev.evaluate(&world, 50), GoalOutcome::Won));
     }
 
@@ -486,6 +552,7 @@ mod tests {
             y: 10,
             w: 3,
             h: 3,
+            label: None,
         }];
         let goal = GoalSpec::Contain {
             element: ParticalType::Water,

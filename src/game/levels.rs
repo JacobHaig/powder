@@ -42,7 +42,7 @@ use rand::SeedableRng;
 use serde::{Deserialize, Serialize};
 
 use crate::chunk::{Chunk, CHUNK_SIZE};
-use crate::game::goals::{GoalSpec, StarThresholds, Zone};
+use crate::game::goals::{GoalSpec, StarThresholds, SurvivalStars, Zone};
 use crate::map::{Partical, ParticalType};
 use crate::world::World;
 
@@ -79,10 +79,33 @@ pub struct Level {
     pub terrain: Terrain,
     pub zones: Vec<Zone>,
     pub goal: GoalSpec,
+    /// Optional plain player-facing sentence saying what to do — the HUD
+    /// objective line. When absent the shell falls back to
+    /// [`GoalSpec::objective`], which may quote internal zone ids; reworked
+    /// levels set this so the HUD never leaks ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_sentence: Option<String>,
     pub palette: Vec<PaletteEntry>,
     /// Par tick count for scoring reference.
     pub par_ticks: u32,
     pub stars: StarThresholds,
+    /// Optional star table for fixed-tick (`KeepAlive`) goals: rates the win
+    /// by how many protected cells survived at the win tick instead of by
+    /// ticks (see [`SurvivalStars`]). Absent ⇒ the tick + quota-slack rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survival_stars: Option<SurvivalStars>,
+}
+
+impl Level {
+    /// The level's player-facing objective statement: the authored
+    /// `goal_sentence` when present, otherwise the goal spec's generated
+    /// text ([`GoalSpec::objective`]).
+    pub fn objective(&self) -> String {
+        match &self.goal_sentence {
+            Some(s) if !s.trim().is_empty() => s.clone(),
+            _ => self.goal.objective(),
+        }
+    }
 }
 
 /// Why a level could not be loaded or applied.
@@ -248,6 +271,19 @@ fn validate(level: &Level) -> Result<(), LevelError> {
         decode_rle(runs, level.size)?;
     }
 
+    // Survival-star table: ordered minimums (one ≤ two ≤ three). Only
+    // meaningful with a KeepAlive goal, but a mismatch there is a design
+    // error the authoring-side validator catches; here we only check the
+    // ordering.
+    if let Some(ss) = &level.survival_stars {
+        if !(ss.one <= ss.two && ss.two <= ss.three) {
+            return Err(LevelError::BadGoal(format!(
+                "survival_stars must satisfy one <= two <= three (got {} / {} / {})",
+                ss.one, ss.two, ss.three
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -278,12 +314,14 @@ mod tests {
                 y: 0,
                 w: 8,
                 h: 8,
+                label: None,
             }],
             goal: GoalSpec::ZoneFill {
                 zone: "outlet".into(),
                 element: ParticalType::Water,
                 need: 10,
             },
+            goal_sentence: None,
             palette: vec![PaletteEntry {
                 element: ParticalType::Water,
                 quota: 60,
@@ -294,6 +332,7 @@ mod tests {
                 two: 450,
                 three: 300,
             },
+            survival_stars: None,
         }
     }
 
@@ -333,6 +372,41 @@ mod tests {
         let json = serde_json::to_string(&level).unwrap();
         let back: Level = serde_json::from_str(&json).unwrap();
         assert_eq!(back, level);
+        // Absent optional fields stay absent in the JSON (backward-compatible
+        // level files without goal_sentence / survival_stars still load).
+        assert!(!json.contains("goal_sentence"), "{}", json);
+        assert!(!json.contains("survival_stars"), "{}", json);
+    }
+
+    #[test]
+    fn objective_prefers_the_authored_sentence() {
+        let mut level = sample_level();
+        // No sentence: falls back to the goal spec's generated text.
+        assert_eq!(level.objective(), level.goal.objective());
+        // Sentence present: it wins, and round-trips through JSON.
+        level.goal_sentence = Some("Fill the outlet with water.".into());
+        assert_eq!(level.objective(), "Fill the outlet with water.");
+        let json = serde_json::to_string(&level).unwrap();
+        assert!(json.contains("goal_sentence"), "{}", json);
+        let back: Level = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.objective(), "Fill the outlet with water.");
+    }
+
+    #[test]
+    fn survival_stars_must_be_ordered() {
+        let mut level = sample_level();
+        level.survival_stars = Some(SurvivalStars {
+            one: 300,
+            two: 200,
+            three: 100,
+        });
+        assert!(matches!(validate(&level), Err(LevelError::BadGoal(_))));
+        level.survival_stars = Some(SurvivalStars {
+            one: 100,
+            two: 200,
+            three: 300,
+        });
+        assert!(validate(&level).is_ok());
     }
 
     #[test]
@@ -419,6 +493,7 @@ mod tests {
             y: 0,
             w: 1,
             h: 1,
+            label: None,
         });
         std::fs::write(&path, serde_json::to_string(&dup_zones).unwrap()).unwrap();
         assert!(matches!(load_level(&path), Err(LevelError::BadGoal(_))));
