@@ -647,47 +647,83 @@ fn scenario_steam_and_stone(level: &Level, pour: bool) -> Outcome {
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("rock Transform won at tick {} but par is {}", t, level.par_ticks),
+            details: format!(
+                "rock Transform won at tick {} but par is {}",
+                t, level.par_ticks
+            ),
         },
         None => Outcome {
             status: Status::Fail,
-            details: format!(
-                "rock never reached {} (have {}; pour={})",
-                need, rock, pour
-            ),
+            details: format!("rock never reached {} (have {}; pour={})", need, rock, pour),
         },
     }
 }
 
 /// L8 The Oil Cache (reworked) — no-defense must be losable (lava reaches the
-/// vault and burns the oil below `min_count`); a scripted rock berm on a middle
-/// tread must hold the cascade and win at `until_tick`. The win also reports
-/// the surviving oil count — the reworked level's star rule rates the defence
-/// by that count (`survival_stars`), not by ticks.
+/// vault and burns the oil below `min_count`); the scripted rock berm on a
+/// middle tread must hold the cascade and win at `until_tick`. The winnable
+/// run IS the shared winning-run script (`powder::game::runs::
+/// oil_cache_berm_run`) — the same script the enforced start/mid/end capture
+/// path steps to the win — so the playtest verdict and the progression
+/// pictures can never disagree. The win also reports the surviving oil count
+/// — the level's star rule rates the defence by that count
+/// (`survival_stars`), not by ticks.
 fn scenario_oil_cache(level: &Level, defend: bool) -> Outcome {
-    use crate::levels::{
-        OIL_CACHE_BERM_X, OIL_CACHE_BERM_Y0, OIL_CACHE_BERM_Y1, OIL_CACHE_VAULT_W, OIL_CACHE_VAULT_X0,
-    };
+    use crate::levels::{OIL_CACHE_VAULT_W, OIL_CACHE_VAULT_X0};
     let mut world = build_world(level);
+    let oil_start = count_type(&world, &ParticalType::Oil);
+    if defend {
+        let report = powder::game::runs::oil_cache_berm_run(level, &mut world, None);
+        let oil_end = count_type(&world, &ParticalType::Oil);
+        // The reworked star rule: surviving oil at the win tick.
+        let star_note = match level_survival_stars(level) {
+            Some(ss) => format!(
+                " (survival stars: {} → {}★)",
+                oil_end,
+                if (oil_end as u32) >= ss.three {
+                    3
+                } else if (oil_end as u32) >= ss.two {
+                    2
+                } else {
+                    1
+                }
+            ),
+            None => String::new(),
+        };
+        return match report.won_at {
+            Some(t) if t <= level.par_ticks => Outcome {
+                status: Status::Pass,
+                details: format!(
+                    "scripted berm held: Won at tick {} with oil {} → {} ⇒ winnable{} [{}]",
+                    t, oil_start, oil_end, star_note, report.notes
+                ),
+            },
+            Some(t) => Outcome {
+                status: Status::Fail,
+                details: format!(
+                    "scripted berm held: Won at tick {} but par is {}",
+                    t, level.par_ticks
+                ),
+            },
+            None => Outcome {
+                status: Status::Fail,
+                details: format!(
+                    "scripted berm failed to hold the cascade (geometry/quota needs 
+                     tuning) — [{}]",
+                    report.notes
+                ),
+            },
+        };
+    }
+    // No-defense run: untouched, the goal must NOT win (losability).
     let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
     let until = match &level.goal {
         powder::game::goals::GoalSpec::KeepAlive { until_tick, .. } => *until_tick as u32,
         _ => unreachable!(),
     };
-    let oil_start = count_type(&world, &ParticalType::Oil);
     let mut traj: Vec<String> = Vec::new();
     let mut reached_cache: Option<u32> = None;
     for tick in 0..=until {
-        if defend && tick == 20 {
-            // Block the cascade partway down: a 12-tall rock wall on the right
-            // edge of the step-9 tread (tread y 111, x 66–69), catching the
-            // flow falling off step 8. The step above's rock body blocks lava
-            // oozing back uphill, so the flow pools on the tread behind the
-            // wall and never reaches the vault. (12 rock of the 60 quota.)
-            for y in OIL_CACHE_BERM_Y0..=OIL_CACHE_BERM_Y1 {
-                world.spawn_at(OIL_CACHE_BERM_X, y, ParticalType::Rock);
-            }
-        }
         update(&mut world);
         if tick % 100 == 0 {
             traj.push(format!(
@@ -697,7 +733,7 @@ fn scenario_oil_cache(level: &Level, defend: bool) -> Outcome {
                 count_type(&world, &ParticalType::Lava)
             ));
         }
-        // Detect lava reaching the oil vault interior (x 90–190, y 16–32).
+        // Detect lava reaching the oil vault interior.
         if reached_cache.is_none()
             && count_in_rect(
                 &world,
@@ -712,51 +748,19 @@ fn scenario_oil_cache(level: &Level, defend: bool) -> Outcome {
         }
         match ev.evaluate(&world, tick) {
             GoalOutcome::Lost { reason } => {
-                if defend {
-                    return Outcome {
-                        status: Status::Fail,
-                        details: format!(
-                            "scripted berm leaked: Lost at tick {} — {} (geometry/quota needs 
-                             tuning) [{}]",
-                            tick, reason, traj.join(" ")
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Pass,
                     details: format!(
                         "no defense: Lost at tick {} — {} (lava reached the cache ⇒ losable; 
                          first lava in the basin tick {:?}) [{}]",
-                        tick, reason, reached_cache, traj.join(" ")
+                        tick,
+                        reason,
+                        reached_cache,
+                        traj.join(" ")
                     ),
                 };
             }
             GoalOutcome::Won => {
-                if defend {
-                    let oil_end = count_type(&world, &ParticalType::Oil);
-                    // The reworked star rule: surviving oil at the win tick.
-                    let star_note = match level_survival_stars(level) {
-                        Some(ss) => format!(
-                            " (survival stars: {} → {}★)",
-                            oil_end,
-                            if (oil_end as u32) >= ss.three {
-                                3
-                            } else if (oil_end as u32) >= ss.two {
-                                2
-                            } else {
-                                1
-                            }
-                        ),
-                        None => String::new(),
-                    };
-                    return Outcome {
-                        status: Status::Pass,
-                        details: format!(
-                            "scripted berm held: Won at tick {} with oil {} → {} ⇒ winnable{} [{}]",
-                            tick, oil_start, oil_end, star_note, traj.join(" ")
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Fail,
                     details: format!(
@@ -776,132 +780,45 @@ fn scenario_oil_cache(level: &Level, defend: bool) -> Outcome {
 }
 
 /// L9 Acid Bath (reworked, two-gate cascade) — winnable: dissolve gate A
-/// (acid poured above it, rotated across its width) so the reservoir drains
-/// east onto the shelf cascade and fills the mid basin; then dissolve gate B
-/// from its DRY (east) side — acid rests on the mass-C top and eats the wood
-/// plug's face at the waterline, never entering the basin — so the basin
-/// drains down the second cascade into the cistern. ZoneFill Water wins at
-/// ≥ `need`. Both gates must fall: the basin's rock wall above the plug makes
-/// overflow impossible, so there is no bypass.
-fn scenario_acid_bath(level: &Level, pour: bool) -> Outcome {
-    use crate::levels::{
-        ACID_CISTERN_W, ACID_CISTERN_X, ACID_GATE_A_POUR_Y, ACID_GATE_A_W, ACID_GATE_A_X,
-        ACID_GATE_B_POUR_X, ACID_GATE_B_POUR_Y, ACID_GATE_B_W,
-    };
+/// (acid poured above it, rotated across its width) so the deep reservoir
+/// spills into the gap behind gate B; then dissolve gate B so the whole stored
+/// body lets go as one dense torrent down the vertical waterfall into the
+/// cistern. ZoneFill Water wins at ≥ `need`. Both gates must fall: there is no
+/// bypass around a gate pair at the mesa's east edge.
+///
+/// The winnable run IS the shared winning-run script (`powder::game::runs::
+/// acid_bath_two_gate_run`) — the same script the enforced start/mid/end
+/// capture path steps to the win.
+fn scenario_acid_bath(level: &Level) -> Outcome {
     let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
-        _ => unreachable!(),
-    };
+    let report = powder::game::runs::acid_bath_two_gate_run(level, &mut world, None);
     let acid_quota = level
         .palette
         .iter()
         .find(|p| p.element == ParticalType::Acid)
         .map(|p| p.quota as u64)
         .unwrap_or(0);
-    let mut poured_a = 0u64;
-    let mut poured_b = 0u64;
-    let mut gate_a_open = false;
-    let mut gate_a_done = false;
-    let mut gate_b_open = false;
-    let mut won_at: Option<u32> = None;
-    let mut peak = 0usize;
-    // Two-phase pour, mirroring the level's two staged gates. First dissolve
-    // gate A so the deep reservoir spills into the gap between the gates (where
-    // gate B holds it); then dissolve gate B so the whole stored body lets go as
-    // one dense torrent down the vertical waterfall. The reservoir is deep
-    // (2358 cells) precisely so its breach drains as a crowd — dense water flows
-    // instead of freezing on the flat (the L2 liquid quirk).
-    for tick in 0..=1400u32 {
-        if pour {
-            if !gate_a_done && poured_a < acid_quota {
-                // Rotate acid across gate A's width (x 171–174, top y 190): one
-                // cell per tick above the gate, eating straight down through the
-                // wood so the breach follows the dropping waterline.
-                let cx =
-                    (ACID_GATE_A_X as usize + (tick as usize) % ACID_GATE_A_W as usize) as i32;
-                world.spawn_at(cx, ACID_GATE_A_POUR_Y, ParticalType::Acid);
-                poured_a += 1;
-                if count_in_rect(&world, 175, 171, 3, 18, &ParticalType::Water) > 0 {
-                    gate_a_open = true;
-                }
-                // Stop feeding gate A once it is breached through (the reservoir
-                // has spilled into the gap) and a little more has been poured to
-                // deepen the breach — or after a hard cap.
-                let reservoir = count_in_rect(&world, 40, 171, 131, 18, &ParticalType::Water);
-                if (gate_a_open && reservoir < 900) || poured_a >= 260 {
-                    gate_a_done = true;
-                }
-            }
-            if gate_a_done && poured_a + poured_b < acid_quota {
-                // Rotate acid across gate B's top (x 178–181, poured at y 192
-                // above the gate top y 190): it eats straight down through the
-                // wood. Keep feeding until the quota is spent so the breach
-                // reaches the gate bottom and the stored body drains steadily.
-                let cx = (ACID_GATE_B_POUR_X as usize + ((tick / 5) as usize) % ACID_GATE_B_W as usize)
-                    as i32;
-                world.spawn_at(cx, ACID_GATE_B_POUR_Y, ParticalType::Acid);
-                poured_b += 1;
-                // Water past gate B = it has dropped off the mesa edge (x 182)
-                // and is falling down the waterfall chasm toward the cistern.
-                if !gate_b_open && count_in_rect(&world, 182, 16, 59, 120, &ParticalType::Water) > 0 {
-                    gate_b_open = true;
-                }
-            }
-        }
-        update(&mut world);
-        let z = count_in_rect(
-            &world,
-            ACID_CISTERN_X,
-            16,
-            ACID_CISTERN_W,
-            18,
-            &ParticalType::Water,
-        );
-        peak = peak.max(z);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() && tick > won_at.unwrap() + 30 {
-            break;
-        }
-    }
-    let poured = poured_a + poured_b;
-    let slack_ok = acid_quota.saturating_sub(poured) * 10 >= acid_quota;
-    match won_at {
+    match report.won_at {
         Some(t) if t <= level.par_ticks => Outcome {
             status: Status::Pass,
             details: format!(
-                "pour={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern; \
-                 {} acid poured of {} (gate A {} / gate B {}, 3★ slack {})",
-                pour,
-                t,
-                level.par_ticks,
-                peak,
-                poured,
-                acid_quota,
-                if gate_a_open { "open" } else { "SHUT" },
-                if gate_b_open { "open" } else { "SHUT" },
-                if slack_ok { "ok" } else { "MISS" }
+                "pour=true : cistern ZoneFill won at tick {} (par {}); {} acid poured of {}; \
+                 [{}]",
+                t, level.par_ticks, report.material_placed, acid_quota, report.notes
             ),
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+            details: format!(
+                "cistern ZoneFill won at tick {} but par is {}",
+                t, level.par_ticks
+            ),
         },
         None => Outcome {
             status: Status::Fail,
             details: format!(
-                "cistern never reached {} water (peak {}; {} acid poured; gates {}{}; pour={})",
-                need,
-                peak,
-                poured,
-                if gate_a_open { "A open " } else { "A shut " },
-                if gate_b_open { "B open" } else { "B shut" },
-                pour
+                "two-gate cascade never filled the cistern (geometry/quota needs tuning) — [{}]",
+                report.notes
             ),
         },
     }
@@ -962,7 +879,10 @@ fn scenario_green_clog(level: &Level, pour: bool) -> Outcome {
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+            details: format!(
+                "cistern ZoneFill won at tick {} but par is {}",
+                t, level.par_ticks
+            ),
         },
         None => Outcome {
             status: Status::Fail,
@@ -1024,7 +944,10 @@ fn scenario_sprouts(level: &Level, water: bool) -> Outcome {
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("plant GrowTo won at tick {} but par is {}", t, level.par_ticks),
+            details: format!(
+                "plant GrowTo won at tick {} but par is {}",
+                t, level.par_ticks
+            ),
         },
         None => Outcome {
             status: Status::Fail,
@@ -1083,7 +1006,10 @@ fn scenario_blast_ridge(level: &Level, blast: bool) -> Outcome {
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("cistern ZoneFill won at tick {} but par is {}", t, level.par_ticks),
+            details: format!(
+                "cistern ZoneFill won at tick {} but par is {}",
+                t, level.par_ticks
+            ),
         },
         None => Outcome {
             status: Status::Fail,
@@ -1306,7 +1232,10 @@ pub fn run(args: &[String]) -> i32 {
                 ),
             ],
             8 => vec![
-                ("no-defense (must be losable)", scenario_oil_cache(&level, false)),
+                (
+                    "no-defense (must be losable)",
+                    scenario_oil_cache(&level, false),
+                ),
                 (
                     "scripted-berm (must be winnable)",
                     scenario_oil_cache(&level, true),
@@ -1314,8 +1243,8 @@ pub fn run(args: &[String]) -> i32 {
             ],
             9 => vec![
                 (
-                    "acid-on-bulkhead (must be winnable)",
-                    scenario_acid_bath(&level, true),
+                    "two-gate-cascade (must be winnable)",
+                    scenario_acid_bath(&level),
                 ),
                 (
                     "no-action (must not be winnable)",
@@ -1442,53 +1371,93 @@ fn debug_water_floor() {
 }
 
 /// L9 flow diagnostic: runs the winning script and reports the water count in
-/// each stage of the cascade every 50 ticks, so a stall (water pooling on a
-/// shelf, a gate not breaching) is visible.
+/// each stage of the cascade every 50 ticks, so a stall (water pooling on the
+/// mesa, a gate not breaching, the fall missing the cistern) is visible.
 fn debug_acid_bath() {
-    use crate::levels::{
-        ACID_GATE_A_POUR_Y, ACID_GATE_A_W, ACID_GATE_A_X, ACID_GATE_B_POUR_X, ACID_GATE_B_POUR_Y,
-        ACID_GATE_B_W,
+    use powder::game::runs::{
+        ACID_CISTERN_W, ACID_CISTERN_X, ACID_GAP_W, ACID_GAP_X, ACID_GATE_A_POUR_Y, ACID_GATE_A_W,
+        ACID_GATE_A_X, ACID_GATE_B_POUR_X, ACID_GATE_B_POUR_Y, ACID_GATE_B_W, ACID_RESERVOIR_H,
+        ACID_RESERVOIR_W, ACID_RESERVOIR_X, ACID_RESERVOIR_Y,
     };
-    const REGIONS: [(&str, i32, i32, i32, i32); 8] = [
-        ("reservoir", 40, 171, 131, 13),
-        ("mesa-run", 175, 171, 6, 13),
-        ("shelfA", 181, 151, 12, 6),
-        ("shelfB", 193, 131, 12, 6),
-        ("drop", 205, 91, 10, 40),
-        ("basin", 215, 91, 66, 40),
-        ("fall", 285, 40, 8, 50),
-        ("cistern", 285, 16, 59, 18),
+    const REGIONS: [(&str, i32, i32, i32, i32); 5] = [
+        (
+            "reservoir",
+            ACID_RESERVOIR_X,
+            ACID_RESERVOIR_Y,
+            ACID_RESERVOIR_W,
+            ACID_RESERVOIR_H,
+        ),
+        (
+            "gap",
+            ACID_GAP_X,
+            ACID_RESERVOIR_Y,
+            ACID_GAP_W,
+            ACID_RESERVOIR_H,
+        ),
+        ("fall", ACID_CISTERN_X, 16, ACID_CISTERN_W, 120),
+        ("cistern", ACID_CISTERN_X, 16, ACID_CISTERN_W, 18),
+        ("total-water", 0, 0, 500, 250),
     ];
     let root = crate::find_repo_root();
     let path = root.join("levels").join("09-acid-bath.json");
     let level = powder::game::levels::load_level(&path).expect("load");
     let mut world = build_world(&level);
-    let mut acid = 620u32;
+    let acid_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Acid)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
     let mut poured_a = 0u64;
+    let mut poured_b = 0u64;
     let mut gate_a_open = false;
     let mut gate_a_done = false;
     let mut gate_b_open = false;
-    for t in 0..1400u64 {
-        // Two-phase pour (mirrors the scenario): feed gate A until the basin
-        // stocks a crowd, then breach gate B.
-        if !gate_a_done && acid > 0 {
+    for t in 0..powder::game::runs::ACID_MAX_TICKS {
+        // Two-phase pour (mirrors the shared script): feed gate A until it is
+        // breached through (or the hard cap), then breach gate B.
+        if !gate_a_done && poured_a < acid_quota {
             let cx = (ACID_GATE_A_X as usize + (t as usize) % ACID_GATE_A_W as usize) as i32;
             world.spawn_at(cx, ACID_GATE_A_POUR_Y, ParticalType::Acid);
-            acid -= 1;
             poured_a += 1;
-            if count_in_rect(&world, 175, 171, 6, 13, &ParticalType::Water) > 0 {
+            if !gate_a_open
+                && count_in_rect(
+                    &world,
+                    ACID_GAP_X,
+                    ACID_RESERVOIR_Y,
+                    ACID_GAP_W,
+                    ACID_RESERVOIR_H,
+                    &ParticalType::Water,
+                ) > 0
+            {
                 gate_a_open = true;
             }
-            let basin = count_in_rect(&world, 205, 91, 76, 40, &ParticalType::Water);
-            if basin >= 130 || poured_a >= 420 {
+            let reservoir = count_in_rect(
+                &world,
+                ACID_RESERVOIR_X,
+                ACID_RESERVOIR_Y,
+                ACID_RESERVOIR_W,
+                ACID_RESERVOIR_H,
+                &ParticalType::Water,
+            );
+            if (gate_a_open && reservoir < 2300) || poured_a >= 260 {
                 gate_a_done = true;
             }
-        } else if acid > 0 {
+        } else if poured_a + poured_b < acid_quota {
             let cx =
                 (ACID_GATE_B_POUR_X as usize + ((t / 5) as usize) % ACID_GATE_B_W as usize) as i32;
             world.spawn_at(cx, ACID_GATE_B_POUR_Y, ParticalType::Acid);
-            acid -= 1;
-            if !gate_b_open && count_in_rect(&world, 285, 20, 8, 70, &ParticalType::Water) > 0 {
+            poured_b += 1;
+            if !gate_b_open
+                && count_in_rect(
+                    &world,
+                    ACID_CISTERN_X,
+                    16,
+                    ACID_CISTERN_W,
+                    120,
+                    &ParticalType::Water,
+                ) > 0
+            {
                 gate_b_open = true;
             }
         }
@@ -1503,12 +1472,10 @@ fn debug_acid_bath() {
                     )
                 })
                 .collect();
-            let total = count_in_rect(&world, 0, 0, 500, 250, &ParticalType::Water);
             println!(
-                "t{}: acid={} totalWater={} gates=[A:{} B:{}] {}",
+                "t{}: acid_left={} gates=[A:{} B:{}] {}",
                 t,
-                acid,
-                total,
+                acid_quota.saturating_sub(poured_a + poured_b),
                 gate_a_open,
                 gate_b_open,
                 counts.join(" ")

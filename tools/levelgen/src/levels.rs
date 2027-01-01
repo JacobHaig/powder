@@ -531,7 +531,10 @@ pub fn steam_and_stone() -> LevelFile {
             need: 30,
         },
         goal_sentence: None,
-        palette: vec![PaletteEntry::new("Lava", 60), PaletteEntry::new("Water", 60)],
+        palette: vec![
+            PaletteEntry::new("Lava", 60),
+            PaletteEntry::new("Water", 60),
+        ],
         par_ticks: 500,
         stars: Stars {
             one: 900,
@@ -552,18 +555,24 @@ pub fn steam_and_stone() -> LevelFile {
 /// before the flow reaches the vault. Teaches: lava ignites oil, protection
 /// under a deadline.
 ///
-/// Rework notes (the manager's five findings):
+/// Rework notes (the manager's findings, round 1 + round 2):
 /// * **Nothing under the palette bar.** The oil vault sits on a rock pedestal
 ///   (oil at y 16–18), clear of the bottom bar band (y 0–13); the campaign
 ///   view also reserves the bar band, so important content can never render
 ///   under it.
-/// * **The board reads as a place.** A cave-hollowed western cliff, the
-///   staircase shelves, the oil vault trough, a rock slope and eastern hills
-///   fill the visible board instead of a flat line at the bottom.
+/// * **The lava threat reads.** The pocket on the top plateau is now 6 wide ×
+///   8 tall (48 cells, 4× the old trickle) — a visible stream, not a few
+///   pixels. The cascade geometry (3-wide treads) is unchanged, so the proven
+///   per-step timing holds; the wider berm (`powder::game::runs`, 30 tall)
+///   holds the bigger pool the pocket forms behind it.
+/// * **No dead decoration.** The cave pockets (square holes that never
+///   interact), the rock slope and the eastern hills are gone; the play area
+///   fills the board instead — plateau + staircase west, and the oil vault
+///   trough (x 80–330) on a pedestal that runs to the east edge.
 /// * **Meaningful stars.** Fixed-tick wins all settle at tick 700, so the
 ///   tick rule handed out 3 stars for any win; this level instead carries
 ///   `survival_stars` — rated by how much oil survived at the win tick (a
-///   near-pristine berm keeps ~all 303 cells; a leaky one burns its way down
+///   near-pristine berm keeps ~all 753 cells; a leaky one burns its way down
 ///   toward the 150 floor).
 ///
 /// Design note (playtest-driven, `levelgen playtest --oil-cache-diag`):
@@ -584,18 +593,19 @@ pub const OIL_CACHE_STEP_W: i32 = 3;
 pub const OIL_CACHE_STEP_DROP: i32 = 11;
 pub const OIL_CACHE_X0: i32 = 30;
 pub const OIL_CACHE_TOP0: i32 = 210;
-/// The playtest defence: a 19-tall rock wall on the step-9 tread (tread y
-/// 111, x 57–59), catching the flow falling off step 8. It must stand well
-/// above the tread the lava pools on (a 12-cell trickle pools ~4 rows deep on
-/// a 3-wide tread) or the pool overtops it — a 12-tall berm leaked in
-/// playtest; 19 holds.
-pub const OIL_CACHE_BERM_X: i32 = 57;
-pub const OIL_CACHE_BERM_Y0: i32 = 112;
-pub const OIL_CACHE_BERM_Y1: i32 = 130;
-/// The oil vault: interior x 80–180, oil at y 16–18 on the pedestal top (y
-/// 15), rock walls x 79 / x 181.
+/// The lava pocket: 6 wide × 8 tall on the top plateau (x 27–32, y 211–218,
+/// 48 cells), held in by the wall at x 26 (see the builder). The pocket's
+/// east edge is the tread edge (x 32) — the flow oozes off it and cascades.
+pub const OIL_CACHE_LAVA_W: i32 = 6;
+pub const OIL_CACHE_LAVA_H: i32 = 8;
+/// The oil vault: interior x 80–330, oil at y 16–18 on the pedestal top (y
+/// 15), rock walls x 79 / x 331. The wide trough fills the board east of the
+/// staircase instead of leaving dead space.
 pub const OIL_CACHE_VAULT_X0: i32 = 80;
-pub const OIL_CACHE_VAULT_W: i32 = 101;
+pub const OIL_CACHE_VAULT_W: i32 = 251;
+/// The playtest defence berm lives with the shared winning-run script
+/// (`powder::game::runs`), so the playtest verdict and the progression
+/// captures place it at exactly the same cells.
 
 pub fn oil_cache() -> LevelFile {
     let mut g = Grid::new(500, 250);
@@ -611,9 +621,9 @@ pub fn oil_cache() -> LevelFile {
         let top = OIL_CACHE_TOP0 - i * OIL_CACHE_STEP_DROP;
         g.fill_rect(x0, 4, OIL_CACHE_STEP_W, top - 3, ParticalType::Rock);
     }
-    // Top-step left wall (holds the lava pocket on the top tread).
+    // Top-step left wall (x 26, holds the lava pocket on the plateau top).
     for y in OIL_CACHE_TOP0 + 1..OIL_CACHE_TOP0 + 12 {
-        g.set(OIL_CACHE_X0, y, ParticalType::Rock);
+        g.set(OIL_CACHE_X0 - 4, y, ParticalType::Rock);
     }
     // Cantilevered ledge off the last tread (x 69–71, tread y 67): the flow
     // oozes off the tread, lands on the ledge, and drops off its right edge
@@ -621,37 +631,36 @@ pub fn oil_cache() -> LevelFile {
     g.fill_rect(72, 64, 8, 3, ParticalType::Rock);
 
     // --- the oil vault on its pedestal (clear of the palette-bar band) ----
-    // Pedestal: rock mesa x 60–210, top y 15 — the vault trough sits on it so
-    // the oil (y 16–18) is well above the bar band (y 0–13).
-    g.fill_rect(60, 4, 151, 12, ParticalType::Rock);
-    // Vault trough: rock walls x 79 / x 181 (y 16–32); oil pooled x 80–180,
-    // y 16–18 (303 cells) on the pedestal top, headroom above for the lava.
+    // Pedestal: rock mesa x 60–499, top y 15 — the vault trough sits on it so
+    // the oil (y 16–18) is well above the bar band (y 0–13), and the ground
+    // runs to the east edge instead of leaving dead space.
+    g.fill_rect(60, 4, 440, 12, ParticalType::Rock);
+    // Vault trough: rock walls x 79 / x 331 (y 16–32); oil pooled x 80–330,
+    // y 16–18 (753 cells) on the pedestal top, headroom above for the lava.
     for y in 16..=32 {
         g.set(79, y, ParticalType::Rock);
-        g.set(181, y, ParticalType::Rock);
+        g.set(331, y, ParticalType::Rock);
     }
-    g.fill_rect(OIL_CACHE_VAULT_X0, 16, OIL_CACHE_VAULT_W, 3, ParticalType::Oil);
+    g.fill_rect(
+        OIL_CACHE_VAULT_X0,
+        16,
+        OIL_CACHE_VAULT_W,
+        3,
+        ParticalType::Oil,
+    );
 
-    // --- decorative ground: caves, slope, hills (fix 2 — the board reads) --
-    // Cave pockets hollowed into the cliff/staircase mass, all well below the
-    // lowest tread in their column range (so no cascade falls into one).
-    g.fill_rect(8, 60, 18, 30, ParticalType::Air); // west cave
-    g.fill_rect(36, 30, 22, 25, ParticalType::Air); // low cave
-    g.fill_rect(64, 20, 14, 20, ParticalType::Air); // foot cave
-    // Rock slope down from the pedestal's east edge (x 211–339, y 15 -> 4).
-    for x in 211..=339i32 {
-        let h = 15 - ((x - 211) * 11) / 128;
-        g.fill_rect(x, 4, 1, h - 3, ParticalType::Rock);
-    }
-    // Eastern hills (decorative ground east of the play area).
-    g.fill_rect(340, 4, 60, 26, ParticalType::Rock);
-    g.fill_rect(420, 4, 70, 40, ParticalType::Rock);
-    g.fill_rect(440, 10, 24, 18, ParticalType::Air); // hill cave
-
-    // --- the lava flow: a finite pocket on the top tread ------------------
-    // Small on purpose — a trickle ignites the cache, and the oil fire
-    // (25 %/tick spread) does the burning.
-    g.fill_rect(OIL_CACHE_X0 + 1, OIL_CACHE_TOP0 + 1, 2, 6, ParticalType::Lava);
+    // --- the lava flow: a wide pocket on the top plateau ------------------
+    // 6 wide × 8 tall (48 cells): the threat reads on the board, and the
+    // bigger pool behind the berm is what the 30-tall defence wall holds.
+    // The pocket's east edge is the tread edge — the flow oozes off it and
+    // cascades; the oil fire (25 %/tick spread) does the burning.
+    g.fill_rect(
+        OIL_CACHE_X0 - 3,
+        OIL_CACHE_TOP0 + 1,
+        OIL_CACHE_LAVA_W,
+        OIL_CACHE_LAVA_H,
+        ParticalType::Lava,
+    );
 
     LevelFile {
         name: "The Oil Cache".into(),
@@ -660,13 +669,20 @@ pub fn oil_cache() -> LevelFile {
         seed: 808,
         terrain: Terrain::Rle(g.rle()),
         zones: vec![],
+        // The wide trough holds 753 oil cells, so the protection floor moves
+        // up with it: a no-action run burns past 450 before tick 700 (measured:
+        // ~463 at t650, ~376 at t700 — losable with margin), a held berm keeps
+        // the cache pristine. The old 150 floor was tuned for the 303-cell
+        // trough.
         goal: Goal::KeepAlive {
             protect: "Oil".into(),
-            min_count: 150,
+            min_count: 450,
             until_tick: 700,
         },
+        // No em dash: FONT8X8 has no glyph for it (it rendered as a gap);
+        // the font-coverage test in render.rs fails the build if one returns.
         goal_sentence: Some(
-            "Keep the oil cache safe — block the lava cascade with rock walls before it reaches the oil."
+            "Keep the oil cache safe. Block the lava cascade with rock walls before it reaches the oil."
                 .into(),
         ),
         palette: vec![
@@ -680,12 +696,12 @@ pub fn oil_cache() -> LevelFile {
             three: 700,
         },
         // Fixed-tick win: rate the defence by surviving oil, not ticks.
-        // A pristine berm keeps all 303 cells; leaks burn the cache down
-        // toward the 150-cell floor.
+        // A pristine berm keeps all 753 cells; a leaky one burns toward the
+        // 450-cell protection floor.
         survival_stars: Some(SurvivalStars {
-            one: 150,
-            two: 240,
-            three: 290,
+            one: 450,
+            two: 600,
+            three: 730,
         }),
     }
 }
@@ -712,12 +728,17 @@ pub fn oil_cache() -> LevelFile {
 /// erase-everything goal always strands a cell or two. Teaches: acid dissolves
 /// wood, staged flow, quotas.
 ///
-/// Rework notes (the manager's five findings):
-/// * **Nothing under the palette bar.** The cistern zone sits at y 16–34 on its
+/// Rework notes (the manager's findings, round 1 + round 2):
+/// * **Nothing under the palette bar.** The cistern zone sits at y 16–33 on its
 ///   own pedestal; every water body (reservoir, gap stock, waterfall, cistern)
 ///   is at y ≥ 16, clear of the bar band (y 0–13).
-/// * **The board reads as a place.** A cave-hollowed mesa, the tall waterfall
-///   chasm and the cistern pedestal fill the board with real ground.
+/// * **The board fills.** Round 1 left the whole right half empty (the puzzle
+///   ended at x 241 of 500). Round 2 moves the play area east and widens it:
+///   the mesa now spans x 4–341 with the deep reservoir on top, the two gates
+///   sit at its east edge (x 331–341), and the cistern pedestal runs x 342–499
+///   to the board's edge — the puzzle itself fills the board.
+/// * **No dead decoration.** The mesa caves (square holes that never interact)
+///   are gone; nothing looks like part of the puzzle without being part of it.
 /// * **No id leak.** The zone carries the display label "Cistern" (drawn on the
 ///   board) and the level carries a plain `goal_sentence`; the progress line
 ///   reads "n/45 Water in Cistern".
@@ -733,64 +754,64 @@ pub fn oil_cache() -> LevelFile {
 /// eaten from the side would drill the rock under the pour point (the dissolve
 /// order checks the cell below first), but poured on top every dissolve target
 /// is wood.
-pub const ACID_GATE_A_X: i32 = 171; // wood gate A: x 171–174, y 171–190 (top 190)
-pub const ACID_GATE_A_W: i32 = 4;
-/// Acid pour point for gate A: above the gate top (y 190), rotated across its
-/// width.
-pub const ACID_GATE_A_POUR_Y: i32 = 192;
-pub const ACID_GATE_B_X: i32 = 178; // wood gate B: x 178–181, y 171–190 (top 190)
-pub const ACID_GATE_B_W: i32 = 4;
-/// Acid pour point for gate B: above the gate top (y 190), rotated across its
-/// width. Gate B sits 3 cells east of gate A (a x 175–177 gap) so the two are
-/// distinct bites, not one wall.
-pub const ACID_GATE_B_POUR_X: i32 = 178;
-pub const ACID_GATE_B_POUR_Y: i32 = 192;
-/// The cistern zone: x 182–240, y 16–34, at the foot of the waterfall on its
-/// pedestal (top y 15).
-pub const ACID_CISTERN_X: i32 = 182;
-pub const ACID_CISTERN_W: i32 = 59;
+/// The gate/cistern/reservoir geometry lives with the shared winning-run
+/// script (`powder::game::runs`), so the terrain, the playtest script and the
+/// progression captures agree on where the puzzle's moving parts are:
+/// gate A x 331–334, gap x 335–337, gate B x 338–341 (all y 171–190),
+/// reservoir x 5–330 y 171–188, cistern x 342–499.
+pub use powder::game::runs::{
+    ACID_CISTERN_W, ACID_CISTERN_X, ACID_GATE_A_W, ACID_GATE_A_X, ACID_GATE_B_W, ACID_GATE_B_X,
+    ACID_RESERVOIR_H, ACID_RESERVOIR_W, ACID_RESERVOIR_X, ACID_RESERVOIR_Y,
+};
 
 pub fn acid_bath() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
     // --- stage 1: the high mesa and its deep reservoir -------------------
-    // Mesa: rock x 20–181, y 4–170 (top y 170). Decorative caves hollow its
-    // body so the board reads as ground, not a white void.
-    g.fill_rect(20, 4, 162, 167, ParticalType::Rock);
-    g.fill_rect(60, 60, 50, 40, ParticalType::Air); // mesa cave (upper)
-    g.fill_rect(40, 20, 30, 25, ParticalType::Air); // mesa cave (lower)
-    // Reservoir trough on the mesa top: west wall x 39 (y 171–196); water
-    // pooled x 40–170, y 171–188 (surface y 188, 2358 cells). The reservoir is
-    // deliberately DEEP: when a gate breaches it drains as one dense torrent,
-    // and dense water flows instead of freezing on the flat (L2 quirk).
+    // Mesa: rock x 4–341, y 4–170 (top y 170) — solid ground filling the west
+    // two-thirds of the board (no cave pockets: square holes that never
+    // interact read as puzzle decoration and are left out).
+    g.fill_rect(4, 4, 338, 167, ParticalType::Rock);
+    // Reservoir trough on the mesa top: west wall x 4 (y 171–196); water
+    // pooled x 5–330, y 171–188 (surface y 188, 5868 cells). The reservoir is
+    // deliberately DEEP and wide: when a gate breaches it drains as one dense
+    // torrent, and dense water flows instead of freezing on the flat (L2
+    // quirk).
     for y in 171..=196 {
-        g.set(39, y, ParticalType::Rock);
+        g.set(ACID_RESERVOIR_X - 1, y, ParticalType::Rock);
     }
-    g.fill_rect(40, 171, 131, 18, ParticalType::Water);
-    // Gate A: the 4-wide wood wall damming the reservoir's east edge (y 171–
-    // 190, taller than the water surface y 188). Acid poured above it dissolves
-    // it down to the waterline and the reservoir spills east into the gap.
+    g.fill_rect(
+        ACID_RESERVOIR_X,
+        ACID_RESERVOIR_Y,
+        ACID_RESERVOIR_W,
+        ACID_RESERVOIR_H,
+        ParticalType::Water,
+    );
+    // Gate A: the 4-wide wood wall damming the reservoir's east edge (x
+    // 331–334, y 171–190, taller than the water surface y 188). Acid poured
+    // above it dissolves it down to the waterline and the reservoir spills
+    // east into the gap.
     g.fill_rect(ACID_GATE_A_X, 171, ACID_GATE_A_W, 20, ParticalType::Wood);
-    // Gate B: a second wood wall 3 cells east (x 178–181, y 171–190), leaving a
-    // x 175–177 gap between the gates. Dissolving gate A lets the reservoir into
-    // the gap, where gate B holds it; dissolving gate B releases the stored
-    // water — and the reservoir behind it — as one torrent. Two gates, two
-    // bites: the level's puzzle.
+    // Gate B: a second wood wall 3 cells east (x 338–341, y 171–190), leaving
+    // a x 335–337 gap between the gates. Dissolving gate A lets the reservoir
+    // into the gap, where gate B holds it; dissolving gate B releases the
+    // stored water — and the reservoir behind it — as one torrent. Two gates,
+    // two bites: the level's puzzle (praised in review — kept).
     g.fill_rect(ACID_GATE_B_X, 171, ACID_GATE_B_W, 20, ParticalType::Wood);
 
     // --- stage 2: the waterfall and the cistern --------------------------
-    // East of gate B the mesa ends (x 181) and a vertical waterfall chasm
-    // (x 182–240, y 16–170) drops ~154 cells straight down to the cistern. A
+    // East of gate B the mesa ends (x 341) and a vertical waterfall chasm
+    // (x 342–499, y 16–170) drops ~155 cells straight down to the cistern. A
     // free fall never stalls (the L2 quirk only freezes water trying to spread
     // across flat ground), so even a thin breach reliably reaches the cistern.
-    // The chasm is bounded west by the mesa face (x 181) and east by the rock
-    // wall x 241, which is also the cistern's east wall.
-    g.fill_rect(241, 4, 1, 167, ParticalType::Rock);
-    // Cistern: pedestal x 182–240 (top y 15) at the foot of the waterfall, so
+    // The chasm is bounded west by the mesa face (x 341); east the cistern
+    // pedestal runs to the board's edge (x 499), so the play area fills the
+    // board instead of leaving the right half empty.
+    // Cistern: pedestal x 342–499 (top y 15) at the foot of the waterfall, so
     // the water (y 16+) is clear of the palette-bar band. The zone is the
     // cistern itself; its label is drawn on the board.
-    g.fill_rect(182, 4, 59, 12, ParticalType::Rock);
+    g.fill_rect(ACID_CISTERN_X, 4, ACID_CISTERN_W, 12, ParticalType::Rock);
 
     LevelFile {
         name: "Acid Bath".into(),
@@ -811,8 +832,10 @@ pub fn acid_bath() -> LevelFile {
             element: "Water".into(),
             need: 45,
         },
+        // No em dash: FONT8X8 has no glyph for it (it rendered as a gap);
+        // the font-coverage test in render.rs fails the build if one returns.
         goal_sentence: Some(
-            "Acid eats wood — dissolve both wooden gates and let the reservoir wash down into the cistern."
+            "Acid eats wood. Dissolve both wooden gates and let the reservoir wash down into the cistern."
                 .into(),
         ),
         // Acid is consumed as it feeds (25 %/bite) and oozes off the gates'
@@ -892,8 +915,7 @@ pub fn green_clog() -> LevelFile {
 /// or above touches Water+Sand and sprouts into the air. The goal element is
 /// deliberately NOT in the palette (painting Plant would satisfy `GrowTo`
 /// without cultivating). Teaches: the water+sand growth interface, quotas.
-pub const SPROUT_SEED_X: [i32; 10] =
-    [70, 118, 166, 214, 262, 310, 358, 406, 454, 490 - 4];
+pub const SPROUT_SEED_X: [i32; 10] = [70, 118, 166, 214, 262, 310, 358, 406, 454, 490 - 4];
 
 pub fn sprouts() -> LevelFile {
     let mut g = Grid::new(500, 250);
@@ -1108,7 +1130,10 @@ mod tests {
         // Seeds are fixed per level (determinism contract): chapter 1 keeps
         // 101/202/303/404; chapters 2–3 follow the level number (505…1212).
         let seeds: Vec<u64> = built.iter().map(|l| l.seed).collect();
-        assert_eq!(seeds, vec![101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1212]);
+        assert_eq!(
+            seeds,
+            vec![101, 202, 303, 404, 505, 606, 707, 808, 909, 1010, 1111, 1212]
+        );
         // Chapters are contiguous and ordered: 1×4, then 2×4, then 3×4.
         let chapters: Vec<u32> = built.iter().map(|l| l.chapter).collect();
         assert_eq!(chapters, vec![1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
@@ -1124,8 +1149,7 @@ mod tests {
                 .iter()
                 .filter(|l| {
                     let cells = crate::level::decode_rle(l).unwrap();
-                    cells.iter().any(|c| *c == t)
-                        || l.palette.iter().any(|p| p.element == element)
+                    cells.iter().any(|c| *c == t) || l.palette.iter().any(|p| p.element == element)
                 })
                 .count();
             assert!(
