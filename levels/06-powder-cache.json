@@ -224,7 +224,7 @@
       "element": "Gunpowder"
     }
   },
-  "goal_sentence": "Burn every powder cache. Each needs its own fire. Light all five before the powder slumps.",
+  "goal_sentence": "Burn every powder cache. Each needs its own fire. One fire cannot reach the next cache.",
   "palette": [
     {
       "element": "Fire",

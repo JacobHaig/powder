@@ -585,15 +585,17 @@ pub fn powder_cache() -> LevelFile {
         },
         // No em dash / arrows: FONT8X8 has no glyph for them (the
         // font-coverage test in render.rs fails the build if one returns).
-        // Round-3 honesty fix: the old sentence contradicted itself ("each
-        // cache needs its own fire" vs "one spark chain-burns the rest").
-        // What the player really does: one fire per cache (the caches are 90
-        // apart, far beyond the radius-6 fuse reach — no cache can light
-        // another), and all five lit promptly: gunpowder slumps to its angle
-        // of repose within a few ticks, and a slumped cache can shed cells
-        // beyond the fuse reach, so a staggered light can strand cells.
+        // Paused-start honesty fix: the old sentence's "before the powder
+        // slumps" clause implied a reaction race, but every campaign level
+        // opens paused — the player places all five fires before the clock
+        // starts and the caches chain-detonate on start (human-speed audit:
+        // "no reaction race exists"), so the slumps threat it warned about
+        // does not exist for the player. What the sentence says now is the
+        // real puzzle: the caches sit 90 cells apart, far beyond the
+        // radius-6 fuse reach, so no fire chains to the next cache — each
+        // of the five needs its own fire.
         goal_sentence: Some(
-            "Burn every powder cache. Each needs its own fire. Light all five before the powder slumps."
+            "Burn every powder cache. Each needs its own fire. One fire cannot reach the next cache."
                 .into(),
         ),
         palette: vec![PaletteEntry::new("Fire", 5)],
