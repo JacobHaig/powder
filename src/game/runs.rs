@@ -325,28 +325,46 @@ pub const DRIP_GARDEN_MAX_TICKS: u32 = 800;
 
 // ---------------------------------------------------------------------------
 // L11 — Sprouts: the watered-seed cultivation (shared with the level
-// builder). A dense sowing of dry plant seeds rests on the contained sand
-// bed; the player brings the water. A seed touching Water+Sand sprouts into
-// the air — and the goal (GrowTo Plant) asks for enough growth to read on
-// the board: the garden visibly thickens instead of four stray sprouts.
+// builder). A dry sowing of plant seeds rests on TERRACED sand beds; the
+// player brings the water. A seed touching Water+Sand sprouts into the air
+// above its terrace — and the goal (GrowTo Plant) asks for enough growth to
+// read on the board.
+//
+// Why terraces (the round-3 visibility fix): on a single flat bed a wetted
+// seed can only grow into the air directly above/beside it, so the whole
+// garden is a 1-2-cell-tall band mixed in with the poured water — the end
+// picture reads as blue dots, not a garden (§5 growth is interface-local: a
+// plant cell only grows while IT touches both Water and Sand, so height has
+// to come from sand at height). Stepping the beds up east gives every terrace
+// its own wet seed row that sprouts UP into the air above it: the grown
+// garden is a stack of green bands climbing the terraces, clearly more
+// numerous and clearly visible at the win tick than the dry sowing at t0.
+// Water poured over the terraces lands as droplets on each bed (it freezes
+// on the flats instead of running off), wetting every terrace.
 // ---------------------------------------------------------------------------
 
-/// Seed positions: dry seeds resting on the sand bed (top y 26), one cell
-/// row at y 27, spread across the bed — a dense sowing (60 seeds, step 7)
-/// so the grown garden reads clearly (the old ten-seed sowing grew four
-/// cells and read as nothing).
-pub const SPROUT_SEED_X0: i32 = 70;
-pub const SPROUT_SEED_X1: i32 = 483;
-pub const SPROUT_SEED_STEP: i32 = 7;
-/// Seed row (y 27) and the water pour row (y 29 — just above the seed row:
-/// poured water lands on the seeds/bed at once and wets them fast; a pour
-/// from far above spreads thin and the growth ramp crawls — measured on
-/// L10, where the same fix doubled the sprout rate).
-pub const SPROUT_SEED_Y: i32 = 27;
-pub const SPROUT_WATER_Y: i32 = 29;
-/// Water cells poured per tick, rotating across the bed band — the player
-/// dumps water across the whole sowing; water never evaporates, so the
-/// persistent wet film keeps the garden growing after the pour ends.
+/// Terrace geometry: `SPROUT_TERRACE_STEPS` beds, each `SPROUT_TERRACE_W`
+/// wide, stepping up east by `SPROUT_TERRACE_RISE`. Step `i` occupies
+/// x [`SPROUT_TERRACE_X0`] + i*W .. +W-1 with its sand top at
+/// `SPROUT_TERRACE_BASE_Y` + i*RISE; its seed row is one cell above that.
+/// Solid sand fill from the bedrock up (stable, no angle-of-repose shed).
+pub const SPROUT_TERRACE_X0: i32 = 40;
+pub const SPROUT_TERRACE_W: i32 = 30;
+pub const SPROUT_TERRACE_RISE: i32 = 2;
+pub const SPROUT_TERRACE_STEPS: i32 = 15;
+pub const SPROUT_TERRACE_BASE_Y: i32 = 26;
+/// Seed spacing along each terrace surface (a dry sowing the player waters).
+pub const SPROUT_SEED_STEP: i32 = 3;
+/// Containing walls: west (x 38) holds the lowest terrace's water, east
+/// (x 490) holds the top terraces'. Both run from the bedrock past the
+/// highest water line so nothing spills into the palette-bar band.
+pub const SPROUT_WALL_WEST_X: i32 = 38;
+pub const SPROUT_WALL_EAST_X: i32 = 490;
+/// Water pour: [`SPROUT_POUR_PER_TICK`] cells per tick, rotating across the
+/// whole terrace band at [`SPROUT_POUR_Y`] (just above the top terrace) — the
+/// player sweeps water over the beds; droplets land on each terrace and wet
+/// its seeds. Water never evaporates, so the wet beds keep growing.
+pub const SPROUT_POUR_Y: i32 = 58;
 pub const SPROUT_POUR_PER_TICK: u32 = 6;
 /// Tick budget for the water-the-seeds script.
 pub const SPROUT_MAX_TICKS: u32 = 800;
@@ -454,6 +472,28 @@ fn count_in_rect(world: &World, x0: i32, y0: i32, w: i32, h: i32, t: &ParticalTy
         }
     });
     n
+}
+
+/// Vertical spread of a particle type: `(distinct rows, min y, max y)`. The
+/// win-run reports use this to prove the garden is a visible thicket (many
+/// rows climbing the terraces) and not a one-row band hiding under water.
+fn type_row_span(world: &World, t: &ParticalType) -> (usize, i32, i32) {
+    let mut rows: std::collections::BTreeSet<i32> = std::collections::BTreeSet::new();
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for (coord, chunk) in &world.chunks {
+        for (i, p) in chunk.cells.iter().enumerate() {
+            if p.partical_type == *t {
+                let cs = crate::chunk::CHUNK_SIZE as i32;
+                let y = coord.1 * cs + (i / cs as usize) as i32;
+                rows.insert(y);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let n = rows.len();
+    (n, min_y, max_y)
 }
 
 // ---------------------------------------------------------------------------
@@ -1469,14 +1509,15 @@ pub fn drip_garden_water_run(
 // ---------------------------------------------------------------------------
 
 /// Run the Sprouts winning script: pour the water quota
-/// ([`SPROUT_POUR_PER_TICK`] cells per tick) rotating across the bed band
-/// ([`SPROUT_WATER_Y`], x [`SPROUT_SEED_X0`]..=[`SPROUT_SEED_X1`]) until the
-/// quota is spent. A seed touching Water+Sand sprouts into the air and the
-/// wet film keeps spreading it; the goal (GrowTo Plant ≥ need) must settle
-/// Won by [`SPROUT_MAX_TICKS`].
+/// ([`SPROUT_POUR_PER_TICK`] cells per tick) sweeping across the whole terrace
+/// band at [`SPROUT_POUR_Y`] until the quota is spent. Water lands as droplets
+/// on each terrace bed; a seed touching Water+Sand sprouts UP into the air
+/// above its terrace, so the grown garden is a stack of green bands climbing
+/// the terraces. The goal (GrowTo Plant ≥ need) must settle Won by
+/// [`SPROUT_MAX_TICKS`].
 ///
 /// The middle capture moment is 5 ticks after the first sprout breaks — the
-/// watered seeds, the first growth, the rest of the bed still dry.
+/// watered seeds, the first growth, the rest of the beds still dry.
 ///
 /// `stop_after`, when set, halts the script after that tick (the capture path
 /// uses it to reproduce the middle moment deterministically).
@@ -1498,17 +1539,18 @@ pub fn sprouts_water_run(
     let mut mid_tick = None;
     let mut lost: Option<String> = None;
     let mut traj: Vec<String> = Vec::new();
-    let band = SPROUT_SEED_X1 - SPROUT_SEED_X0 + 1;
+    let band = SPROUT_TERRACE_STEPS * SPROUT_TERRACE_W;
     for tick in 0..=SPROUT_MAX_TICKS {
-        // Pour SPROUT_POUR_PER_TICK cells per tick, rotating across the bed
-        // band — water persists, so the wet film keeps the garden growing.
+        // Pour SPROUT_POUR_PER_TICK cells per tick, sweeping across the whole
+        // terrace band — droplets land on each bed and wet its seeds; water
+        // persists, so the wet beds keep the garden growing.
         for i in 0..SPROUT_POUR_PER_TICK {
             if poured >= water_quota {
                 break;
             }
             let idx = (tick * SPROUT_POUR_PER_TICK + i) % band as u32;
-            let px = SPROUT_SEED_X0 + idx as i32;
-            world.spawn_at(px, SPROUT_WATER_Y, ParticalType::Water);
+            let px = SPROUT_TERRACE_X0 + idx as i32;
+            world.spawn_at(px, SPROUT_POUR_Y, ParticalType::Water);
             poured += 1;
         }
         update(world);
@@ -1537,12 +1579,25 @@ pub fn sprouts_water_run(
         }
     }
     let plant_end = count_world(world, &ParticalType::Plant);
+    // Visibility proof: the garden must read as a thicket climbing the
+    // terraces — count the plant rows and their vertical span at the settle.
+    let (p_rows, p_min, p_max) = type_row_span(world, &ParticalType::Plant);
+    let water = count_world(world, &ParticalType::Water);
+    let (w_rows, w_min, w_max) = type_row_span(world, &ParticalType::Water);
     let mut notes = format!(
-        "water poured {} of {}; plant {} → {}; [{}]",
+        "water poured {} of {}; plant {} → {} across {} rows (y {}-{}); \
+         water {} across {} rows (y {}-{}); [{}]",
         poured,
         water_quota,
         plant_start,
         plant_end,
+        p_rows,
+        p_min,
+        p_max,
+        water,
+        w_rows,
+        w_min,
+        w_max,
         traj.join(" ")
     );
     if let Some(reason) = &lost {
