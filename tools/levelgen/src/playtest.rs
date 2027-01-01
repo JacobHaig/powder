@@ -163,7 +163,6 @@ fn scenario_grove_losable(level: &Level) -> Outcome {
     }
 }
 
-
 /// L3 core: place fires at ignition points; the EraseAll goal wins when the
 /// last wood cell burns. Returns the outcome details plus the win tick (None
 /// if the wood survived the tick budget).
@@ -280,7 +279,6 @@ fn scenario_dam_losable(level: &Level) -> Outcome {
         details: "goal never settled within the tick budget".into(),
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Chapter 2 scenarios (L5–L8) and chapter 3 scenarios (L9–L12).
@@ -710,10 +708,7 @@ pub fn run(args: &[String]) -> i32 {
                 ),
             ],
             2 => vec![
-                (
-                    "no-water (must be losable)",
-                    scenario_grove_losable(&level),
-                ),
+                ("no-water (must be losable)", scenario_grove_losable(&level)),
                 (
                     "scripted-waterfight (must be winnable)",
                     shared_win_scenario(
@@ -726,7 +721,11 @@ pub fn run(args: &[String]) -> i32 {
             3 => vec![
                 (
                     "ignite-5-pyres (must be winnable)",
-                    shared_win_scenario(&level, powder::game::runs::pyre_ignite_run, "pyre ignition"),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::pyre_ignite_run,
+                        "pyre ignition",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",
@@ -734,10 +733,7 @@ pub fn run(args: &[String]) -> i32 {
                 ),
             ],
             4 => vec![
-                (
-                    "no-dam (must be losable)",
-                    scenario_dam_losable(&level),
-                ),
+                ("no-dam (must be losable)", scenario_dam_losable(&level)),
                 (
                     "scripted-mouth-plug (must be winnable)",
                     shared_win_scenario(

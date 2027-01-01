@@ -303,8 +303,8 @@ pub const DRIP_GARDEN_SEED_STEP: i32 = 5;
 /// garden faster than watered growth can ramp). One well per seed column,
 /// spread across the bed: a moderate, readable seep.
 pub const DRIP_GARDEN_ACID_CLUSTERS: [i32; 26] = [
-    115, 125, 135, 145, 155, 165, 175, 185, 195, 205, 215, 225, 235, 245, 255, 265, 275, 285,
-    295, 305, 315, 325, 335, 345, 355, 365,
+    115, 125, 135, 145, 155, 165, 175, 185, 195, 205, 215, 225, 235, 245, 255, 265, 275, 285, 295,
+    305, 315, 325, 335, 345, 355, 365,
 ];
 /// The bed's sand layer: y 28-30 (3 rows) over a rock base (y 16-27) — deep
 /// enough for the seeds' growth contact, shallow enough that a seep cluster
