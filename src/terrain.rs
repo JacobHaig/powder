@@ -73,8 +73,11 @@ const DOMAIN_CAVE: u64 = 0x37B8_D2E5_19F4_6A20;
 const DOMAIN_CAVE_FLOOR: u64 = 0x61C4_8B02_D95E_1F73;
 const DOMAIN_CAVE_GRAIN: u64 = 0xB2E7_5A90_4C18_6D3F;
 const DOMAIN_STRATA: u64 = 0x4F86_2D17_C05A_9B6E;
+const DOMAIN_STRATA_THICK: u64 = 0x8A2F_61C4_D95E_1F73;
+const DOMAIN_STRATA_ORDER: u64 = 0x3D77_B042_5A17_6E42;
 const DOMAIN_TREE: u64 = 0x8D46_1F0B_A3C7_9E52;
 const DOMAIN_FOREST: u64 = 0x246A_B813_5C90_DF77;
+const DOMAIN_CLOUD: u64 = 0x5C90_DF77_246A_B813;
 
 /// Hash a 2D lattice point to a value in [0, 1).
 fn lattice2(x: i64, y: i64, seed: u64) -> f64 {
@@ -172,10 +175,11 @@ pub const WATER_LEVEL: i32 = 128;
 const MIN_WATER_DEPTH: i32 = 3;
 
 /// Mean surface height and hill amplitude (world-y). The surface stays in
-/// roughly [98, 178]; the default 250-cell viewport sees sky, hills, and
-/// shallow ground at once.
+/// roughly [96, 180]; the default 250-cell viewport sees sky, hills, and
+/// shallow ground at once. The amplitude is deliberately generous so the land
+/// has real height difference instead of a flat plain.
 const SURFACE_BASE: f64 = 138.0;
-const HILL_AMP: f64 = 34.0;
+const HILL_AMP: f64 = 44.0;
 /// Wavelength of the broad hill component (cells) — long enough for rolling
 /// hills rather than jagged peaks.
 const HILL_WAVELENGTH: f64 = 210.0;
@@ -214,9 +218,17 @@ const CAVE_FLOOR: i32 = 24;
 const CAVE_WAVELENGTH: f64 = 33.0;
 /// ~21 % of the cave band (measured) — connected systems, not swiss cheese.
 const CAVE_THRESHOLD: f64 = 0.66;
-/// Wavelength and rise of the uneven cave floor (per-column noise).
-const CAVE_FLOOR_WAVELENGTH: f64 = 47.0;
-const CAVE_FLOOR_RISE: i32 = 12;
+/// Wavelength and rise of the uneven cave floor (per-column noise). The
+/// wavelength is short enough that the floor varies across a cave's width,
+/// so neighbouring columns do not end on the same height.
+const CAVE_FLOOR_WAVELENGTH: f64 = 19.0;
+const CAVE_FLOOR_RISE: i32 = 16;
+/// Height (cells) of the fade-out zone above the floor: over this band the
+/// cave's noise threshold climbs towards 1, so a cave tapers out into a ragged
+/// shallow bottom instead of ending on the flat floor cut.
+const CAVE_FLOOR_FADE: i32 = 16;
+/// How much the threshold rises across the fade zone (reaches the floor).
+const CAVE_FADE_STRENGTH: f64 = 0.24;
 
 /// Trees: trunk height, canopy radius, and the column-roll rules. A tree
 /// stands where its column roll is below the local forest density *and* is a
@@ -262,6 +274,18 @@ const SKY_TOP: [u8; 3] = [116, 164, 206];
 const SKY_GRAD_LO: f64 = 96.0;
 const SKY_GRAD_HI: f64 = 268.0;
 
+/// Soft clouds drifting through the upper sky so the top of the view is not
+/// empty. A 2D noise picks cloud shapes; `CLOUD_BASE` is the world-y where
+/// they fade in and stay clear of the horizon. `CLOUD_MAX` caps how opaque a
+/// cloud gets, so they read as soft haze rather than white blocks.
+const CLOUD_COLOR: [u8; 3] = [233, 239, 244];
+const CLOUD_BASE: f64 = 168.0;
+const CLOUD_FADE: f64 = 46.0;
+const CLOUD_WAVELENGTH: f64 = 96.0;
+const CLOUD_V_WAVELENGTH: f64 = 44.0;
+const CLOUD_THRESHOLD: f64 = 0.58;
+const CLOUD_MAX: f64 = 0.66;
+
 /// Cave backdrop: dark and slightly warm, darkening gently with depth below
 /// the surface. Keeps dug caves reading as enclosed space instead of holes
 /// punched in bright rock.
@@ -280,14 +304,19 @@ const ROCK_SHADES: [[u8; 3]; 4] = [
     [104, 106, 112],
     [121, 111, 95],
 ];
-/// Mean band thickness (cells).
-const STRATA_BAND_HEIGHT: f64 = 11.0;
-/// Wavelength and amplitude of the layer-thickness warp.
+/// Band thickness range (cells): a slow noise across x picks each region's
+/// thickness, so layers run from thin splitters to fat beds instead of all
+/// repeating at one height. Depends on wx only, keeping the band coordinate
+/// monotone in wy (no inverted or merged layers).
+const STRATA_THICK_MIN: f64 = 8.0;
+const STRATA_THICK_MAX: f64 = 40.0;
+const STRATA_THICK_WAVELENGTH: f64 = 110.0;
+/// Wavelength and amplitude of the layer-border warp (soft, uneven edges).
 const STRATA_WARP_WAVELENGTH: f64 = 31.0;
 const STRATA_WARP: f64 = 10.0;
 /// How strongly strata follow the hills: fraction of the local surface's
 /// deviation from [`SURFACE_BASE`] added to the band coordinate.
-const STRATA_FOLLOW: f64 = 0.3;
+const STRATA_FOLLOW: f64 = 0.5;
 
 /// Water: a darker, less saturated blue than the old flat (0, 50, 255),
 /// deepening with depth below the water table, plus a light line on the
@@ -302,10 +331,11 @@ const WATER_DEPTH_NORM: f64 = 24.0;
 const GRASS: [u8; 3] = [92, 124, 62];
 const SOIL: [u8; 3] = [98, 76, 52];
 
-/// Tree woods: trunks stay dark brown, canopies shift a touch lighter and
-/// olive so crowns read against both sky and trunks.
+/// Tree woods: trunks stay dark brown; canopies are a clear living green in
+/// the grass family (a touch deeper than the grass crust) so crowns read as
+/// alive against both sky and trunks instead of dark brown-olive.
 const WOOD_TRUNK: [u8; 3] = [56, 39, 25];
-const WOOD_CANOPY: [u8; 3] = [68, 62, 32];
+const WOOD_CANOPY: [u8; 3] = [70, 118, 52];
 
 /// Sand base colour — the same band [`crate::map::color_lookup_with_rng`]
 /// jitters around, so generated sand matches painted sand.
@@ -393,16 +423,30 @@ fn cave_floor_at(wx: i32, seed: u64) -> i32 {
 
 /// Whether (`wx`, `wy`) is carved cave: a noise-threshold air pocket that
 /// stays `CAVE_CEILING` below the surface and above the uneven [`cave_floor_at`].
+///
+/// Near the floor the threshold climbs across [`CAVE_FLOOR_FADE`] cells, so a
+/// cave thins out into a ragged, gradually shallowing bottom instead of being
+/// sliced off on one flat plane (the old floor cut read as a horizontal cut
+/// line across every cave in the region).
 pub fn is_cave(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
-    if wy > h - CAVE_CEILING || wy < cave_floor_at(wx, seed) {
+    let floor = cave_floor_at(wx, seed);
+    if wy > h - CAVE_CEILING || wy < floor {
         return false;
+    }
+    // Fade-out zone: raise the threshold as `wy` approaches the floor so the
+    // cave tapers out over a taller zone rather than ending on the cut.
+    let fade_top = floor + CAVE_FLOOR_FADE;
+    let mut threshold = CAVE_THRESHOLD;
+    if wy < fade_top {
+        let prox = (fade_top - wy) as f64 / CAVE_FLOOR_FADE as f64;
+        threshold += prox * CAVE_FADE_STRENGTH;
     }
     fbm_2d(
         wx as f64 / CAVE_WAVELENGTH,
         wy as f64 / CAVE_WAVELENGTH,
         mix64(seed ^ DOMAIN_CAVE),
         2,
-    ) > CAVE_THRESHOLD
+    ) > threshold
 }
 
 /// A tree standing on column `tx` whose surface is at world-y `h`.
@@ -450,6 +494,14 @@ pub fn tree_at(tx: i32, h: i32, seed: u64) -> Option<Tree> {
     if (hl - hr).abs() > TREE_SLOPE_MAX {
         return None;
     }
+    // No trees on rock: if the surface or the trunk's first cells are an
+    // outcrop, the trunk is buried in stone and the crown ends up sitting
+    // directly on the rock with no visible trunk — skip the column.
+    for wy in h..=h + 2 {
+        if is_outcrop(tx, wy, h, seed) {
+            return None;
+        }
+    }
     // Shape rolls: tagged lattice draws independent of the density roll.
     let th = lattice1(tx as i64 * 3 + 11, tree_seed);
     let trunk_h = TREE_TRUNK_MIN + (th * (TREE_TRUNK_MAX - TREE_TRUNK_MIN + 1) as f64) as i32;
@@ -492,26 +544,80 @@ fn cave_colour(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
     shade(base, grain)
 }
 
+/// Cloud opacity at (`wx`, `wy`) in [0, 1]: a soft 2D-noise field that fades
+/// in above [`CLOUD_BASE`] and stays zero at the horizon, so clouds drift
+/// through the upper sky without touching the hills. Pure function of
+/// (seed, wx, wy) — deterministic and seamless across chunks.
+fn cloud_amount(wx: i32, wy: i32, seed: u64) -> f64 {
+    let wyf = wy as f64;
+    if wyf <= CLOUD_BASE {
+        return 0.0;
+    }
+    let fade = ((wyf - CLOUD_BASE) / CLOUD_FADE).clamp(0.0, 1.0);
+    let n = fbm_2d(
+        wx as f64 / CLOUD_WAVELENGTH,
+        wyf / CLOUD_V_WAVELENGTH,
+        mix64(seed ^ DOMAIN_CLOUD),
+        2,
+    );
+    let shape = ((n - CLOUD_THRESHOLD) / (1.0 - CLOUD_THRESHOLD)).clamp(0.0, 1.0);
+    shape * fade * CLOUD_MAX
+}
+
 /// Colour of an Air cell at (`wx`, `wy`) given the column's surface height
-/// `h`: the sky gradient above ground, the dark warm cave backdrop at or
-/// below it. This is the "two looks for air" — the generator bakes it into
-/// fresh Air cells (what headless captures read) and the renderer applies it
-/// on top (what the game window shows), so both agree and simulated Air
-/// (holes left by falling sand, erased cells) matches generated Air.
+/// `h`: the sky gradient above ground (with soft clouds overhead), the dark
+/// warm cave backdrop at or below it. This is the "two looks for air" — the
+/// generator bakes it into fresh Air cells (what headless captures read) and
+/// the renderer applies it on top (what the game window shows), so both agree
+/// and simulated Air (holes left by falling sand, erased cells) matches
+/// generated Air.
 pub fn air_colour_at(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
     if wy > h {
-        sky_colour(wy)
+        let sky = sky_colour(wy);
+        let cloud = cloud_amount(wx, wy, seed);
+        if cloud > 0.0 {
+            lerp3(sky, CLOUD_COLOR, cloud)
+        } else {
+            sky
+        }
     } else {
         cave_colour(wx, wy, h, seed)
     }
 }
 
+/// Shade index for strata band `band`: a hash of the band index (and seed),
+/// so the old fixed 0,1,2,3,0,1,2,3… cycle is broken and neighbouring layers
+/// come out in a different order. Pure function of (band, seed).
+fn strata_shade(band: f64, seed: u64) -> usize {
+    let b = band.floor() as i64;
+    let h = mix64(
+        seed ^ DOMAIN_STRATA_ORDER ^ (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+    );
+    (h % ROCK_SHADES.len() as u64) as usize
+}
+
 /// Rock strata colour at (`wx`, `wy`): uneven layers of subtly different
-/// shades with soft borders. The band coordinate is warped by noise (uneven
-/// layer thickness) and shifted with the local surface height (strata lean
-/// with the hills instead of cutting across them level). Pure function —
-/// deterministic and stable across regeneration.
+/// shades with soft borders. Three things keep the layers from reading as a
+/// repeating diagram:
+///
+/// * band **thickness varies clearly** (8–40 cells) — a slow noise across x
+///   picks each region's thickness, and because it depends on wx only the
+///   band coordinate stays monotone in wy (no inverted or merged layers);
+/// * the shade **order is broken** — each band's shade is a hash of its
+///   index, not a fixed cycle ([`strata_shade`]);
+/// * the band coordinate is warped by noise (soft, uneven borders) and
+///   shifted with the local surface height, so the strata lean with the
+///   hills instead of cutting across them level.
+///
+/// Pure function — deterministic and stable across regeneration.
 fn rock_strata_colour(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
+    let thickness = STRATA_THICK_MIN
+        + (STRATA_THICK_MAX - STRATA_THICK_MIN)
+            * fbm_1d(
+                wx as f64 / STRATA_THICK_WAVELENGTH,
+                mix64(seed ^ DOMAIN_STRATA_THICK),
+                2,
+            );
     let warp = (fbm_1d(
         wx as f64 / STRATA_WARP_WAVELENGTH,
         mix64(seed ^ DOMAIN_STRATA),
@@ -519,14 +625,11 @@ fn rock_strata_colour(wx: i32, wy: i32, h: i32, seed: u64) -> [u8; 3] {
     ) - 0.5)
         * STRATA_WARP;
     let follow = (h as f64 - SURFACE_BASE) * STRATA_FOLLOW;
-    let v = (wy as f64 + warp + follow) / STRATA_BAND_HEIGHT;
+    let v = (wy as f64 + warp + follow) / thickness;
     let band = v.floor();
     let frac = v - band;
-    let n_shades = ROCK_SHADES.len() as f64;
-    // rem_euclid: `%` keeps the dividend's sign, which would index out of
-    // bounds for negative world-y.
-    let i0 = band.rem_euclid(n_shades) as usize;
-    let i1 = (band + 1.0).rem_euclid(n_shades) as usize;
+    let i0 = strata_shade(band, seed);
+    let i1 = strata_shade(band + 1.0, seed);
     // Soft border: blend across the top 30 % of each band into the next.
     let t = smoothstep(((frac - 0.7) / 0.3).clamp(0.0, 1.0));
     lerp3(ROCK_SHADES[i0], ROCK_SHADES[i1], t)
@@ -565,15 +668,81 @@ fn supported_outcrop(wx: i32, wy: i32, h: i32, seed: u64) -> bool {
     (h..wy).all(|k| is_outcrop(wx, k, h, seed))
 }
 
+/// Scan context (cells) for [`lake_water_mask`]: generous enough that every
+/// submerged run touching the requested range is classified by its full
+/// extent, even when the run reaches well past the chunk being generated.
+const LAKE_SCAN_CONTEXT: i32 = 600;
+
+/// For each column in `[x0, x1]` (inclusive), whether it holds water.
+///
+/// A column holds water when it is submerged (`h < WATER_LEVEL`) **and** its
+/// maximal submerged run contains at least one column deep enough to hold
+/// water (`h <= WATER_LEVEL - MIN_WATER_DEPTH`). Shallow shore columns joined
+/// to a lake hold water too, so a lake runs out against rising ground — a
+/// natural shallow shore — instead of ending on a vertical water wall that the
+/// sim spills over the grass. Isolated one-to-two-cell dips with no deep core
+/// stay dry, so they never read as leftover films.
+///
+/// Pure function of (`seed`, `x0`, `x1`): the run containing a column is a
+/// property of the heightmap alone, so every chunk classifies a shared column
+/// identically and regeneration is bit-identical.
+fn lake_water_mask(x0: i32, x1: i32, seed: u64) -> Vec<bool> {
+    let width = (x1 - x0 + 1) as usize;
+    let mut mask = vec![false; width];
+    let cx0 = x0 - LAKE_SCAN_CONTEXT;
+    let cx1 = x1 + LAKE_SCAN_CONTEXT;
+    let mut wx = cx0;
+    while wx <= cx1 {
+        let h = height_at(wx, seed).floor() as i32;
+        if h < WATER_LEVEL {
+            // Start of a submerged run: walk to its end (where h reaches the
+            // water table) and note whether it holds a deep core.
+            let run_start = wx;
+            let mut deep = h <= WATER_LEVEL - MIN_WATER_DEPTH;
+            wx += 1;
+            while wx <= cx1 {
+                let hn = height_at(wx, seed).floor() as i32;
+                if hn >= WATER_LEVEL {
+                    break;
+                }
+                if hn <= WATER_LEVEL - MIN_WATER_DEPTH {
+                    deep = true;
+                }
+                wx += 1;
+            }
+            if deep {
+                // The whole run floods, shallow shore included.
+                let mut k = run_start;
+                while k < wx {
+                    if k >= x0 && k <= x1 {
+                        mask[(k - x0) as usize] = true;
+                    }
+                    k += 1;
+                }
+            }
+        } else {
+            wx += 1;
+        }
+    }
+    mask
+}
+
 /// Element type and surface coat of the cell at (`wx`, `wy`) for surface
-/// height `h` and sand thickness `sand_d`, before trees are overlaid.
-fn cell_type_coat(wx: i32, wy: i32, h: i32, sand_d: i32, seed: u64) -> (ParticalType, Coat) {
+/// height `h`, sand thickness `sand_d`, and whether the column holds water
+/// (see [`lake_water_mask`]), before trees are overlaid.
+fn cell_type_coat(
+    wx: i32,
+    wy: i32,
+    h: i32,
+    sand_d: i32,
+    seed: u64,
+    holds_water: bool,
+) -> (ParticalType, Coat) {
     // Outcrops first: rock patches at/above the surface win over everything.
     // Above the surface a patch must be supported from below — loose bits
     // floating in the sky read as glitches, not geology — and lake columns
     // stay clear of above-bed rock, which would displace the water and leave
     // one-to-two-cell films standing on the rock instead.
-    let holds_water = h <= WATER_LEVEL - MIN_WATER_DEPTH;
     if is_outcrop(wx, wy, h, seed)
         && (wy <= h || (!holds_water && supported_outcrop(wx, wy, h, seed)))
     {
@@ -589,8 +758,8 @@ fn cell_type_coat(wx: i32, wy: i32, h: i32, sand_d: i32, seed: u64) -> (Partical
             return (ParticalType::Rock, Coat::None);
         }
         // Thin grass/soil crust on the top two sand cells of dry land —
-        // submerged columns stay bare sand.
-        if h > WATER_LEVEL - MIN_WATER_DEPTH {
+        // lake columns (shore included) stay bare sand.
+        if !holds_water {
             if depth == 0 {
                 return (ParticalType::Sand, Coat::Grass);
             }
@@ -599,9 +768,10 @@ fn cell_type_coat(wx: i32, wy: i32, h: i32, sand_d: i32, seed: u64) -> (Partical
             }
         }
         (ParticalType::Sand, Coat::None)
-    } else if wy <= WATER_LEVEL && h <= WATER_LEVEL - MIN_WATER_DEPTH {
-        // Basins dipping at least MIN_WATER_DEPTH below the water table
-        // flood — lakes and pools, not one-to-two-cell films over flat sand.
+    } else if wy <= WATER_LEVEL && holds_water {
+        // Lake columns flood up to the water table. The shallow shore columns
+        // are part of the lake run, so the water meets the rising ground at
+        // the water table instead of standing over dry grass.
         (ParticalType::Water, Coat::None)
     } else {
         (ParticalType::Air, Coat::None)
@@ -666,17 +836,24 @@ pub fn generate_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
     }
     let col = |wx: i32| (wx - (base_x - TREE_MARGIN)) as usize;
 
-    // 1. Terrain fill: sand over rock, air above the surface, water in basins
-    //    below the water table, outcrops and caves overriding. Every cell gets
-    //    a colour — Air carries the sky gradient or the cave backdrop, rock
-    //    the strata shades, water the depth grade, dry sand the grass/soil
-    //    crust — so the world reads as a place, not a cross-section diagram.
+    // Which columns hold water: a column floods when it is submerged and part
+    // of a lake run (see [`lake_water_mask`]), so shallow shore columns join
+    // the lake and the water meets the rising ground instead of standing over
+    // dry grass as a vertical wall.
+    let lake = lake_water_mask(base_x, base_x + CHUNK_SIZE as i32 - 1, seed);
+
+    // 1. Terrain fill: sand over rock, air above the surface, water in lakes,
+    //    outcrops and caves overriding. Every cell gets a colour — Air carries
+    //    the sky gradient or the cave backdrop, rock the strata shades, water
+    //    the depth grade, dry sand the grass/soil crust — so the world reads
+    //    as a place, not a cross-section diagram.
     for ly in 0..CHUNK_SIZE {
         let wy = base_y + ly as i32;
         for lx in 0..CHUNK_SIZE {
             let wx = base_x + lx as i32;
             let h = surf[col(wx)];
-            let (p_type, coat) = cell_type_coat(wx, wy, h, sand[col(wx)], seed);
+            let holds_water = lake[(wx - base_x) as usize];
+            let (p_type, coat) = cell_type_coat(wx, wy, h, sand[col(wx)], seed, holds_water);
             let idx = cell_index(lx as usize, ly as usize);
             let p = match p_type {
                 ParticalType::Air => Partical {
@@ -948,13 +1125,16 @@ mod tests {
         // it — the support chain runs down to the ground, so no loose bits
         // stand or float in the sky.
         for seed in [1u64, 77, 12345] {
+            let lake = lake_water_mask(-300, 300, seed);
+            let holds = |wx: i32| lake[(wx + 300) as usize];
             for wx in -300..300 {
                 let h = height_at(wx, seed).floor() as i32;
                 let sand_d = sand_depth_at(wx, seed);
+                let hw = holds(wx);
                 for wy in h + 1..=h + OUTCROP_ABOVE {
-                    let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed);
+                    let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed, hw);
                     if t == ParticalType::Rock {
-                        let below = cell_type_coat(wx, wy - 1, h, sand_d, seed).0;
+                        let below = cell_type_coat(wx, wy - 1, h, sand_d, seed, hw).0;
                         assert_eq!(
                             below,
                             ParticalType::Rock,
@@ -967,36 +1147,65 @@ mod tests {
     }
 
     #[test]
-    fn no_thin_water_films() {
-        // A column either holds no water or at least MIN_WATER_DEPTH of it —
-        // one-to-two-cell films over flat sand read as generation leftovers.
+    fn lakes_run_out_against_rising_ground() {
+        // The old minimum-depth cut left shallow shore columns dry while the
+        // lake beside them stood at the water table — a vertical water face the
+        // sim spills over the grass. A column now floods exactly when it is
+        // part of a lake run, so:
+        //   * a water column's dry neighbours sit at or above the water table
+        //     (the water meets rising ground, never stands over dry grass), and
+        //   * isolated shallow dips with no deep core stay dry — no leftover
+        //     one-to-two-cell films over flat sand.
         for seed in [1u64, 77, 4242, 12345] {
+            let lake = lake_water_mask(-300, 300, seed);
+            let holds = |wx: i32| lake[(wx + 300) as usize];
             for wx in -300..300 {
                 let h = height_at(wx, seed).floor() as i32;
                 let sand_d = sand_depth_at(wx, seed);
-                let mut depth = 0;
-                for wy in 0..=(WATER_LEVEL + 1) {
-                    let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed);
-                    if t == ParticalType::Water {
-                        depth += 1;
+                if holds(wx) {
+                    // Water column: dry neighbours must be at/above the table.
+                    for nb in [wx - 1, wx + 1] {
+                        if !holds(nb) {
+                            let nb_h = height_at(nb, seed).floor() as i32;
+                            assert!(
+                                nb_h >= WATER_LEVEL,
+                                "seed {seed}: water at {wx} stands beside dry ground h={nb_h} at {nb} (vertical water wall)"
+                            );
+                        }
+                    }
+                    // And the column itself holds water up to the surface.
+                    let (t, _) = cell_type_coat(wx, WATER_LEVEL, h, sand_d, seed, true);
+                    assert_eq!(
+                        t,
+                        ParticalType::Water,
+                        "lake column {wx} seed {seed} must hold water at the water table"
+                    );
+                } else if h < WATER_LEVEL {
+                    // Submerged but not a lake: an isolated shallow dip — it
+                    // must hold no water at any height.
+                    for wy in (h + 1)..=WATER_LEVEL {
+                        let (t, _) = cell_type_coat(wx, wy, h, sand_d, seed, false);
+                        assert_ne!(
+                            t,
+                            ParticalType::Water,
+                            "isolated dip {wx} seed {seed} holds a leftover water film"
+                        );
                     }
                 }
-                assert!(
-                    depth == 0 || depth >= MIN_WATER_DEPTH as usize,
-                    "column {wx} seed {seed} holds a {}-cell water film",
-                    depth
-                );
             }
         }
     }
 
     #[test]
     fn dry_surfaces_carry_a_grass_cap() {
-        // Dry land tops out with a grass crust (green-dominant); submerged
-        // lake beds stay bare sand (red-dominant).
+        // Dry land tops out with a grass crust (green-dominant); lake beds
+        // (shore included) stay bare sand (red-dominant).
         let seed = 12345u64;
         let mut grass = 0;
         let mut bare = 0;
+        // Lake mask over the test window (cx -4..4 => wx -128..128).
+        let lake = lake_water_mask(-128, 128, seed);
+        let holds = |wx: i32| lake[(wx + 128) as usize];
         // Chunks straddling the surface band (y 96..128).
         for cy in 3..5 {
             for cx in -4..4 {
@@ -1013,7 +1222,7 @@ mod tests {
                     if p.partical_type != ParticalType::Sand {
                         continue; // outcrop rock at the surface — no crust
                     }
-                    let dry = h > WATER_LEVEL - MIN_WATER_DEPTH;
+                    let dry = !holds(wx);
                     if dry {
                         // Grass crust: green-dominant even after jitter.
                         assert!(
