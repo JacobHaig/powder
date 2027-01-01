@@ -224,7 +224,7 @@
       "element": "Gunpowder"
     }
   },
-  "goal_sentence": "Burn every powder cache. Each cache needs its own fire; one spark chain-burns the rest.",
+  "goal_sentence": "Burn every powder cache. Each needs its own fire. Light all five before the powder slumps.",
   "palette": [
     {
       "element": "Fire",

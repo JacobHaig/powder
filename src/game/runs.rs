@@ -217,9 +217,12 @@ pub const OIL_RUN_MAX_TICKS: u32 = 700;
 // ---------------------------------------------------------------------------
 // L6 — Powder Cache: the five-fuse coverage puzzle (shared with the level
 // builder). Five gunpowder caches 90 cells apart on a rock shelf; the fuse
-// radius is 6, so no cache can light another — each needs its own fire.
-// The script lights them in sequence (a player would too — and it gives the
-// progression captures a readable middle moment with caches still standing).
+// radius is 6, so no cache can light another — each needs its own fire, and
+// all five must be lit promptly: gunpowder slumps to its angle of repose
+// within a few ticks, and a slumped cache can shed cells beyond the fuse
+// reach (measured: one fuse per 100 ticks strands 2 cells, the goal never
+// settles). The script lights all five fuses at tick 0 — the prompt light a
+// player gives, and the only light that burns every cache.
 // ---------------------------------------------------------------------------
 
 /// Ignition points: one fire above each cache top (cache y 16-20 on the

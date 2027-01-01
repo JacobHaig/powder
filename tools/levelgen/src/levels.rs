@@ -578,8 +578,15 @@ pub fn powder_cache() -> LevelFile {
         },
         // No em dash / arrows: FONT8X8 has no glyph for them (the
         // font-coverage test in render.rs fails the build if one returns).
+        // Round-3 honesty fix: the old sentence contradicted itself ("each
+        // cache needs its own fire" vs "one spark chain-burns the rest").
+        // What the player really does: one fire per cache (the caches are 90
+        // apart, far beyond the radius-6 fuse reach — no cache can light
+        // another), and all five lit promptly: gunpowder slumps to its angle
+        // of repose within a few ticks, and a slumped cache can shed cells
+        // beyond the fuse reach, so a staggered light can strand cells.
         goal_sentence: Some(
-            "Burn every powder cache. Each cache needs its own fire; one spark chain-burns the rest."
+            "Burn every powder cache. Each needs its own fire. Light all five before the powder slumps."
                 .into(),
         ),
         palette: vec![PaletteEntry::new("Fire", 5)],
