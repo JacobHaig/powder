@@ -257,8 +257,8 @@ fn usage(msg: &str) -> ! {
 /// Walk up from the CWD to the powder repo root (the dir holding
 /// `docs/game-plan.md` and `src/lib.rs`).
 pub fn find_repo_root() -> PathBuf {
-    let mut dir =
-        std::env::current_dir().unwrap_or_else(|e| fail(&format!("cannot read current dir: {}", e)));
+    let mut dir = std::env::current_dir()
+        .unwrap_or_else(|e| fail(&format!("cannot read current dir: {}", e)));
     loop {
         if dir.join("docs").join("game-plan.md").exists() && dir.join("src").join("lib.rs").exists()
         {
@@ -384,7 +384,10 @@ fn cmd_generate(args: &[String]) -> i32 {
                 }
                 Ok(_) => {
                     drifted.push(fname.to_string());
-                    println!("DRIFT:   {} — differs from the generator", display_path(&path));
+                    println!(
+                        "DRIFT:   {} — differs from the generator",
+                        display_path(&path)
+                    );
                 }
                 Err(_) => {
                     drifted.push(fname.to_string());
@@ -479,9 +482,7 @@ fn cmd_validate(args: &[String]) -> i32 {
             Ok(t) => t,
             Err(e) => {
                 failed_files += 1;
-                report
-                    .errors
-                    .push(format!("{}: cannot read: {}", rel, e));
+                report.errors.push(format!("{}: cannot read: {}", rel, e));
                 println!("  FAIL  {} — cannot read", rel);
                 continue;
             }
@@ -504,10 +505,7 @@ fn cmd_validate(args: &[String]) -> i32 {
         match powder::game::levels::load_level(path) {
             Ok(engine_level) => {
                 if report.errors.len() == file_errors_before {
-                    println!(
-                        "  OK    {} — {} (engine loader OK)",
-                        rel, engine_level.name
-                    );
+                    println!("  OK    {} — {} (engine loader OK)", rel, engine_level.name);
                 }
             }
             Err(e) => report
@@ -649,7 +647,10 @@ fn cmd_show(args: &[String]) -> i32 {
         let level: LevelFile = serde_json::from_str(&text)
             .unwrap_or_else(|e| fail(&format!("{}: does not parse: {}", rel, e)));
         println!("{} — \"{}\"", rel, level.name);
-        println!("  chapter {} · seed {} · size {}x{} cells", level.chapter, level.seed, level.size[0], level.size[1]);
+        println!(
+            "  chapter {} · seed {} · size {}x{} cells",
+            level.chapter, level.seed, level.size[0], level.size[1]
+        );
         println!("  goal:      {}", describe_goal(&level.goal));
         if level.zones.is_empty() {
             println!("  zones:     (none)");
@@ -843,6 +844,8 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
         out.push_str(&grid[by * cols..(by + 1) * cols].iter().collect::<String>());
         out.push('\n');
     }
-    out.push_str("  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  (space) Air  [+---+] zone\n");
+    out.push_str(
+        "  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  (space) Air  [+---+] zone\n",
+    );
     out
 }

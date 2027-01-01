@@ -82,10 +82,9 @@ fn count_in_rect(world: &World, x0: i32, y0: i32, w: i32, h: i32, t: &ParticalTy
 /// ticks; the fire cell must no longer hold Fire.
 fn probe_extinguish_rule() -> bool {
     let mut world = World::new();
-    world.chunks.insert(
-        (0, 0),
-        powder::chunk::Chunk::new_empty(),
-    );
+    world
+        .chunks
+        .insert((0, 0), powder::chunk::Chunk::new_empty());
     world.spawn_at(16, 16, ParticalType::Fire); // lifetime 100–300, cannot expire in 5 ticks
     world.spawn_at(17, 16, ParticalType::Water);
     for _ in 0..5 {
@@ -257,7 +256,13 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
                         },
                         details: format!(
                             "water spent ({} of {}): Lost at tick {} — {} [wood {} → {}; {}]",
-                            poured, quota, tick, reason, wood_start, wood, traj.join(" ")
+                            poured,
+                            quota,
+                            tick,
+                            reason,
+                            wood_start,
+                            wood,
+                            traj.join(" ")
                         ),
                     };
                 }
@@ -265,7 +270,12 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
                     status: Status::Pass,
                     details: format!(
                         "no water: Lost at tick {} — {} (wood {} → {} < {} ⇒ losable) [{}]",
-                        tick, reason, wood_start, wood, min_count, traj.join(" ")
+                        tick,
+                        reason,
+                        wood_start,
+                        wood,
+                        min_count,
+                        traj.join(" ")
                     ),
                 };
             }
@@ -349,7 +359,11 @@ fn erase_scenario(
             .collect();
         format!(
             " | STRANDED wood: bbox x[{}..{}] y[{}..{}], bands {}",
-            min_x, max_x, min_y, max_y, hist.join(" ")
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            hist.join(" ")
         )
     } else {
         String::new()
@@ -371,16 +385,21 @@ fn erase_scenario(
 /// pass when every wood cell burns within par.
 fn scenario_pyre(level: &Level) -> Outcome {
     let mut world = build_world(level);
-    let (details, burn_tick) =
-        erase_scenario(&mut world, level, &levels::PYRE_FIRE_POINTS, 2000);
+    let (details, burn_tick) = erase_scenario(&mut world, level, &levels::PYRE_FIRE_POINTS, 2000);
     match burn_tick {
         Some(t) if t <= level.par_ticks => Outcome {
             status: Status::Pass,
-            details: format!("all wood burned by tick {} (par {}) — {}", t, level.par_ticks, details),
+            details: format!(
+                "all wood burned by tick {} (par {}) — {}",
+                t, level.par_ticks, details
+            ),
         },
         Some(t) => Outcome {
             status: Status::Fail,
-            details: format!("all wood burned by tick {} but par is {} (slow chain) — {}", t, level.par_ticks, details),
+            details: format!(
+                "all wood burned by tick {} but par is {} (slow chain) — {}",
+                t, level.par_ticks, details
+            ),
         },
         None => Outcome {
             status: Status::Fail,
@@ -580,20 +599,25 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
 
-        println!("== L{} {} ({}) ==", idx, level.name, crate::display_path(&path));
+        println!(
+            "== L{} {} ({}) ==",
+            idx,
+            level.name,
+            crate::display_path(&path)
+        );
         let scenarios: Vec<(&str, Outcome)> = match idx {
             1 => vec![("pour-into-basin", scenario_first_rain(&level))],
             2 => vec![
-                ("no-water (must be losable)", scenario_grove(&level, false, extinguish_rule)),
+                (
+                    "no-water (must be losable)",
+                    scenario_grove(&level, false, extinguish_rule),
+                ),
                 (
                     "water-spent (must be winnable)",
                     scenario_grove(&level, true, extinguish_rule),
                 ),
             ],
-            3 => vec![(
-                "ignite-5-fires",
-                scenario_pyre(&level),
-            )],
+            3 => vec![("ignite-5-fires", scenario_pyre(&level))],
             4 => vec![
                 ("no-dam (must be losable)", scenario_dam(&level, false)),
                 (
@@ -638,12 +662,10 @@ fn debug_grove() {
         update(&mut world);
         let mut waters: Vec<(i32, i32)> = Vec::new();
         let mut fires: Vec<(i32, i32)> = Vec::new();
-        world.for_each_cell_in_rect(0, 0, 500, 250, |x, y, p| {
-            match p.partical_type {
-                ParticalType::Water => waters.push((x, y)),
-                ParticalType::Fire => fires.push((x, y)),
-                _ => {}
-            }
+        world.for_each_cell_in_rect(0, 0, 500, 250, |x, y, p| match p.partical_type {
+            ParticalType::Water => waters.push((x, y)),
+            ParticalType::Fire => fires.push((x, y)),
+            _ => {}
         });
         println!(
             "t{}: wood={} water={} {:?} fires={} {:?}",
@@ -734,7 +756,12 @@ fn dam_variant_level(mouth_top: i32) -> Level {
     let runs: Vec<(ParticalType, u32)> = g
         .rle()
         .into_iter()
-        .map(|(name, count)| (crate::level::element_from_name(&name).unwrap(), count as u32))
+        .map(|(name, count)| {
+            (
+                crate::level::element_from_name(&name).unwrap(),
+                count as u32,
+            )
+        })
         .collect();
     Level {
         name: format!("Dam sweep mouth y4-{}", mouth_top),
@@ -780,7 +807,12 @@ fn spec_baseline_level(grid: &Grid) -> Level {
     let runs: Vec<(ParticalType, u32)> = grid
         .rle()
         .into_iter()
-        .map(|(name, count)| (crate::level::element_from_name(&name).unwrap(), count as u32))
+        .map(|(name, count)| {
+            (
+                crate::level::element_from_name(&name).unwrap(),
+                count as u32,
+            )
+        })
         .collect();
     Level {
         name: "Pyre (spec baseline)".into(),

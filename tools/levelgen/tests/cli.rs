@@ -31,7 +31,10 @@ fn repo_levels_dir() -> PathBuf {
             return dir.join("levels");
         }
         if !dir.pop() {
-            panic!("could not find the powder repo root from {:?}", std::env::current_dir());
+            panic!(
+                "could not find the powder repo root from {:?}",
+                std::env::current_dir()
+            );
         }
     }
 }
@@ -119,7 +122,11 @@ fn generate_check_detects_drift() {
     let (ok, stdout, stderr) = run(&["generate", "--check", "--out", &dir_str]);
     std::fs::remove_dir_all(&dir).ok();
     assert!(!ok, "generate --check accepted a drifted level");
-    assert!(stdout.contains("DRIFT") || stdout.contains("MISSING"), "{}", stdout);
+    assert!(
+        stdout.contains("DRIFT") || stdout.contains("MISSING"),
+        "{}",
+        stdout
+    );
     assert!(stderr.contains("out of sync"), "{}", stderr);
 }
 

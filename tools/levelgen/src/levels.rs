@@ -7,7 +7,7 @@
 //! Levels fit one 500×250 viewport; coordinates are world space, y UP,
 //! origin bottom-left.
 
-use crate::level::{encode_rle_runs, LevelFile, PaletteEntry, Stars, Terrain, Zone, Goal};
+use crate::level::{encode_rle_runs, Goal, LevelFile, PaletteEntry, Stars, Terrain, Zone};
 use powder::map::ParticalType;
 
 /// Flat cell grid, indexed `x + y * width` (y up, row-major from y=0).
@@ -215,13 +215,7 @@ pub const PYRE_STACK_CENTRES: [i32; 5] = [90, 170, 250, 330, 410];
 /// Ignition points for the playtest script: the centre of each stack — one
 /// fire per pyre, which is exactly the coverage puzzle (misplace a fire and
 /// that pyre survives).
-pub const PYRE_FIRE_POINTS: [(i32, i32); 5] = [
-    (90, 6),
-    (170, 6),
-    (250, 6),
-    (330, 6),
-    (410, 6),
-];
+pub const PYRE_FIRE_POINTS: [(i32, i32); 5] = [(90, 6), (170, 6), (250, 6), (330, 6), (410, 6)];
 
 pub fn pyre_grid() -> Grid {
     let mut g = Grid::new(500, 250);
@@ -272,13 +266,8 @@ pub fn pyre_spec_grid() -> Grid {
 }
 
 /// Ignition points for the spec baseline: pile centre + post/beam junctions.
-pub const PYRE_SPEC_FIRE_POINTS: [(i32, i32); 5] = [
-    (200, 6),
-    (40, 12),
-    (120, 12),
-    (280, 12),
-    (360, 12),
-];
+pub const PYRE_SPEC_FIRE_POINTS: [(i32, i32); 5] =
+    [(200, 6), (40, 12), (120, 12), (280, 12), (360, 12)];
 
 // ---------------------------------------------------------------------------
 // L4 — The Dam (contain): containment, gaps and height; water pressure finds
@@ -361,10 +350,7 @@ pub fn the_dam() -> LevelFile {
             zone: "protected".into(),
             until_tick: 800,
         },
-        palette: vec![
-            PaletteEntry::new("Wood", 40),
-            PaletteEntry::new("Rock", 30),
-        ],
+        palette: vec![PaletteEntry::new("Wood", 40), PaletteEntry::new("Rock", 30)],
         par_ticks: 800,
         stars: Stars {
             one: 1000,
@@ -395,10 +381,7 @@ pub fn summarize(level: &LevelFile) -> String {
         level.name,
         level.seed,
         counts.join(" "),
-        cells
-            .iter()
-            .filter(|c| **c == ParticalType::Wood)
-            .count()
+        cells.iter().filter(|c| **c == ParticalType::Wood).count()
     )
 }
 

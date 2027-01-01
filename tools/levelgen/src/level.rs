@@ -142,8 +142,8 @@ pub fn decode_rle(level: &LevelFile) -> Result<Vec<ParticalType>, String> {
     let mut cells = vec![ParticalType::Air; total];
     let mut i = 0usize;
     for (name, count) in runs {
-        let t = element_from_name(name)
-            .ok_or_else(|| format!("unknown terrain element '{}'", name))?;
+        let t =
+            element_from_name(name).ok_or_else(|| format!("unknown terrain element '{}'", name))?;
         for _ in 0..*count {
             if i >= total {
                 return Err(format!(
@@ -271,10 +271,16 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
             need,
         } => {
             if !zone_ids.contains(&zone.as_str()) {
-                err(&mut r, format!("goal ZoneFill references unknown zone '{}'", zone));
+                err(
+                    &mut r,
+                    format!("goal ZoneFill references unknown zone '{}'", zone),
+                );
             }
             if element_from_name(element).is_none() {
-                err(&mut r, format!("goal ZoneFill: unknown element '{}'", element));
+                err(
+                    &mut r,
+                    format!("goal ZoneFill: unknown element '{}'", element),
+                );
             }
             if *need == 0 {
                 err(&mut r, "goal ZoneFill: need must be > 0".into());
@@ -286,7 +292,10 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
             until_tick,
         } => {
             if element_from_name(protect).is_none() {
-                err(&mut r, format!("goal KeepAlive: unknown element '{}'", protect));
+                err(
+                    &mut r,
+                    format!("goal KeepAlive: unknown element '{}'", protect),
+                );
             }
             if *min_count == 0 {
                 err(&mut r, "goal KeepAlive: min_count must be > 0".into());
@@ -297,7 +306,10 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
         }
         Goal::EraseAll { element } => {
             if element_from_name(element).is_none() {
-                err(&mut r, format!("goal EraseAll: unknown element '{}'", element));
+                err(
+                    &mut r,
+                    format!("goal EraseAll: unknown element '{}'", element),
+                );
             }
         }
         Goal::Contain {
@@ -306,10 +318,16 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
             until_tick,
         } => {
             if element_from_name(element).is_none() {
-                err(&mut r, format!("goal Contain: unknown element '{}'", element));
+                err(
+                    &mut r,
+                    format!("goal Contain: unknown element '{}'", element),
+                );
             }
             if !zone_ids.contains(&zone.as_str()) {
-                err(&mut r, format!("goal Contain references unknown zone '{}'", zone));
+                err(
+                    &mut r,
+                    format!("goal Contain references unknown zone '{}'", zone),
+                );
             }
             if *until_tick == 0 {
                 err(&mut r, "goal Contain: until_tick must be > 0".into());
@@ -324,11 +342,17 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
             err(&mut r, format!("palette: unknown element '{}'", p.element));
         }
         if palette_elements.contains(&p.element.as_str()) {
-            err(&mut r, format!("palette: duplicate element '{}'", p.element));
+            err(
+                &mut r,
+                format!("palette: duplicate element '{}'", p.element),
+            );
         }
         palette_elements.push(&p.element);
         if p.quota == 0 {
-            warn(&mut r, format!("palette: '{}' quota 0 (element disabled)", p.element));
+            warn(
+                &mut r,
+                format!("palette: '{}' quota 0 (element disabled)", p.element),
+            );
         }
     }
 
@@ -409,7 +433,11 @@ mod tests {
     fn sample_level_is_valid() {
         let r = validate(&sample(), "test");
         assert!(r.errors.is_empty(), "unexpected errors: {:?}", r.errors);
-        assert!(r.warnings.is_empty(), "unexpected warnings: {:?}", r.warnings);
+        assert!(
+            r.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            r.warnings
+        );
     }
 
     #[test]
@@ -422,11 +450,14 @@ mod tests {
             ParticalType::Air,
         ];
         let runs = encode_rle_runs(&g);
-        assert_eq!(runs, vec![
-            ("Rock".to_string(), 2),
-            ("Sand".to_string(), 1),
-            ("Air".to_string(), 2),
-        ]);
+        assert_eq!(
+            runs,
+            vec![
+                ("Rock".to_string(), 2),
+                ("Sand".to_string(), 1),
+                ("Air".to_string(), 2),
+            ]
+        );
         // Decode through a level-shaped file.
         let level = LevelFile {
             size: [5, 1],
@@ -447,7 +478,11 @@ mod tests {
             ..sample()
         };
         let e = decode_rle(&level).unwrap_err();
-        assert!(e.contains("cover"), "message should mention coverage: {}", e);
+        assert!(
+            e.contains("cover"),
+            "message should mention coverage: {}",
+            e
+        );
     }
 
     #[test]
@@ -477,18 +512,34 @@ mod tests {
             ..sample()
         };
         let errs = errors_of(level);
-        assert!(errs.iter().any(|e| e.contains("RLE runs cover")), "{:?}", errs);
+        assert!(
+            errs.iter().any(|e| e.contains("RLE runs cover")),
+            "{:?}",
+            errs
+        );
     }
 
     #[test]
     fn validate_flags_unknown_element_and_zero_run() {
         let level = LevelFile {
-            terrain: Terrain::Rle(vec![("Lava".into(), 8), ("Air".into(), 0), ("Rock".into(), 4)]),
+            terrain: Terrain::Rle(vec![
+                ("Lava".into(), 8),
+                ("Air".into(), 0),
+                ("Rock".into(), 4),
+            ]),
             ..sample()
         };
         let errs = errors_of(level);
-        assert!(errs.iter().any(|e| e.contains("unknown element 'Lava'")), "{:?}", errs);
-        assert!(errs.iter().any(|e| e.contains("zero-length run")), "{:?}", errs);
+        assert!(
+            errs.iter().any(|e| e.contains("unknown element 'Lava'")),
+            "{:?}",
+            errs
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("zero-length run")),
+            "{:?}",
+            errs
+        );
     }
 
     #[test]
@@ -502,7 +553,9 @@ mod tests {
             w: 1,
             h: 1,
         });
-        assert!(errors_of(level).iter().any(|e| e.contains("duplicate zone id")));
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("duplicate zone id")));
         // Outside the world.
         let mut level = sample();
         level.zones[0].x = 3;
@@ -511,7 +564,9 @@ mod tests {
         // Non-positive extent.
         let mut level = sample();
         level.zones[0].h = 0;
-        assert!(errors_of(level).iter().any(|e| e.contains("w/h must be > 0")));
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("w/h must be > 0")));
     }
 
     #[test]
@@ -522,7 +577,9 @@ mod tests {
             element: "Water".into(),
             need: 2,
         };
-        assert!(errors_of(level).iter().any(|e| e.contains("unknown zone 'missing'")));
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("unknown zone 'missing'")));
 
         let mut level = sample();
         level.goal = Goal::ZoneFill {
@@ -530,7 +587,9 @@ mod tests {
             element: "Plant".into(),
             need: 2,
         };
-        assert!(errors_of(level).iter().any(|e| e.contains("unknown element 'Plant'")));
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("unknown element 'Plant'")));
 
         let mut level = sample();
         level.goal = Goal::KeepAlive {
@@ -545,7 +604,9 @@ mod tests {
     fn validate_flags_star_and_par_problems() {
         let mut level = sample();
         level.stars.one = 50; // one < two
-        assert!(errors_of(level).iter().any(|e| e.contains("one > two > three")));
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("one > two > three")));
 
         let mut level = sample();
         level.par_ticks = 0;
@@ -573,7 +634,11 @@ mod tests {
         level.name = "  ".into();
         level.chapter = 0;
         let errs = errors_of(level);
-        assert!(errs.iter().any(|e| e.contains("name is empty")), "{:?}", errs);
+        assert!(
+            errs.iter().any(|e| e.contains("name is empty")),
+            "{:?}",
+            errs
+        );
         assert!(errs.iter().any(|e| e.contains("chapter")), "{:?}", errs);
     }
 
@@ -582,6 +647,10 @@ mod tests {
         let mut level = sample();
         level.size = [0, 3];
         let errs = errors_of(level);
-        assert!(errs.iter().any(|e| e.contains("size components")), "{:?}", errs);
+        assert!(
+            errs.iter().any(|e| e.contains("size components")),
+            "{:?}",
+            errs
+        );
     }
 }
