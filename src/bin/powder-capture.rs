@@ -29,6 +29,18 @@
 //! writes the game's persisted `world/chunks/` directory. Captures are
 //! reproducible: same level/seed + same ticks ⇒ identical image.
 //!
+//! # Campaign framing: the game's world rows, at the game's positions
+//!
+//! Campaign captures use the game's campaign viewport — the world rows above
+//! the reserved palette-bar band ([`powder::game::layout`], the same contract
+//! `src/main.rs` / `src/render.rs` draw with): the same world rows visible,
+//! at the same positions, with the capture's palette bar drawn inside the
+//! same reserved band below the world image — never over a world row (the
+//! game shows those rows; a capture must not hide them). The drift test
+//! `capture_matches_game_world_layout` fails if the capture and the game
+//! diverge; `campaign_levels_fit_visible_viewport` fails if a campaign level
+//! needs rows the viewport reservation or the top HUD band would hide.
+//!
 //! # Usage
 //!
 //! ```text
@@ -42,12 +54,13 @@
 //! Options: `--ticks N` step the sim N ticks before capturing (default 0);
 //! `--out PATH` output BMP path (required); `--camera X,Y` viewport
 //! bottom-left in world cells (default 0,0); `--view W,H` viewport in cells
-//! (default: level size, or 500×250 for sandbox); `--scale N` nearest-
-//! neighbour upscale of the final image, 1..=8 (default 1); `--no-hud`
-//! suppress the HUD overlay; `--levels-dir DIR` campaign level directory
-//! (default `levels`); `--seed N` sandbox seed (default 12345); `--paint
-//! X,Y,W,H,ELEMENT` (repeatable) spawn a rectangle of an element before
-//! stepping. Output is always 24-bit BMP regardless of file extension.
+//! (default: the game's campaign viewport — 500×236 — for levels, 500×250
+//! for sandbox); `--scale N` nearest-neighbour upscale of the final image,
+//! 1..=8 (default 1); `--no-hud` suppress the HUD overlay; `--levels-dir
+//! DIR` campaign level directory (default `levels`); `--seed N` sandbox
+//! seed (default 12345); `--paint X,Y,W,H,ELEMENT` (repeatable) spawn a
+//! rectangle of an element before stepping. Output is always 24-bit BMP
+//! regardless of file extension.
 //!
 //! `--win-run` is the enforced progression-capture path: it runs the level's
 //! scripted winning run (`powder::game::runs` — the same script
@@ -64,6 +77,7 @@ use std::path::{Path, PathBuf};
 
 use powder::chunk::{Chunk, CHUNK_SIZE};
 use powder::game::goals::{GoalEvaluator, GoalOutcome};
+use powder::game::layout;
 use powder::game::levels::{apply_level, load_level, Level};
 use powder::game::runs;
 use powder::map::{self, ParticalType};
@@ -547,7 +561,14 @@ struct HudInfo {
 /// Draw the HUD overlay onto the final (post-upscale) image. Layout is
 /// proportional to the image: glyph scale `fs` = max(1, scale/2) so a 4×
 /// capture matches the game's 16 px HUD text; bars are translucent black.
-fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
+///
+/// `world_h` is the world image's pixel height — everything below it is the
+/// reserved palette-bar band. The bottom bar occupies exactly that band
+/// (`[world_h, img.h)`), never a world row: campaign captures reserve the
+/// game's palette-bar band there ([`layout::palette_band_cells`] cell rows),
+/// sandbox captures reserve none (`world_h == img.h`) and the bar overlays
+/// the world's bottom rows, exactly like the game's sandbox.
+fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32, world_h: i32) {
     let iw = img.w;
     let ih = img.h;
     let pad = 2 * fs;
@@ -585,12 +606,21 @@ fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
         img.draw_text(&hud.progress, (iw - gw) / 2, 12 * fs, [190, 190, 190], fs);
     }
 
-    // --- bottom bar: palette chips + selection highlight ---
-    let bar_h = 20 * fs;
-    let bar_y = ih - bar_h;
-    img.blend_rect(0, bar_y, iw, bar_h, [0, 0, 0], 200);
+    // --- bottom bar: palette chips in the reserved band ---
+    // The bar occupies the reserved band [world_h, ih) below the world image,
+    // never a world row — the capture mirror of the game's reserved band
+    // under the campaign viewport (the game's palette bar covers no world
+    // row either; see `layout::HUD_BOTTOM_H`).
+    let bar_y = world_h;
+    let band_h = ih - bar_y;
+    img.blend_rect(0, bar_y, iw, band_h, [0, 0, 0], 200);
 
-    let chip_y = bar_y + 4 * fs;
+    // Chip row: centred inside the band when it fits; on a band thinner than
+    // the chip layout (scale-1 previews) it anchors to the band top and
+    // clips at the image edge rather than spilling over world rows.
+    let chip_row_h = 16 * fs; // glyph rows + the selection outline's span
+    let top_pad = ((band_h - chip_row_h) / 2).max(0);
+    let chip_y = bar_y + top_pad + 2 * fs;
     let swatch = 12 * fs;
     // One chip lays out as [hotkey][gap][swatch][gap][label]. The gap between
     // chips (`chip_gap`) is deliberately much wider than the gap binding a
@@ -800,7 +830,8 @@ options:
   --ticks N          sim ticks to step before capturing (default 0)
   --out PATH         output BMP path (24-bit BMP regardless of extension)
   --camera X,Y       viewport bottom-left in world cells (default 0,0)
-  --view W,H         viewport size in cells (default: level size, or 500x250)
+  --view W,H         viewport size in cells (default: the game's campaign
+                     viewport 500x236 for levels, 500x250 for sandbox)
   --scale N          nearest-neighbour upscale 1..=8 (default 1)
   --no-hud           omit the HUD overlay
   --win-run          the enforced progression capture: run the level's scripted
@@ -921,9 +952,72 @@ fn parse_args() -> Result<Args, String> {
 // Capture
 // ---------------------------------------------------------------------------
 
+/// The default campaign framing: the game's campaign world viewport — the
+/// same world rows the game shows, at the same positions (camera parked at
+/// the level origin, as the game does) — with the reserved palette-bar band
+/// (`layout::palette_band_cells` cell rows) below the world image. The
+/// capture's palette bar draws inside that band only, covering no world row,
+/// exactly like the game's reserved band under the campaign viewport.
+/// `--view` / `--camera` override the viewport for custom framing.
+fn campaign_framing() -> ((i32, i32), (i32, i32)) {
+    ((0, 0), layout::campaign_view_cells())
+}
+
+/// Compose the final capture image: the world image on top, the reserved
+/// palette-bar band below it (`band_cells` cell rows × `scale` px — the
+/// game's [`layout::HUD_BOTTOM_H`] band at [`layout::CAMPAIGN_PPC`] px/cell).
+/// No world cell is rasterised into the band, so the HUD's palette bar (drawn
+/// inside the band) covers no world row — the capture mirror of the game's
+/// reserved-space mechanism. `band_cells == 0` leaves the image unchanged
+/// (sandbox: the game's sandbox palette bar overlays the world).
+fn reserve_palette_band(img: &Image, band_cells: i32, scale: i32) -> Image {
+    let band_h = band_cells * scale;
+    let mut out = Image::new(img.w, img.h + band_h);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            if let Some(c) = img.get(x, y) {
+                out.set(x, y, c);
+            }
+        }
+    }
+    out
+}
+
+/// The shared tail of both capture paths (plain `--level` and `--win-run`):
+/// reserve the palette-bar band under the upscaled world image (zone labels
+/// already drawn on it — board content) and draw the HUD overlay, its bottom
+/// bar confined to the reserved band. `level` is `None` for sandbox (no band
+/// — the game's sandbox palette bar overlays the world); `world` feeds the
+/// HUD's live goal evaluation; `sandbox_seed` only labels sandbox HUD text.
+/// The drift test `capture_matches_game_world_layout` runs this same tail,
+/// so a change here that hides world rows under the bar fails the suite.
+fn finish_capture(
+    world_img: Image,
+    level: &Option<Level>,
+    world: &World,
+    sandbox_seed: u64,
+    scale: i32,
+    hud: bool,
+) -> Image {
+    let world_h = world_img.h;
+    let band_cells = if level.is_some() {
+        layout::palette_band_cells()
+    } else {
+        0
+    };
+    let mut img = reserve_palette_band(&world_img, band_cells, scale);
+    if hud {
+        let fs = (scale / 2).max(1);
+        let info = build_hud(level, world, sandbox_seed);
+        draw_hud(&mut img, &info, fs, world_h);
+    }
+    img
+}
+
 /// Rasterise `world` over the level's viewport and write the BMP at `path`.
 /// Zone labels are board content and always drawn; the HUD overlay is drawn
-/// only when `hud` is set.
+/// only when `hud` is set. The palette bar draws inside the reserved band
+/// under the world image (see [`finish_capture`]), covering no world row.
 fn write_capture(
     world: &World,
     lvl: &Level,
@@ -936,11 +1030,7 @@ fn write_capture(
     let img = world_to_image(world, cam.0, cam.1, view.0, view.1);
     let mut img = upscale(&img, scale);
     draw_zone_labels(&mut img, lvl, cam, scale);
-    if hud {
-        let fs = (scale / 2).max(1);
-        let info = build_hud(&Some(lvl.clone()), world, 0);
-        draw_hud(&mut img, &info, fs);
-    }
+    let img = finish_capture(img, &Some(lvl.clone()), world, 0, scale, hud);
     let size = write_bmp(path, &img).unwrap_or_else(|e| {
         eprintln!("powder-capture: writing {}: {}", path.display(), e);
         std::process::exit(1);
@@ -970,8 +1060,10 @@ fn write_capture(
 /// moment is unusable), nothing is written and the process exits 1 — a
 /// progression shot that does not end on a win is a bug, not a deliverable.
 fn cmd_win_run(lvl: &Level, out: &Path, scale: i32) {
-    let cam = (0, 0);
-    let view = (lvl.size.0 as i32, lvl.size.1 as i32);
+    // The game's campaign framing (see `campaign_framing`): the same world
+    // rows the game shows, plus the reserved palette-bar band below them
+    // (reserved by `finish_capture`).
+    let (cam, view) = campaign_framing();
 
     // --- pass 1: run the winning script; the world ends at the win ----------
     let mut world = World::with_seed(0);
@@ -1200,13 +1292,17 @@ fn main() {
                 lvl.chapter
             );
             level = Some(lvl);
+            // Default framing: the game's campaign viewport — the same world
+            // rows the game shows, at the same positions (see
+            // `campaign_framing`); `--view` overrides for custom framing.
+            let (_def_cam, def_view) = campaign_framing();
             view_w = match args.view {
                 Some(v) => v.0,
-                None => level.as_ref().unwrap().size.0 as i32,
+                None => def_view.0,
             };
             view_h = match args.view {
                 Some(v) => v.1,
-                None => level.as_ref().unwrap().size.1 as i32,
+                None => def_view.1,
             };
         }
         _ => {
@@ -1298,12 +1394,11 @@ fn main() {
         draw_zone_labels(&mut img, lvl, args.camera, args.scale);
     }
 
-    // --- HUD overlay ---
-    if args.hud {
-        let fs = (args.scale / 2).max(1);
-        let hud = build_hud(&level, &world, args.seed);
-        draw_hud(&mut img, &hud, fs);
-    }
+    // --- reserved palette band + HUD overlay ---
+    // Campaign captures reserve the palette bar's game band under the world
+    // image (the game draws its bar there, over no world row); sandbox
+    // captures reserve none — the game's sandbox bar overlays the world.
+    let img = finish_capture(img, &level, &world, args.seed, args.scale, args.hud);
 
     // --- save + verify ---
     let size = write_bmp(&out, &img).unwrap_or_else(|e| {
@@ -1525,5 +1620,232 @@ mod tests {
         assert_eq!(up.get(3, 3).unwrap(), [9, 8, 7]);
         assert_eq!(up.get(5, 5).unwrap(), [9, 8, 7]);
         assert_eq!(up.get(3, 0).unwrap(), [0, 0, 0]);
+    }
+
+    // -----------------------------------------------------------------------
+    // Campaign layout drift gates
+    // -----------------------------------------------------------------------
+
+    /// A synthetic full-grid level (Empty terrain) for probe rasterisation:
+    /// every chunk covering the 500x250 grid exists, all cells Air.
+    fn probe_level() -> Level {
+        Level {
+            name: "Probe".into(),
+            chapter: 1,
+            size: (map::GRID_WIDTH, map::GRID_HEIGHT),
+            seed: 7,
+            terrain: Terrain::Empty,
+            zones: vec![],
+            goal: powder::game::goals::GoalSpec::EraseAll {
+                element: ParticalType::Water,
+            },
+            goal_sentence: None,
+            palette: vec![],
+            par_ticks: 0,
+            stars: StarThresholds {
+                one: 1,
+                two: 2,
+                three: 3,
+            },
+            survival_stars: None,
+        }
+    }
+
+    /// One distinct colour per world row (0..250): row y -> [y, 17, 200].
+    fn probe_colour(y: i32) -> [u8; 3] {
+        [y as u8, 17, 200]
+    }
+
+    /// Paint `colour` into the cell at world (x, y) of an applied world.
+    fn paint_cell(world: &mut World, x: i32, y: i32, colour: [u8; 3]) {
+        let cs = CHUNK_SIZE as i32;
+        let chunk = world
+            .chunks
+            .get_mut(&(x.div_euclid(cs), y.div_euclid(cs)))
+            .expect("probe world covers the cell");
+        let lx = x.rem_euclid(cs) as usize;
+        let ly = y.rem_euclid(cs) as usize;
+        chunk.cells[lx + ly * CHUNK_SIZE].color = colour;
+    }
+
+    /// Drift gate: powder-capture's campaign world→screen layout must match
+    /// the game shell's — the same world rows visible, at the same positions,
+    /// with the palette bar in the same reserved band below the world (never
+    /// over it). The game draws campaign with the shared layout contract
+    /// (`powder::game::layout`, consumed by `frame_viewport` /
+    /// `frame_world_dest` in main.rs and `render::draw_zones`); the capture
+    /// mirrors it with `campaign_framing` + `reserve_palette_band`, exercised
+    /// here end to end. If either renderer changes its layout without the
+    /// other, an assertion below fails — update BOTH renderers and these
+    /// numeric pins together.
+    #[test]
+    fn capture_matches_game_world_layout() {
+        // --- 1. The capture's default campaign framing IS the game's --------
+        let (cam, view) = campaign_framing();
+        assert_eq!(
+            cam,
+            (0, 0),
+            "the game parks the campaign camera at the level origin"
+        );
+        assert_eq!(view, layout::campaign_view_cells());
+        // Pins of the contract from the window geometry: a 2000x1000 window
+        // at 4 px/cell with a 56 px palette bar shows world rows 0..235 —
+        // world row y at cell row 235 - y from the top — and reserves the
+        // bottom 14 cell rows for the palette bar.
+        assert_eq!(layout::CAMPAIGN_PPC, 4);
+        assert_eq!(layout::HUD_BOTTOM_H, 56);
+        assert_eq!(view, (500, 236));
+        assert_eq!(layout::palette_band_cells(), 14);
+        let game_top_row =
+            (map::WINDOW_HEIGHT as i32 - layout::HUD_BOTTOM_H) / layout::CAMPAIGN_PPC - 1;
+        assert_eq!(game_top_row, 235);
+
+        // --- 2. Probe rows land exactly where the game puts them -----------
+        // A world with one distinct colour per world row (0..249 — including
+        // the rows above the game viewport), rasterised through the capture's
+        // framing: world row y must appear at the game's screen row
+        // (view_h - 1 - y), and the rows the game clips (y >= view_h) must
+        // appear nowhere in the capture.
+        let lvl = probe_level();
+        let mut world = World::with_seed(0);
+        apply_level(&mut world, &lvl).expect("apply probe level");
+        const PROBE_X: i32 = 7;
+        for y in 0..map::GRID_HEIGHT as i32 {
+            paint_cell(&mut world, PROBE_X, y, probe_colour(y));
+        }
+        let img = world_to_image(&world, cam.0, cam.1, view.0, view.1);
+        for y in 0..view.1 {
+            let screen_row = game_top_row - y;
+            assert_eq!(
+                img.get(PROBE_X, screen_row),
+                Some(probe_colour(y)),
+                "world row {} must sit at screen row {} — the game's row",
+                y,
+                screen_row
+            );
+        }
+        for y in view.1..map::GRID_HEIGHT as i32 {
+            for r in 0..img.h {
+                assert_ne!(
+                    img.get(PROBE_X, r),
+                    Some(probe_colour(y)),
+                    "clipped world row {} must not appear in the capture",
+                    y
+                );
+            }
+        }
+
+        // --- 3. The palette bar lives in the reserved band, over no row ----
+        // Compose the capture image the way the tool does — world image +
+        // reserved band at the campaign convention scale 2 — and draw the
+        // HUD: every world row below the translucent top HUD band must still
+        // show its probe colour (the bottom bar covers no world row), and the
+        // band rows must hold no world pixel.
+        let scale = 2;
+        let world_img = world_to_image(&world, cam.0, cam.1, view.0, view.1);
+        let img = upscale(&world_img, scale);
+        // The production tail: reserved band + HUD overlay — the same path
+        // every --level and --win-run capture runs.
+        let img = finish_capture(img, &Some(lvl), &world, 0, scale, true);
+        // Campaign capture geometry: 500 x (236 world + 14 band) cells.
+        assert_eq!((img.w, img.h), (1000, 500));
+        let top_band = layout::top_hud_band_cells();
+        for y in 0..view.1 - top_band {
+            let sy = (game_top_row - y) * scale;
+            assert_eq!(
+                img.get(PROBE_X * scale, sy),
+                Some(probe_colour(y)),
+                "world row {} must stay visible — the palette bar covers world rows",
+                y
+            );
+        }
+        let probes: Vec<[u8; 3]> = (0..map::GRID_HEIGHT as i32).map(probe_colour).collect();
+        for yy in view.1 * scale..img.h {
+            for xx in 0..img.w {
+                let px = img.get(xx, yy).expect("in-image");
+                assert!(
+                    !probes.contains(&px),
+                    "band pixel ({}, {}) holds a world row — the bar escaped the reserved band",
+                    xx,
+                    yy
+                );
+            }
+        }
+    }
+
+    /// The viewport reservation must leave every campaign level's needed rows
+    /// visible: no level content (non-air terrain) or goal zone may sit in a
+    /// row the game never draws (y >= the campaign viewport height — clipped)
+    /// or under the game's translucent top HUD band. This is the rendering
+    /// side's guarantee — level content is NOT changed to fit; if a level
+    /// needs rows up here, the viewport reservation (layout.rs) must give
+    /// them back.
+    #[test]
+    fn campaign_levels_fit_visible_viewport() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("levels");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("cannot read {}: {}", dir.display(), e))
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        assert!(
+            !paths.is_empty(),
+            "no level files found in {}",
+            dir.display()
+        );
+
+        let (_vw, vh) = layout::campaign_view_cells();
+        let top_band = layout::top_hud_band_cells();
+        let cs = CHUNK_SIZE as i32;
+        for path in &paths {
+            let lvl = load_level(path).unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+            let mut world = World::with_seed(0);
+            apply_level(&mut world, &lvl).unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+            // Highest world row carrying level content.
+            let mut max_content_y = i32::MIN;
+            for ((_cx, cy), chunk) in &world.chunks {
+                for (i, p) in chunk.cells.iter().enumerate() {
+                    if p.partical_type != ParticalType::Air {
+                        let wy = cy * cs + (i / CHUNK_SIZE) as i32;
+                        max_content_y = max_content_y.max(wy);
+                    }
+                }
+            }
+            assert!(
+                max_content_y < vh,
+                "{}: content at world row {} is CLIPPED — the campaign \n\
+                 viewport shows rows 0..{}; the level needs rows the reservation \n\
+                 hides (fix the viewport reservation in layout.rs, not the level)",
+                path.display(),
+                max_content_y,
+                vh
+            );
+            assert!(
+                max_content_y < vh - top_band,
+                "{}: content at world row {} sits under the game's translucent \n\
+                 top HUD band (rows {}..{}) — the HUD hides it (fix the viewport \n\
+                 reservation in layout.rs, not the level)",
+                path.display(),
+                max_content_y,
+                vh - top_band,
+                vh
+            );
+            for z in &lvl.zones {
+                assert!(
+                    z.y >= 0 && (z.y + z.h) <= vh - top_band,
+                    "{}: zone '{}' (world rows {}..{}) is not fully visible — \n\
+                     the campaign viewport shows rows 0..{} and the top HUD band \n\
+                     covers rows {}..{}",
+                    path.display(),
+                    z.id,
+                    z.y,
+                    z.y + z.h,
+                    vh,
+                    vh - top_band,
+                    vh
+                );
+            }
+        }
     }
 }
