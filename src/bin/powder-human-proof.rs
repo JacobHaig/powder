@@ -36,6 +36,32 @@
 //! rates stretch delivery time, and a pouring level must not be failed purely
 //! because 4 clicks/s deliver material slower than the script's 1 cell/tick.
 //!
+//! # Robustness sweep
+//!
+//! The audit above answers "can the intended plan win?". The sweep answers
+//! the next question: "do the wins depend on one exact plan?" For every
+//! level it runs [`SWEEP_VARIATIONS`] **seeded variations** of the human
+//! plan, each jittered by a deterministic stream (seeded from
+//! [`SWEEP_SEED`] + level + variation index, so a sweep is reproducible):
+//!
+//! * **placement jitter** — every stroke's painted cells are translated by
+//!   one or two cells (Chebyshev) from the base plan, as far as the
+//!   clickable bounds allow. The translation is per *stroke*, so a dragged
+//!   path keeps its shape: a hand-drawn stroke, placed a cell or two off —
+//!   never a torn, per-cell scramble no hand could draw;
+//! * **click delay** — every running-phase stroke starts up to half a
+//!   second (50 ticks) later than planned, one uniform delay per variation:
+//!   a late start, with the click order and spacing (and so the 4-clicks/s
+//!   rate) preserved.
+//!
+//! Each variation runs through the same [`run_proof`] path as the audit —
+//! stopped at its win (or loss), budget-capped, no determinism re-run (the
+//! base plan's determinism is the audit's job, so the sweep never re-
+//! simulates a settled prefix twice). The report is the wins-per-level
+//! table plus the sweep's wall-clock time; a level winning under 18 of 20
+//! is flagged fragile and its missed variations printed with their jitter,
+//! outcome and settle counters — the "why" material.
+//!
 //! # Usage
 //!
 //! ```text
@@ -43,11 +69,18 @@
 //! cargo run --release --bin powder-human-proof -- --level 9
 //! cargo run --release --bin powder-human-proof -- --list-levels
 //! cargo run --release --bin powder-human-proof -- --dump-level 9   # ASCII board (plan authoring)
+//! cargo run --release --bin powder-human-proof -- --sweep  # robustness sweep (wins per level)
+//! cargo run --release --bin powder-human-proof -- --sweep --level 2 --variations 20
 //! ```
 //!
 //! Headless: the tool never initialises SDL video — no window can appear.
 //! Exit code 0 when every level passes, 1 otherwise (an audit result, not a
-//! bug: a FAIL names the level's human-speed obstacle).
+//! bug: a FAIL names the level's human-speed obstacle). The sweep is a
+//! measurement: it reports its table and always exits 0.
+
+use rand::rngs::ChaCha8Rng;
+use rand::{RngExt, SeedableRng};
+use std::time::Instant;
 
 use powder::game::campaign::{self, GoalSettled};
 use powder::game::goals::GoalSpec;
@@ -461,7 +494,7 @@ fn run_proof(level: &Level, idx: usize, plan: &HumanPlan, budget: u64) -> ProofR
     // placement (a trivially-settled test level would end here).
     let mut settled: Option<Outcome> = None;
     let mut protect_dip: Option<(usize, u64)> = None;
-    let mut note_dip = |dip: &mut Option<(usize, u64)>, n: usize, tick: u64| {
+    let note_dip = |dip: &mut Option<(usize, u64)>, n: usize, tick: u64| {
         if dip.map(|(d, _)| n < d).unwrap_or(true) {
             *dip = Some((n, tick));
         }
@@ -895,6 +928,331 @@ fn audit_level(idx: usize, level: &Level, determinism: bool) -> bool {
     passed && same
 }
 
+// ---------------------------------------------------------------------------
+// The robustness sweep — seeded jitter variations around each human plan
+// ---------------------------------------------------------------------------
+
+/// Default number of seeded variations per level in the robustness sweep.
+const SWEEP_VARIATIONS: usize = 20;
+/// Base seed of the sweep's jitter streams. Fixed, so a sweep on the same
+/// tree + level data produces the exact same variations — the wins/losses
+/// are reproducible measurements, not a one-off sample. (The digits spell
+/// "POWDER" in ASCII.)
+const SWEEP_SEED: u64 = 0x504F_5744_4552;
+/// A variation's running-phase clicks start up to half a second late: the
+/// uniform per-variation delay, in ticks (50 at 100 Hz).
+const SWEEP_MAX_CLICK_DELAY: u64 = 50;
+/// A variation's placements move by up to this many cells (Chebyshev) from
+/// the base plan.
+const SWEEP_MAX_OFFSET: i32 = 2;
+/// The sweep flags a level fragile below this many wins out of
+/// [`SWEEP_VARIATIONS`] (the manager's 18-of-20 threshold).
+const SWEEP_FRAGILE_WINS: usize = 18;
+
+/// The per-(level, variation) jitter stream seed — injective in both
+/// arguments (variations stay under 1000), so no two variations of a level
+/// ever share a jitter stream.
+fn sweep_seed(base: u64, idx: usize, variation: usize) -> u64 {
+    base + (idx as u64) * 1000 + variation as u64
+}
+
+/// One variation's jitter: a per-stroke placement translation plus the
+/// uniform running-click delay.
+#[derive(Clone, Debug, PartialEq)]
+struct Jitter {
+    /// Per-stroke (dx, dy) translation of every painted cell. (0, 0) only
+    /// for a stroke pinned against every clickable bound — no non-zero
+    /// translation of it fits (reported, never silent).
+    offsets: Vec<(i32, i32)>,
+    /// Ticks every running stroke starts later: 0..=SWEEP_MAX_CLICK_DELAY.
+    click_delay: u64,
+}
+
+/// The (dx, dy) window that keeps every painted cell of `cells` inside the
+/// clickable bounds `(x0, x1) x (y0, y1)`, clipped to the ±[`SWEEP_MAX_OFFSET`]
+/// move spec. Always non-empty for a valid base stroke (the base cells
+/// themselves are inside the bounds).
+fn offset_window(cells: &[(i32, i32)], bounds: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let (x0, y0, x1, y1) = bounds;
+    let min_x = cells.iter().map(|c| c.0).min().unwrap();
+    let max_x = cells.iter().map(|c| c.0).max().unwrap();
+    let min_y = cells.iter().map(|c| c.1).min().unwrap();
+    let max_y = cells.iter().map(|c| c.1).max().unwrap();
+    (
+        (x0 - min_x).max(-SWEEP_MAX_OFFSET),
+        ((x1 - 1) - max_x).min(SWEEP_MAX_OFFSET),
+        (y0 - min_y).max(-SWEEP_MAX_OFFSET),
+        (y1 - max_y).min(SWEEP_MAX_OFFSET),
+    )
+}
+
+/// Sample one variation's jitter for `plan`: every stroke translated by one
+/// or two cells (Chebyshev) as far as the clickable bounds allow, and every
+/// running start delayed uniformly by 0..=`SWEEP_MAX_CLICK_DELAY` ticks.
+/// Reproducible: the same (base, idx, variation) always yields the same
+/// jitter.
+fn jitter_for(plan: &HumanPlan, level: &Level, base: u64, idx: usize, variation: usize) -> Jitter {
+    let mut rng = ChaCha8Rng::seed_from_u64(sweep_seed(base, idx, variation));
+    let bounds = paintable_bounds(level);
+    let mut offsets = Vec::with_capacity(plan.strokes.len());
+    for s in &plan.strokes {
+        let (dx_lo, dx_hi, dy_lo, dy_hi) = offset_window(&s.cells, bounds);
+        // Resample until the stroke actually moves — a zero move is not a
+        // variation. The deterministic fallback below guarantees a move
+        // whenever any translation in the window exists.
+        let mut tries = 0;
+        let mut off = (0, 0);
+        while off == (0, 0) && tries < 16 {
+            let dx = if dx_hi > dx_lo {
+                rng.random_range(dx_lo..=dx_hi)
+            } else {
+                dx_lo
+            };
+            let dy = if dy_hi > dy_lo {
+                rng.random_range(dy_lo..=dy_hi)
+            } else {
+                dy_lo
+            };
+            off = (dx, dy);
+            tries += 1;
+        }
+        if off == (0, 0) {
+            // First non-zero translation in the window (a pinned stroke —
+            // window is the single point (0, 0) — stays put).
+            'find: for dx in dx_lo..=dx_hi {
+                for dy in dy_lo..=dy_hi {
+                    if (dx, dy) != (0, 0) {
+                        off = (dx, dy);
+                        break 'find;
+                    }
+                }
+            }
+        }
+        offsets.push(off);
+    }
+    let click_delay = rng.random_range(0..=SWEEP_MAX_CLICK_DELAY);
+    Jitter {
+        offsets,
+        click_delay,
+    }
+}
+
+/// Apply one jitter to a plan: translate every stroke's painted cells and
+/// shift every running start by the variation's click delay. The base plan
+/// is untouched; the result is a fresh, still human-speed-valid plan (a
+/// translated path keeps its shape; a uniform delay keeps spacing and order).
+fn jitter_plan(plan: &HumanPlan, jitter: &Jitter) -> HumanPlan {
+    let strokes = plan
+        .strokes
+        .iter()
+        .zip(&jitter.offsets)
+        .map(|(s, &(dx, dy))| Stroke {
+            palette_idx: s.palette_idx,
+            brush: s.brush,
+            cells: s.cells.iter().map(|(x, y)| (x + dx, y + dy)).collect(),
+            start: s.start.map(|t| t + jitter.click_delay),
+            label: s.label.clone(),
+        })
+        .collect();
+    HumanPlan::new(strokes)
+}
+
+/// One variation's sweep record.
+struct VariationRecord {
+    variation: usize,
+    seed: u64,
+    jitter: Jitter,
+    won: bool,
+    /// Human-readable settle: `won@tick (stars)`, `lost@tick — reason`, or
+    /// `budget exhausted@tick`.
+    outcome: String,
+    win_tick: Option<u64>,
+    counters: String,
+    quota_left: Vec<i32>,
+    warnings: Vec<String>,
+}
+
+/// The sweep result for one level.
+struct LevelSweep {
+    idx: usize,
+    name: String,
+    results: Vec<VariationRecord>,
+    elapsed: std::time::Duration,
+}
+
+impl LevelSweep {
+    fn wins(&self) -> usize {
+        self.results.iter().filter(|r| r.won).count()
+    }
+    fn win_ticks(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.results.iter().filter_map(|r| r.win_tick).collect();
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Run the full variation sweep for one level: [`variations`] seeded jitter
+/// plans, each through the same [`run_proof`] path as the audit (stopped at
+/// its win or loss, budget-capped — the budget follows the jittered plan's
+/// own input span, so a late-starting plan is not failed for its delay).
+fn run_sweep_for_level(idx: usize, level: &Level, variations: usize, base: u64) -> LevelSweep {
+    let start = Instant::now();
+    let base_plan = plan_for(idx, level);
+    if let Err(e) = validate_plan(&base_plan, level) {
+        panic!("level {} base plan invalid: {}", level.name, e);
+    }
+    let mut results = Vec::with_capacity(variations);
+    for v in 0..variations {
+        let jitter = jitter_for(&base_plan, level, base, idx, v);
+        let plan = jitter_plan(&base_plan, &jitter);
+        // Jitter is constructed to stay inside the human-speed constraints;
+        // a violation here would be a harness bug, not level fragility.
+        if let Err(e) = validate_plan(&plan, level) {
+            panic!(
+                "level {} variation {}: jittered plan invalid: {}",
+                level.name, v, e
+            );
+        }
+        let budget = budget_for(level, &plan);
+        let rec = run_proof(level, idx, &plan, budget);
+        let (won, outcome, win_tick) = match &rec.outcome {
+            Outcome::Won { tick, stars } => {
+                (true, format!("won@{} ({} stars)", tick, stars), Some(*tick))
+            }
+            Outcome::Lost { tick, reason } => (false, format!("lost@{} — {}", tick, reason), None),
+            Outcome::BudgetExhausted { tick } => {
+                (false, format!("budget exhausted@{}", tick), None)
+            }
+        };
+        results.push(VariationRecord {
+            variation: v,
+            seed: sweep_seed(base, idx, v),
+            jitter,
+            won,
+            outcome,
+            win_tick,
+            counters: rec.counters,
+            quota_left: rec.quota_left,
+            warnings: rec.warnings,
+        });
+    }
+    LevelSweep {
+        idx,
+        name: level.name.clone(),
+        results,
+        elapsed: start.elapsed(),
+    }
+}
+
+fn median(v: &[u64]) -> u64 {
+    match v.len() {
+        0 => 0,
+        n => v[n / 2],
+    }
+}
+
+/// Run the robustness sweep over the campaign (or one level with `only`)
+/// and print the wins-per-level table. A measurement, not an audit: always
+/// exits 0.
+fn run_sweep(levels: &[Level], variations: usize, base: u64, only: Option<usize>) {
+    let total_start = Instant::now();
+    println!(
+        "robustness sweep — {} seeded variations per level: every stroke's placements moved 1-{} cells, running clicks up to {} ticks ({} ms) late",
+        variations,
+        SWEEP_MAX_OFFSET,
+        SWEEP_MAX_CLICK_DELAY,
+        SWEEP_MAX_CLICK_DELAY * 1000 / TICK_HZ
+    );
+    println!(
+        "jitter base seed {:#018x} — same tree + levels give the same variations; fragile = under {} of {} wins",
+        base,
+        SWEEP_FRAGILE_WINS,
+        variations
+    );
+    let range: Vec<usize> = match only {
+        Some(n) => vec![n],
+        None => (0..levels.len()).collect(),
+    };
+    let mut runs = 0usize;
+    let mut fragile: Vec<usize> = Vec::new();
+    for idx in range {
+        let Some(level) = levels.get(idx) else {
+            eprintln!("level index {} out of range ({} levels)", idx, levels.len());
+            std::process::exit(2);
+        };
+        let sweep = run_sweep_for_level(idx, level, variations, base);
+        let wins = sweep.wins();
+        runs += sweep.results.len();
+        let ticks = sweep.win_ticks();
+        let tick_col = if ticks.is_empty() {
+            String::from("-")
+        } else {
+            format!(
+                "win ticks med {} ({}-{})",
+                median(&ticks),
+                ticks[0],
+                ticks[ticks.len() - 1]
+            )
+        };
+        let flag = if wins < SWEEP_FRAGILE_WINS {
+            fragile.push(idx);
+            "  FRAGILE"
+        } else {
+            ""
+        };
+        println!(
+            "L{:2} {:<18} {:2}/{} wins{}   {}   {:.1} s",
+            sweep.idx + 1,
+            sweep.name,
+            wins,
+            variations,
+            flag,
+            tick_col,
+            sweep.elapsed.as_secs_f64()
+        );
+        if wins < SWEEP_FRAGILE_WINS {
+            println!("     missed variations:");
+            for r in sweep.results.iter().filter(|r| !r.won) {
+                println!(
+                    "       v{:2} seed {:#018x} delay {}t offsets {:?}: {}",
+                    r.variation, r.seed, r.jitter.click_delay, r.jitter.offsets, r.outcome
+                );
+                println!(
+                    "          counters: {}  quota left {:?}",
+                    r.counters, r.quota_left
+                );
+                for w in &r.warnings {
+                    println!("          warning: {}", w);
+                }
+            }
+        }
+    }
+    let total = total_start.elapsed();
+    println!(
+        "\nsweep complete — {} runs in {:.1} s wall clock ({:.2} s/run average)",
+        runs,
+        total.as_secs_f64(),
+        total.as_secs_f64() / runs.max(1) as f64
+    );
+    if fragile.is_empty() {
+        println!(
+            "every level won at least {} of {} variations",
+            SWEEP_FRAGILE_WINS, variations
+        );
+    } else {
+        println!(
+            "fragile levels (under {} of {}): {}",
+            SWEEP_FRAGILE_WINS,
+            variations,
+            fragile
+                .iter()
+                .map(|i| format!("L{} {}", i + 1, levels[*i].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+}
+
 fn dump_level(level: &Level) {
     // ASCII board: rows printed top (high y) to bottom (y 0), 2 chars per
     // cell column group for readability. Plan-authoring aid only.
@@ -938,6 +1296,9 @@ fn main() {
     let mut list = false;
     let mut dump: Option<usize> = None;
     let mut no_determinism = false;
+    let mut sweep = false;
+    let mut variations = SWEEP_VARIATIONS;
+    let mut sweep_base = SWEEP_SEED;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -951,6 +1312,15 @@ fn main() {
                 i += 1;
             }
             "--no-determinism" => no_determinism = true,
+            "--sweep" => sweep = true,
+            "--variations" => {
+                variations = args[i + 1].parse().expect("--variations needs a count");
+                i += 1;
+            }
+            "--sweep-seed" => {
+                sweep_base = args[i + 1].parse().expect("--sweep-seed needs a number");
+                i += 1;
+            }
             other => {
                 eprintln!("unknown argument: {}", other);
                 std::process::exit(2);
@@ -981,6 +1351,11 @@ fn main() {
             eprintln!("level index {} out of range", d);
             std::process::exit(2);
         }
+        return;
+    }
+
+    if sweep {
+        run_sweep(&levels, variations, sweep_base, only);
         return;
     }
 
@@ -1230,5 +1605,118 @@ mod tests {
             "{:?}",
             rec.warnings
         );
+    }
+
+    // ------------------------------------------------------------------
+    // The robustness sweep — jitter mechanics
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn sweep_jitter_stays_human_speed_valid_on_every_level() {
+        // Every seeded variation of every shipped level must remain a valid
+        // human plan: placements inside the clickable bounds (moved 1-2
+        // cells unless the stroke is pinned against every bound), delays
+        // within half a second, drag paths still hand-drawable, click rate
+        // still respected.
+        let (levels, skipped) = campaign::load_campaign();
+        assert_eq!(skipped, 0, "shipped levels must all load");
+        for (idx, level) in levels.iter().enumerate() {
+            let plan = plan_for(idx, level);
+            let bounds = paintable_bounds(level);
+            for v in 0..SWEEP_VARIATIONS {
+                let jitter = jitter_for(&plan, level, SWEEP_SEED, idx, v);
+                assert!(
+                    jitter.click_delay <= SWEEP_MAX_CLICK_DELAY,
+                    "level {} variation {}: delay {} exceeds the half-second cap",
+                    level.name,
+                    v,
+                    jitter.click_delay
+                );
+                assert_eq!(jitter.offsets.len(), plan.strokes.len());
+                for (s, &off) in plan.strokes.iter().zip(&jitter.offsets) {
+                    let (dx_lo, dx_hi, dy_lo, dy_hi) = offset_window(&s.cells, bounds);
+                    assert!(
+                        dx_lo <= off.0 && off.0 <= dx_hi && dy_lo <= off.1 && off.1 <= dy_hi,
+                        "level {} variation {}: stroke {} offset {:?} outside its window",
+                        level.name,
+                        v,
+                        s.label,
+                        off
+                    );
+                    // The window always contains (0, 0) (base cells are
+                    // clickable), so a single-point window can only be (0, 0)
+                    // — a pinned stroke — and every other stroke must move.
+                    let pinned = dx_lo == dx_hi && dy_lo == dy_hi;
+                    if pinned {
+                        assert_eq!(off, (0, 0), "pinned stroke {} must stay put", s.label);
+                    } else {
+                        assert_ne!(off, (0, 0), "stroke {} must actually move", s.label);
+                    }
+                }
+                let jp = jitter_plan(&plan, &jitter);
+                validate_plan(&jp, level).unwrap_or_else(|e| {
+                    panic!(
+                        "level {} variation {}: jittered plan invalid: {}",
+                        level.name, v, e
+                    )
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn sweep_jitter_is_reproducible_and_differs_between_variations() {
+        let (levels, _) = campaign::load_campaign();
+        let level = &levels[0];
+        let plan = plan_for(0, level);
+        let a = jitter_for(&plan, level, SWEEP_SEED, 0, 3);
+        let b = jitter_for(&plan, level, SWEEP_SEED, 0, 3);
+        assert_eq!(
+            a, b,
+            "the same (base, level, variation) must draw the same jitter"
+        );
+        // A different seed base re-draws everything (the sweep is seedable).
+        let other = jitter_for(&plan, level, SWEEP_SEED + 1, 0, 3);
+        assert_ne!(a, other, "a different base seed must re-draw the jitter");
+        // Consecutive variations draw different jitter (offsets or delay).
+        let mut distinct = 1;
+        for v in 1..SWEEP_VARIATIONS {
+            if jitter_for(&plan, level, SWEEP_SEED, 0, v) != a {
+                distinct += 1;
+            }
+        }
+        assert!(
+            distinct >= SWEEP_VARIATIONS - 2,
+            "variations must draw different jitter ({} distinct of {})",
+            distinct,
+            SWEEP_VARIATIONS
+        );
+    }
+
+    #[test]
+    fn sweep_runs_end_to_end_and_settles_reproducibly() {
+        // Two variations of the fastest campaign level (L12 Blast the Ridge),
+        // run twice: the seeded sweep must settle identically every time —
+        // the wins-per-level table is a reproducible measurement.
+        let (levels, _) = campaign::load_campaign();
+        let idx = levels.len() - 1;
+        let level = &levels[idx];
+        let s1 = run_sweep_for_level(idx, level, 2, SWEEP_SEED);
+        let s2 = run_sweep_for_level(idx, level, 2, SWEEP_SEED);
+        assert_eq!(s1.results.len(), 2);
+        for (a, b) in s1.results.iter().zip(&s2.results) {
+            assert_eq!(a.seed, b.seed);
+            assert_eq!(a.jitter, b.jitter);
+            assert_eq!(a.won, b.won);
+            assert_eq!(a.outcome, b.outcome);
+            assert_eq!(a.counters, b.counters);
+            assert!(
+                a.outcome.starts_with("won@")
+                    || a.outcome.starts_with("lost@")
+                    || a.outcome.starts_with("budget exhausted@"),
+                "unrecognised settle: {}",
+                a.outcome
+            );
+        }
     }
 }
