@@ -10,6 +10,14 @@ use crate::world::World;
 
 const MAX_VELOCITY: f32 = 20.0;
 
+/// A queue of cross-chunk writes produced during one chunk's simulation:
+/// `(target chunk coord, local x, local y, particle)`.
+///
+/// Two queues exist per chunk per tick: `outgoing` (particle moves, applied
+/// air-only) and `overwrites` (Phase 2 interaction writes, applied
+/// unconditionally — see [`ChunkCtx::write_at`]).
+type ChunkWrites = Vec<((i32, i32), u16, u16, Partical)>;
+
 // ---------------------------------------------------------------------------
 // Deterministic RNG streams
 // ---------------------------------------------------------------------------
@@ -123,7 +131,14 @@ struct ChunkCtx<'a> {
     /// Idle chunks from other passes — safe to read concurrently.
     others: &'a HashMap<(i32, i32), Chunk>,
     /// Cross-chunk particle moves queued during simulation.
-    outgoing: Vec<((i32, i32), u16, u16, Partical)>,
+    outgoing: ChunkWrites,
+    /// Cross-chunk *overwrite* writes queued during simulation (Phase 2
+    /// interactions: gunpowder blasts, lava cooling, ignition conversions).
+    /// Unlike `outgoing` — which only lands on Air cells to avoid duplicating
+    /// particles — overwrites replace whatever occupies the target cell and
+    /// are applied unconditionally after the pass, so an explosion at a chunk
+    /// boundary behaves identically to one in the middle of a chunk.
+    overwrites: ChunkWrites,
     /// Latest cross-chunk write per world cell this tick. Lets get_at observe
     /// pending outgoing writes so Bresenham steps across chunk boundaries see
     /// the moved particle rather than the stale Air in `others`.
@@ -187,6 +202,24 @@ impl<'a> ChunkCtx<'a> {
         }
     }
 
+    /// Write a particle at `(wx, wy)`, overwriting whatever occupies the cell.
+    ///
+    /// Same-chunk writes land immediately (keeping the active bitmap in sync
+    /// via `Chunk::set_at`). Cross-chunk writes queue an unconditional
+    /// overwrite that [`update`] applies after the pass. Phase 2 interactions
+    /// (explosions, lava cooling into rock, fire igniting oil) must replace
+    /// occupied cells — not just fill Air like [`ChunkCtx::set_at`] — so they
+    /// all route writes through here.
+    fn write_at(&mut self, wx: i32, wy: i32, p: Partical) {
+        let (coord, lx, ly) = Self::chunk_of(wx, wy);
+        if coord == self.coord {
+            self.chunk.set_at(lx, ly, p);
+        } else {
+            self.outgoing_view.insert((wx, wy), p.clone());
+            self.overwrites.push((coord, lx, ly, p));
+        }
+    }
+
     fn swap_checked(&mut self, wx1: i32, wy1: i32, wx2: i32, wy2: i32) -> Option<()> {
         let (c1, lx1, ly1) = Self::chunk_of(wx1, wy1);
         let (c2, lx2, ly2) = Self::chunk_of(wx2, wy2);
@@ -243,7 +276,10 @@ fn apply_force(ctx: &mut ChunkCtx, wx: i32, wy: i32) -> LineIter {
 // Particle simulators
 // ---------------------------------------------------------------------------
 
-fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+/// Powder physics shared by Sand and Gunpowder: fall under gravity, shed
+/// velocity onto the pile, and step along the Bresenham path — swapping only
+/// with cells that hold the same powder `kind`.
+fn simulate_powder(ctx: &mut ChunkCtx, wx: i32, wy: i32, kind: &ParticalType) {
     let is_occupied_down = !ctx.is_available(wx, wy - 1);
     let is_occupied_down_left = !ctx.is_available(wx - 1, wy - 1);
     let is_occupied_down_right = !ctx.is_available(wx + 1, wy - 1);
@@ -289,11 +325,11 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         let (x1, y1) = prev;
         let (x2, y2) = cur;
 
-        let p1_is_sand = ctx
+        let p1_is_kind = ctx
             .get_at(x1, y1)
-            .map(|p| p.partical_type == ParticalType::Sand)
+            .map(|p| &p.partical_type == kind)
             .unwrap_or(false);
-        if !p1_is_sand {
+        if !p1_is_kind {
             return;
         }
 
@@ -310,6 +346,10 @@ fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         }
         prev = cur;
     }
+}
+
+fn simulate_sand(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    simulate_powder(ctx, wx, wy, &ParticalType::Sand);
 }
 
 fn simulate_water(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
@@ -508,15 +548,29 @@ fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
         return;
     }
 
-    // 2. Spread to adjacent wood — 2% chance per neighbour
+    // 2. Spread to adjacent flammables.
+    //    - Wood: 2 %/tick — the classic slow burn.
+    //    - Oil: 25 %/tick — oil catches easily and carries fire; the fire it
+    //      leaves burns longer and steadier than wood fire (see
+    //      OIL_FIRE_LIFETIME). Writes go through `write_at` so ignition works
+    //      across chunk boundaries too.
     for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
-        let is_wood = ctx
-            .get_at(nx, ny)
-            .map(|n| n.partical_type == ParticalType::Wood)
-            .unwrap_or(false);
-        if is_wood && ctx.rng.random_bool(0.02) {
-            let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
-            ctx.set_at(nx, ny, fire);
+        let kind = ctx.get_at(nx, ny).map(|n| n.partical_type.clone());
+        match kind {
+            Some(ParticalType::Wood) => {
+                if ctx.rng.random_bool(0.02) {
+                    let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                    ctx.set_at(nx, ny, fire);
+                }
+            }
+            Some(ParticalType::Oil) => {
+                if ctx.rng.random_bool(FIRE_IGNITES_OIL) {
+                    let mut fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                    fire.lifetime = ctx.rng.random_range(OIL_FIRE_LIFETIME);
+                    ctx.write_at(nx, ny, fire);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -544,6 +598,337 @@ fn simulate_fire(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2 — the heat & combustibles family: Oil, Gunpowder, Lava
+// ---------------------------------------------------------------------------
+
+/// Fire lifetime left behind by burning oil. Wood fire runs 100..=300 (see
+/// [`Partical::new_with_rng`]); oil burns longer and steadier than wood.
+const OIL_FIRE_LIFETIME: std::ops::RangeInclusive<u32> = 300..=600;
+/// Per-tick chance fire spreads to an adjacent oil cell (oil ignites easily).
+const FIRE_IGNITES_OIL: f64 = 0.25;
+/// Per-tick chance oil soaks into an adjacent sand cell (sand is porous; the
+/// soaked sand cell becomes oil, and therefore flammable).
+const OIL_SOAK_CHANCE: f64 = 0.05;
+/// Per-tick chance lava ignites an adjacent wood cell.
+const LAVA_IGNITES_WOOD: f64 = 0.05;
+/// Per-tick chance lava ignites an adjacent oil cell (oil catches easily).
+const LAVA_IGNITES_OIL: f64 = 0.25;
+/// Chance per tick lava oozes one cell sideways when it cannot fall.
+const LAVA_OOZE_CHANCE: f64 = 0.5;
+
+/// Oil — a light, viscous liquid.
+///
+/// Readable rules, in order:
+/// 1. **Soaks in**: oil touching sand is absorbed (5 %/tick per neighbour) —
+///    this cell becomes Air and the sand cell becomes Oil. Porous ground
+///    drunks the spill and turns flammable.
+/// 2. **Floats**: oil is lighter than water. Submerged oil (water above)
+///    bubbles up one cell per tick; oil never falls into water — it floats on
+///    the surface and oozes sideways to level out.
+/// 3. **Flammable**: fire and lava ignite it easily (see the fire/lava
+///    simulators); burning oil leaves a long, steady fire.
+fn simulate_oil(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // 1. Soak into porous material (sand).
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        let is_sand = ctx
+            .get_at(nx, ny)
+            .map(|n| n.partical_type == ParticalType::Sand)
+            .unwrap_or(false);
+        if is_sand && ctx.rng.random_bool(OIL_SOAK_CHANCE) {
+            // This oil cell soaks away...
+            let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+            ctx.write_at(wx, wy, air);
+            // ...and the sand cell becomes oily (flammable).
+            let oil = Partical::new_with_rng(ParticalType::Oil, &mut ctx.rng);
+            ctx.write_at(nx, ny, oil);
+            return;
+        }
+    }
+
+    // 2. Buoyancy: submerged oil (water directly above) bubbles up. The moved
+    //    oil carries is_updated so it rises at most one cell per tick.
+    let above_is_water = ctx
+        .get_at(wx, wy + 1)
+        .map(|a| a.partical_type == ParticalType::Water)
+        .unwrap_or(false);
+    if above_is_water {
+        if let (Some(oil), Some(water)) =
+            (ctx.get_at(wx, wy).cloned(), ctx.get_at(wx, wy + 1).cloned())
+        {
+            let mut oil = oil;
+            oil.is_updated = true;
+            ctx.write_at(wx, wy, water);
+            ctx.write_at(wx, wy + 1, oil);
+            return;
+        }
+    }
+
+    // 3. Flow: viscous liquid. Fall one cell into air; when blocked (ground,
+    //    or floating on water), surface cells ooze one cell sideways to level
+    //    out; buried cells stay put (the pile holds).
+    if ctx.is_available(wx, wy - 1) {
+        ctx.swap_checked(wx, wy, wx, wy - 1);
+        return;
+    }
+    let above_is_air = ctx
+        .get_at(wx, wy + 1)
+        .map(|a| a.partical_type == ParticalType::Air)
+        .unwrap_or(false);
+    if above_is_air && ctx.rng.random_bool(0.5) {
+        let side = if ctx.rng.random_bool(0.5) {
+            wx - 1
+        } else {
+            wx + 1
+        };
+        if ctx.is_available(side, wy) {
+            ctx.swap_checked(wx, wy, side, wy);
+        }
+    }
+}
+
+/// Gunpowder — an inert granular solid (powder physics) that detonates when
+/// fire or lava touches it.
+///
+/// A detonating cell fuses any gunpowder caught in the blast (lifetime 1), so
+/// a powder train explodes in sequence — the chain reaction. Fused powder
+/// burns down its fuse on its next simulation and then explodes.
+fn simulate_gunpowder(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // 1. Fused (chained) powder: burn the fuse down; detonate when it runs out.
+    let burned_out = {
+        // The cell is always in the chunk we own: direct access keeps the
+        // borrow of `ctx.chunk` disjoint from `ctx.rng` draws below.
+        let (coord, lx, ly) = ChunkCtx::chunk_of(wx, wy);
+        debug_assert_eq!(coord, ctx.coord);
+        let idx = lx as usize + ly as usize * CHUNK_SIZE;
+        let p = &mut ctx.chunk.cells[idx];
+        if p.lifetime == 0 {
+            false
+        } else {
+            p.lifetime -= 1;
+            p.lifetime == 0
+        }
+    };
+    if burned_out {
+        explode_gunpowder(ctx, wx, wy);
+        return;
+    }
+
+    // 2. Direct ignition: fire or lava in any cardinal neighbour detonates the
+    //    powder this tick.
+    let ignited = [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)]
+        .into_iter()
+        .any(|(nx, ny)| {
+            ctx.get_at(nx, ny).is_some_and(|n| {
+                n.partical_type == ParticalType::Fire || n.partical_type == ParticalType::Lava
+            })
+        });
+    if ignited {
+        explode_gunpowder(ctx, wx, wy);
+        return;
+    }
+
+    // 3. Otherwise inert: fall and pile like sand.
+    simulate_powder(ctx, wx, wy, &ParticalType::Gunpowder);
+}
+
+/// Blast geometry (squared Euclidean distance from the detonation centre):
+///
+/// * `d² <= 4` (radius 2) — fireball core: every cell becomes Fire.
+/// * `d² <= 16` (radius 4) — cavity: destructible material is blown out to Air.
+/// * beyond (radius 6) — push ring: loose material (sand/water/oil) is shoved
+///   outward through air. Gunpowder anywhere inside radius 6 is fused instead,
+///   so it detonates in sequence (the chain reaction).
+const BLAST_RADIUS: i32 = 6;
+const BLAST_FIREBALL_D2: i32 = 4;
+const BLAST_CAVITY_D2: i32 = 16;
+/// How far the push ring shoves a loose particle (cells, through air only).
+const BLAST_PUSH_STEPS: i32 = 3;
+
+/// Material the cavity ring blows out. Gunpowder is fused instead (it chains);
+/// Air and Fire are untouched.
+fn blast_destructible(t: &ParticalType) -> bool {
+    matches!(
+        t,
+        ParticalType::Sand
+            | ParticalType::Rock
+            | ParticalType::Wood
+            | ParticalType::Water
+            | ParticalType::Oil
+            | ParticalType::Lava
+    )
+}
+
+/// Loose material the push ring shoves outward (powders and liquids that can
+/// move; wood/rock are inert scenery and stay).
+fn blast_pushable(t: &ParticalType) -> bool {
+    matches!(
+        t,
+        ParticalType::Sand | ParticalType::Water | ParticalType::Oil
+    )
+}
+
+/// Shove a loose particle up to [`BLAST_PUSH_STEPS`] cells outward along
+/// (dx, dy) (sign steps, so diagonals push diagonally), stopping at the first
+/// non-air cell. The particle carries a small outward velocity so the debris
+/// keeps moving after it lands. All writes go through `write_at`, so the push
+/// works across chunk boundaries and only ever lands on air (no duplication).
+fn push_outward(ctx: &mut ChunkCtx, x: i32, y: i32, dx: i32, dy: i32, p: &Partical) {
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let mut steps = 0;
+    for _ in 0..BLAST_PUSH_STEPS {
+        let nx = x + sx * (steps + 1);
+        let ny = y + sy * (steps + 1);
+        if ctx.is_available(nx, ny) {
+            steps += 1;
+        } else {
+            break;
+        }
+    }
+    if steps == 0 {
+        return;
+    }
+    let mut carried = p.clone();
+    carried.is_updated = true; // don't re-simulate on the birth tick
+    carried.velocity.vx += sx as f32 * 3.0;
+    carried.velocity.vy += sy as f32 * 3.0;
+    let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+    ctx.write_at(x, y, air);
+    ctx.write_at(x + sx * steps, y + sy * steps, carried);
+}
+
+/// Detonate the gunpowder at (wx, wy): fireball core, cavity ring, push ring,
+/// and chain-fuse any gunpowder caught in the blast.
+///
+/// Every write goes through [`ChunkCtx::write_at`] so the blast replaces
+/// occupied cells across chunk boundaries, not just fills air. All randomness
+/// draws from the chunk's seeded stream — the blast is fully deterministic.
+fn explode_gunpowder(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    let r = BLAST_RADIUS;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let d2 = dx * dx + dy * dy;
+            if d2 > r * r {
+                continue;
+            }
+            let (x, y) = (wx + dx, wy + dy);
+            if dx == 0 && dy == 0 {
+                // Detonation centre: the powder becomes fire.
+                let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                ctx.write_at(x, y, fire);
+                continue;
+            }
+            // Cells outside the loaded world (e.g. below the floor) are skipped.
+            let Some(p) = ctx.get_at(x, y).cloned() else {
+                continue;
+            };
+            if p.partical_type == ParticalType::Gunpowder {
+                // Chain: fuse any powder caught in the blast (unless already
+                // burning) so it detonates in sequence.
+                if p.lifetime == 0 {
+                    let mut fused = p;
+                    fused.lifetime = 1;
+                    ctx.write_at(x, y, fused);
+                }
+                continue;
+            }
+            if d2 <= BLAST_FIREBALL_D2 {
+                // Fireball core.
+                let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                ctx.write_at(x, y, fire);
+            } else if d2 <= BLAST_CAVITY_D2 {
+                // Cavity: destructible material is blown out.
+                if blast_destructible(&p.partical_type) {
+                    let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+                    ctx.write_at(x, y, air);
+                }
+            } else if blast_pushable(&p.partical_type) {
+                // Push ring: shove loose material outward.
+                push_outward(ctx, x, y, dx, dy, &p);
+            }
+        }
+    }
+}
+
+/// Lava — a heavy, slow liquid.
+///
+/// Readable rules, in order:
+/// 1. **Cooling**: any cardinal water neighbour solidifies this lava cell into
+///    Rock, boils the water cell away to Air, and leaves a smoke puff (steam)
+///    rising from the interface.
+/// 2. **Ignition**: wood catches at 5 %/tick, oil at 25 %/tick (the long,
+///    steady oil fire). Gunpowder detonates on its own — its simulator sees
+///    the lava neighbour.
+/// 3. **Flow**: heavy and slow — fall one cell into air; when blocked, ooze
+///    one cell sideways half the time. Lava never moves into water: contact
+///    there cools it to rock (rule 1).
+fn simulate_lava(ctx: &mut ChunkCtx, wx: i32, wy: i32) {
+    // 1. Cool on contact with water -> rock + smoke/steam.
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        let is_water = ctx
+            .get_at(nx, ny)
+            .map(|n| n.partical_type == ParticalType::Water)
+            .unwrap_or(false);
+        if is_water {
+            // The lava cools to rock.
+            let rock = Partical::new_with_rng(ParticalType::Rock, &mut ctx.rng);
+            ctx.write_at(wx, wy, rock);
+            // The water boils away.
+            let air = Partical::new_with_rng(ParticalType::Air, &mut ctx.rng);
+            ctx.write_at(nx, ny, air);
+            // Steam/smoke rises from the interface (above the cooled cell).
+            let above_is_air = ctx
+                .get_at(wx, wy + 1)
+                .map(|a| a.partical_type == ParticalType::Air)
+                .unwrap_or(false);
+            if above_is_air {
+                let mut smoke = Partical::new_with_rng(ParticalType::Smoke, &mut ctx.rng);
+                smoke.is_updated = true;
+                ctx.write_at(wx, wy + 1, smoke);
+            }
+            return;
+        }
+    }
+
+    // 2. Ignite what it touches.
+    for (nx, ny) in [(wx, wy + 1), (wx, wy - 1), (wx - 1, wy), (wx + 1, wy)] {
+        let kind = ctx.get_at(nx, ny).map(|n| n.partical_type.clone());
+        match kind {
+            Some(ParticalType::Wood) => {
+                if ctx.rng.random_bool(LAVA_IGNITES_WOOD) {
+                    let fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                    ctx.write_at(nx, ny, fire);
+                }
+            }
+            Some(ParticalType::Oil) => {
+                if ctx.rng.random_bool(LAVA_IGNITES_OIL) {
+                    let mut fire = Partical::new_with_rng(ParticalType::Fire, &mut ctx.rng);
+                    fire.lifetime = ctx.rng.random_range(OIL_FIRE_LIFETIME);
+                    ctx.write_at(nx, ny, fire);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Flow: heavy and slow.
+    if ctx.is_available(wx, wy - 1) {
+        ctx.swap_checked(wx, wy, wx, wy - 1);
+        return;
+    }
+    if ctx.rng.random_bool(LAVA_OOZE_CHANCE) {
+        let side = if ctx.rng.random_bool(0.5) {
+            wx - 1
+        } else {
+            wx + 1
+        };
+        if ctx.is_available(side, wy) {
+            ctx.swap_checked(wx, wy, side, wy);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // simulate_chunk — run one chunk's cells, return cross-chunk outgoing moves
 // ---------------------------------------------------------------------------
 
@@ -553,13 +938,13 @@ fn simulate_chunk(
     others: &HashMap<(i32, i32), Chunk>,
     world_seed: u64,
     tick: u64,
-) -> Vec<((i32, i32), u16, u16, Partical)> {
-    // Dirty-chunk skip: a chunk with no Sand/Water/Fire/Smoke has nothing for
-    // the simulators to act on (Air/Rock/Wood are inert), so we can return
-    // without scanning its 1024 cells. This is what keeps empty world space
-    // nearly free to simulate.
+) -> (ChunkWrites, ChunkWrites) {
+    // Dirty-chunk skip: a chunk with no active particles (Sand/Water/Fire/
+    // Smoke/Oil/Gunpowder/Lava) has nothing for the simulators to act on
+    // (Air/Rock/Wood are inert), so we can return without scanning its 1024
+    // cells. This is what keeps empty world space nearly free to simulate.
     if !chunk.has_active() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let mut ctx = ChunkCtx {
@@ -567,6 +952,7 @@ fn simulate_chunk(
         coord,
         others,
         outgoing: Vec::new(),
+        overwrites: Vec::new(),
         outgoing_view: HashMap::new(),
         rng: ChaCha8Rng::seed_from_u64(chunk_stream_seed(world_seed, coord, tick)),
     };
@@ -604,6 +990,9 @@ fn simulate_chunk(
                 ParticalType::Water => simulate_water(&mut ctx, wx, wy),
                 ParticalType::Fire => simulate_fire(&mut ctx, wx, wy),
                 ParticalType::Smoke => simulate_smoke(&mut ctx, wx, wy),
+                ParticalType::Oil => simulate_oil(&mut ctx, wx, wy),
+                ParticalType::Gunpowder => simulate_gunpowder(&mut ctx, wx, wy),
+                ParticalType::Lava => simulate_lava(&mut ctx, wx, wy),
             }
 
             // Pick up bits set above the current position during the simulation.
@@ -613,7 +1002,7 @@ fn simulate_chunk(
         }
     }
 
-    ctx.outgoing
+    (ctx.outgoing, ctx.overwrites)
 }
 
 // ---------------------------------------------------------------------------
@@ -702,16 +1091,19 @@ pub fn update(world: &mut World) {
         // Parallel: each pass chunk simulates independently, reads idle chunks.
         // Inert chunks are skipped inside simulate_chunk; chunks that really
         // simulate set their `touched` flag so the reset below visits them.
-        let results: Vec<((i32, i32), Vec<((i32, i32), u16, u16, Partical)>)> = pass_vec
+        // Each result carries two queues: `outgoing` (particle moves, applied
+        // air-only below) and `overwrites` (Phase 2 interaction writes —
+        // explosions, conversions — applied unconditionally first).
+        let results: Vec<((i32, i32), ChunkWrites, ChunkWrites)> = pass_vec
             .par_iter_mut()
             .map(|(coord, chunk)| {
-                let outgoing = if chunk.has_active() {
+                let (outgoing, overwrites) = if chunk.has_active() {
                     chunk.touched = true;
                     simulate_chunk(chunk, *coord, &others, world_seed, tick)
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
-                (*coord, outgoing)
+                (*coord, outgoing, overwrites)
             })
             .collect();
 
@@ -720,8 +1112,36 @@ pub fn update(world: &mut World) {
             others.insert(coord, chunk);
         }
 
+        // Apply cross-chunk overwrites first (explosions/conversions replace
+        // whatever occupies the target cell), in the same deterministic order
+        // as the outgoing moves below. An incoming particle that was already
+        // simulated carries is_updated = true; its new cell must be reset at
+        // end of tick, so mark the target chunk even if it did not simulate.
+        for (target, lx, ly, p) in results
+            .iter()
+            .flat_map(|(_, _, overwrites)| overwrites.iter().cloned())
+        {
+            if let Some(chunk) = others.get_mut(&target) {
+                if p.is_updated {
+                    chunk.touched = true;
+                }
+                let idx = cell_index(lx as usize, ly as usize);
+                let was_active = chunk.cells[idx].partical_type.is_active();
+                let now_active = p.partical_type.is_active();
+                chunk.cells[idx] = p;
+                if now_active != was_active {
+                    let (word, bit) = (idx / 64, idx % 64);
+                    if now_active {
+                        chunk.active[word] |= 1u64 << bit;
+                    } else {
+                        chunk.active[word] &= !(1u64 << bit);
+                    }
+                }
+            }
+        }
+
         // Apply cross-chunk moves. Only write to Air cells to avoid particle duplication.
-        for (target, lx, ly, p) in results.into_iter().flat_map(|(_, outgoing)| outgoing) {
+        for (target, lx, ly, p) in results.into_iter().flat_map(|(_, outgoing, _)| outgoing) {
             if let Some(chunk) = others.get_mut(&target) {
                 let is_air = chunk
                     .get_at(lx, ly)
@@ -851,6 +1271,7 @@ fn velocity_is_clamped_by_apply_force() {
         coord: (0, 0),
         others: &others,
         outgoing: Vec::new(),
+        overwrites: Vec::new(),
         outgoing_view: HashMap::new(),
         rng: ChaCha8Rng::seed_from_u64(0xBEEF),
     };
@@ -934,13 +1355,21 @@ fn active_bitmap_stays_in_sync_with_grid() {
             for _ in 0..20 {
                 let lx = rng.range(0, 31) as i32;
                 let ly = rng.range(8, 31) as i32;
-                let t = if rng.bool() {
-                    ParticalType::Fire
-                } else {
-                    ParticalType::Smoke
+                // Mix in the Phase 2 combustion family too: oil soaks/flows,
+                // gunpowder detonates (exercising the overwrite channel), and
+                // lava flows/cools — every write site must keep the bitmap in
+                // sync.
+                let t = match rng.range(0, 5) {
+                    0 => ParticalType::Fire,
+                    1 => ParticalType::Smoke,
+                    2 => ParticalType::Oil,
+                    3 => ParticalType::Gunpowder,
+                    _ => ParticalType::Lava,
                 };
-                let mut p = Partical::new(t);
-                p.lifetime = 50;
+                let mut p = Partical::new(t.clone());
+                if t == ParticalType::Fire || t == ParticalType::Smoke {
+                    p.lifetime = 50;
+                }
                 world.set_at(bx + lx, by + ly, p);
             }
         }
@@ -1175,6 +1604,566 @@ fn water_extinguishes_fire_with_blocked_above() {
 }
 
 // ---------------------------------------------------------------------------
+// Phase 2 — the heat & combustibles family: Oil, Gunpowder, Lava
+// ---------------------------------------------------------------------------
+
+/// Count cells of type `t` across every loaded chunk.
+#[cfg(test)]
+fn count_type(world: &World, t: ParticalType) -> usize {
+    world
+        .chunks
+        .values()
+        .flat_map(|c| c.cells.iter())
+        .filter(|p| p.partical_type == t)
+        .count()
+}
+
+/// A fresh seeded world whose chunks are in-memory only (never disk).
+#[cfg(test)]
+fn test_world(seed: u64, coords: &[(i32, i32)]) -> World {
+    let mut world = World::with_seed(seed);
+    for c in coords {
+        world.chunks.insert(*c, crate::chunk::Chunk::new_empty());
+    }
+    world
+}
+
+/// True if `world` holds at least one Fire cell with `lifetime >= min_life`.
+#[cfg(test)]
+fn has_fire_at_least(world: &World, min_life: u32) -> bool {
+    world
+        .chunks
+        .values()
+        .flat_map(|c| c.cells.iter())
+        .any(|p| p.partical_type == ParticalType::Fire && p.lifetime >= min_life)
+}
+
+// --- Oil ---------------------------------------------------------------------
+
+/// Oil is lighter than water: poured over a water pool it floats — the oil
+/// column sits entirely above the water column, and neither fluid leaks away.
+#[test]
+fn oil_floats_on_water() {
+    let mut world = test_world(11, &[(0, 0)]);
+
+    // Contained column: rock floor + walls, water below, oil above.
+    for x in 18..27 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for y in 11..23 {
+        world.set_at(18, y, Partical::new(ParticalType::Rock));
+        world.set_at(26, y, Partical::new(ParticalType::Rock));
+    }
+    for x in 19..26 {
+        for y in 11..17 {
+            world.set_at(x, y, Partical::new(ParticalType::Water));
+        }
+        for y in 17..20 {
+            world.set_at(x, y, Partical::new(ParticalType::Oil));
+        }
+    }
+    assert_eq!(count_type(&world, ParticalType::Oil), 21);
+    assert_eq!(count_type(&world, ParticalType::Water), 42);
+
+    for _ in 0..30 {
+        update(&mut world);
+    }
+
+    // Neither fluid changed count...
+    assert_eq!(count_type(&world, ParticalType::Oil), 21);
+    assert_eq!(count_type(&world, ParticalType::Water), 42);
+    // ...and in every column the oil sits entirely above the water.
+    for x in 19..26 {
+        let mut max_water = -1;
+        let mut min_oil = i32::MAX;
+        for y in 11..23 {
+            match world.get_at(x, y).map(|p| p.partical_type.clone()) {
+                Some(ParticalType::Water) => max_water = max_water.max(y),
+                Some(ParticalType::Oil) => min_oil = min_oil.min(y),
+                _ => {}
+            }
+        }
+        assert!(
+            min_oil > max_water,
+            "column {}: oil must float above the water (oil min {} <= water max {})",
+            x,
+            min_oil,
+            max_water
+        );
+    }
+}
+
+/// Submerged oil (painted under water) bubbles up until it floats: buoyancy
+/// works in both directions, and the fluids are conserved.
+#[test]
+fn oil_bubbles_up_through_water() {
+    let mut world = test_world(12, &[(0, 0)]);
+
+    // Same container as the float test, but the oil starts submerged.
+    for x in 18..27 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for y in 11..23 {
+        world.set_at(18, y, Partical::new(ParticalType::Rock));
+        world.set_at(26, y, Partical::new(ParticalType::Rock));
+    }
+    for x in 19..26 {
+        for y in 11..13 {
+            world.set_at(x, y, Partical::new(ParticalType::Oil));
+        }
+        for y in 13..19 {
+            world.set_at(x, y, Partical::new(ParticalType::Water));
+        }
+    }
+
+    for _ in 0..80 {
+        update(&mut world);
+    }
+
+    assert_eq!(count_type(&world, ParticalType::Oil), 14);
+    assert_eq!(count_type(&world, ParticalType::Water), 42);
+    for x in 19..26 {
+        let mut max_water = -1;
+        let mut min_oil = i32::MAX;
+        for y in 11..23 {
+            match world.get_at(x, y).map(|p| p.partical_type.clone()) {
+                Some(ParticalType::Water) => max_water = max_water.max(y),
+                Some(ParticalType::Oil) => min_oil = min_oil.min(y),
+                _ => {}
+            }
+        }
+        assert!(
+            min_oil > max_water,
+            "column {}: bubbled oil must end up above the water",
+            x
+        );
+    }
+}
+
+/// Oil soaks into porous sand: each soak turns one oil cell into Air and one
+/// sand cell into Oil — the sand count drops while the total oil count is
+/// unchanged (the oil-ness moves into the ground).
+#[test]
+fn oil_soaks_into_sand() {
+    let mut world = test_world(13, &[(0, 0)]);
+
+    // Rock floor, sand block, oil pooled on top of it.
+    for x in 17..28 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 19..26 {
+        for y in 11..14 {
+            world.set_at(x, y, Partical::new(ParticalType::Sand));
+        }
+        for y in 14..16 {
+            world.set_at(x, y, Partical::new(ParticalType::Oil));
+        }
+    }
+    assert_eq!(count_type(&world, ParticalType::Sand), 21);
+    assert_eq!(count_type(&world, ParticalType::Oil), 14);
+
+    for _ in 0..150 {
+        update(&mut world);
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Sand) < 21,
+        "oil must soak into the sand (sand cells become oil)"
+    );
+    assert_eq!(
+        count_type(&world, ParticalType::Oil),
+        14,
+        "soaking transfers oil-ness: one oil cell out, one sand cell in"
+    );
+}
+
+/// Fire ignites oil easily, and the fire oil leaves burns longer than wood
+/// fire: freshly ignited oil fire reads a lifetime in OIL_FIRE_LIFETIME
+/// (>= 300; wood fire tops out at 300), even allowing one decay tick.
+#[test]
+fn fire_ignites_oil_with_a_long_steady_fire() {
+    let mut world = test_world(14, &[(0, 0)]);
+
+    for x in 17..28 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 20..25 {
+        for y in 11..13 {
+            world.set_at(x, y, Partical::new(ParticalType::Oil));
+        }
+    }
+    world.set_at(19, 11, Partical::new(ParticalType::Fire));
+
+    let mut seen_long_fire = false;
+    for _ in 0..80 {
+        update(&mut world);
+        if has_fire_at_least(&world, 299) {
+            seen_long_fire = true;
+            break;
+        }
+    }
+    assert!(
+        seen_long_fire,
+        "oil ignited by fire must burn with a long (>= 300) fire lifetime"
+    );
+
+    // Const contract: the oil fire band starts at or above the wood fire cap
+    // (map.rs gives wood fire 100..=300) and stays inside 300..=600.
+    assert!(*OIL_FIRE_LIFETIME.start() >= 300);
+    assert!(*OIL_FIRE_LIFETIME.end() <= 600);
+}
+
+/// Oil carries fire: a flame lit at one end of an oil train marches along it
+/// to the far end (oil ignites at 25 %/tick and each burning oil cell keeps
+/// the fire alive for 300+ ticks).
+#[test]
+fn oil_carries_fire_along_a_train() {
+    // The train outlives chunk (0,0): load the neighbour too, or the far end
+    // of the scene would never exist.
+    let mut world = test_world(15, &[(0, 0), (1, 0)]);
+
+    for x in 15..45 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 20..41 {
+        world.set_at(x, 11, Partical::new(ParticalType::Oil));
+    }
+    world.set_at(19, 11, Partical::new(ParticalType::Fire));
+
+    for _ in 0..250 {
+        update(&mut world);
+    }
+
+    assert_ne!(
+        world.get_at(40, 11).map(|p| p.partical_type.clone()),
+        Some(ParticalType::Oil),
+        "fire must carry along the oil train to the far end"
+    );
+    assert!(
+        count_type(&world, ParticalType::Oil) < 21,
+        "the train must have burned"
+    );
+}
+
+// --- Gunpowder -----------------------------------------------------------------
+
+/// Gunpowder behaves like sand (falls and piles) and is inert until fire or
+/// lava touches it: an unlit charge never explodes.
+#[test]
+fn gunpowder_piles_like_sand_and_is_inert_until_ignited() {
+    let mut world = test_world(16, &[(0, 0), (1, 0)]);
+
+    for x in 15..35 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    for x in 20..26 {
+        for y in 20..24 {
+            world.set_at(x, y, Partical::new(ParticalType::Gunpowder));
+        }
+    }
+
+    for _ in 0..40 {
+        update(&mut world);
+    }
+
+    // No ignition source: nothing exploded, nothing burned.
+    assert_eq!(count_type(&world, ParticalType::Gunpowder), 24);
+    assert_eq!(count_type(&world, ParticalType::Fire), 0);
+    // The powder fell: none still hangs at the drop height.
+    for x in 15..35 {
+        for y in 18..24 {
+            assert_ne!(
+                world.get_at(x, y).map(|p| p.partical_type.clone()),
+                Some(ParticalType::Gunpowder),
+                "unlit powder must fall (({}, {}) still holds powder)",
+                x,
+                y
+            );
+        }
+    }
+}
+
+/// A powder charge detonates when fire touches it, with readable blast rings:
+/// fireball core (d² <= 4 -> Fire), cavity (d² <= 16 -> destructibles blown
+/// out), push ring (loose material shoved outward), and a hard radius limit
+/// (d² > 36 untouched). The charge is walled in so it cannot slide before the
+/// blast; the scene has no other powder, so exactly one detonation occurs.
+#[test]
+fn gunpowder_detonates_on_fire_with_fireball_cavity_and_push() {
+    let mut world = test_world(17, &[(0, 0)]);
+
+    // Pedestal keeping the charge put (powder slides like sand unless its
+    // down-diagonals are occupied).
+    for x in 19..22 {
+        world.set_at(x, 12, Partical::new(ParticalType::Rock));
+    }
+    world.set_at(20, 13, Partical::new(ParticalType::Gunpowder)); // charge
+    world.set_at(19, 13, Partical::new(ParticalType::Fire)); // ignition
+
+    // Ring probes at distance 1..6 along +x (and one beyond the radius).
+    world.set_at(23, 13, Partical::new(ParticalType::Rock)); // d²=9  cavity
+                                                             // Push probe: sand walled by rock below and on both down-diagonals so it
+                                                             // cannot slide, with air beyond it to be shoved into.
+    world.set_at(24, 12, Partical::new(ParticalType::Rock));
+    world.set_at(26, 12, Partical::new(ParticalType::Rock));
+    world.set_at(25, 12, Partical::new(ParticalType::Rock));
+    world.set_at(25, 13, Partical::new(ParticalType::Sand)); // d²=25 push
+    world.set_at(14, 13, Partical::new(ParticalType::Rock)); // d²=36 edge: stays
+    world.set_at(13, 13, Partical::new(ParticalType::Rock)); // d²=49: untouched
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(20, 13).unwrap().partical_type,
+        ParticalType::Fire,
+        "the charge itself becomes fire"
+    );
+    assert_eq!(
+        world.get_at(21, 13).unwrap().partical_type,
+        ParticalType::Fire,
+        "fireball core (d²=1)"
+    );
+    assert_eq!(
+        world.get_at(22, 13).unwrap().partical_type,
+        ParticalType::Fire,
+        "fireball core (d²=4)"
+    );
+    assert_eq!(
+        world.get_at(23, 13).unwrap().partical_type,
+        ParticalType::Air,
+        "cavity ring (d²=9) blows rock out"
+    );
+    assert_eq!(
+        world.get_at(25, 13).unwrap().partical_type,
+        ParticalType::Air,
+        "push ring empties the shove origin"
+    );
+    assert_eq!(
+        world.get_at(28, 13).unwrap().partical_type,
+        ParticalType::Sand,
+        "push ring shoves loose material up to 3 cells outward"
+    );
+    assert_eq!(
+        world.get_at(14, 13).unwrap().partical_type,
+        ParticalType::Rock,
+        "rock at the radius edge is not pushable — it stays"
+    );
+    assert_eq!(
+        world.get_at(13, 13).unwrap().partical_type,
+        ParticalType::Rock,
+        "beyond the radius: untouched"
+    );
+}
+
+/// Lava touches powder -> detonation (the same blast rules as fire).
+#[test]
+fn gunpowder_detonates_on_lava() {
+    let mut world = test_world(18, &[(0, 0)]);
+
+    // Lava walled in on its pedestal beside the charge, so it cannot ooze away
+    // before the powder's ignition check runs.
+    world.set_at(19, 12, Partical::new(ParticalType::Rock));
+    world.set_at(18, 13, Partical::new(ParticalType::Rock)); // wall
+    world.set_at(19, 13, Partical::new(ParticalType::Lava));
+    world.set_at(20, 12, Partical::new(ParticalType::Rock));
+    world.set_at(21, 12, Partical::new(ParticalType::Rock));
+    world.set_at(20, 13, Partical::new(ParticalType::Gunpowder));
+    world.set_at(23, 13, Partical::new(ParticalType::Rock)); // cavity probe
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(20, 13).unwrap().partical_type,
+        ParticalType::Fire,
+        "lava must detonate the powder charge"
+    );
+    assert_eq!(
+        world.get_at(23, 13).unwrap().partical_type,
+        ParticalType::Air,
+        "the lava-triggered blast clears its cavity"
+    );
+}
+
+/// A powder train chain-detonates: each blast fuses the powder within radius,
+/// and fused powder burns its fuse and explodes in sequence.
+#[test]
+fn gunpowder_chains_along_a_train() {
+    // The train straddles the chunk (0,0)/(1,0) boundary, so the chain also
+    // exercises cross-chunk fusing.
+    let mut world = test_world(19, &[(0, 0), (1, 0)]);
+
+    // Rock shelf under a 16-cell powder train; fire touches the near end.
+    for x in 17..40 {
+        world.set_at(x, 12, Partical::new(ParticalType::Rock));
+    }
+    for x in 20..36 {
+        world.set_at(x, 13, Partical::new(ParticalType::Gunpowder));
+    }
+    world.set_at(19, 13, Partical::new(ParticalType::Fire));
+    assert_eq!(count_type(&world, ParticalType::Gunpowder), 16);
+
+    for _ in 0..40 {
+        update(&mut world);
+    }
+
+    assert_eq!(
+        count_type(&world, ParticalType::Gunpowder),
+        0,
+        "the whole train must chain-detonate"
+    );
+    assert_ne!(
+        world.get_at(28, 13).unwrap().partical_type,
+        ParticalType::Gunpowder
+    );
+}
+
+/// The blast works across chunk boundaries: a charge at the edge of chunk
+/// (0, 0) blows a cavity in chunk (1, 0) (the overwrite channel).
+#[test]
+fn gunpowder_blast_crosses_chunk_boundary() {
+    let mut world = test_world(20, &[(0, 0), (1, 0)]);
+
+    // Charge at the edge of chunk (0, 0) on a walled pedestal.
+    world.set_at(29, 15, Partical::new(ParticalType::Rock));
+    world.set_at(30, 15, Partical::new(ParticalType::Rock));
+    world.set_at(31, 15, Partical::new(ParticalType::Rock));
+    world.set_at(30, 16, Partical::new(ParticalType::Gunpowder));
+    world.set_at(29, 16, Partical::new(ParticalType::Fire));
+    // Cavity probe in the far chunk: rock at distance 4 (d²=16).
+    world.set_at(34, 16, Partical::new(ParticalType::Rock));
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(30, 16).unwrap().partical_type,
+        ParticalType::Fire
+    );
+    assert_eq!(
+        world.get_at(34, 16).unwrap().partical_type,
+        ParticalType::Air,
+        "the cavity must blow out cells in the neighbouring chunk"
+    );
+}
+
+// --- Lava ----------------------------------------------------------------------
+
+/// Lava + water -> rock + smoke/steam: the lava cell cools to Rock, the water
+/// cell boils away to Air, and a smoke puff rises from the interface.
+#[test]
+fn lava_plus_water_cools_to_rock_with_smoke() {
+    let mut world = test_world(21, &[(0, 0)]);
+
+    // Lava on a rock pedestal; water held in a notch beside it by a wall.
+    world.set_at(21, 11, Partical::new(ParticalType::Rock));
+    world.set_at(21, 12, Partical::new(ParticalType::Lava));
+    world.set_at(22, 11, Partical::new(ParticalType::Rock));
+    world.set_at(23, 12, Partical::new(ParticalType::Rock));
+    world.set_at(22, 12, Partical::new(ParticalType::Water));
+
+    update(&mut world);
+
+    assert_eq!(
+        world.get_at(21, 12).unwrap().partical_type,
+        ParticalType::Rock,
+        "lava touching water must cool to rock"
+    );
+    assert_eq!(
+        world.get_at(22, 12).unwrap().partical_type,
+        ParticalType::Air,
+        "the water must boil away"
+    );
+    assert_eq!(
+        world.get_at(21, 13).unwrap().partical_type,
+        ParticalType::Smoke,
+        "smoke/steam must rise from the interface"
+    );
+}
+
+/// Lava sets fire to wood: walled in so it cannot ooze away, lava rolls its
+/// 5 %/tick ignition dice against the adjacent wood column.
+#[test]
+fn lava_ignites_adjacent_wood() {
+    let mut world = test_world(22, &[(0, 0)]);
+
+    world.set_at(21, 12, Partical::new(ParticalType::Rock)); // lava pedestal
+    world.set_at(20, 13, Partical::new(ParticalType::Rock)); // wall (keep lava put)
+    world.set_at(21, 13, Partical::new(ParticalType::Lava));
+    for y in 11..16 {
+        world.set_at(22, y, Partical::new(ParticalType::Wood));
+    }
+
+    for _ in 0..200 {
+        update(&mut world);
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Wood) < 5,
+        "lava must ignite the wood it touches"
+    );
+}
+
+/// Lava ignites oil easily (25 %/tick) and the burning pool carries fire.
+#[test]
+fn lava_ignites_adjacent_oil() {
+    let mut world = test_world(23, &[(0, 0)]);
+
+    // Rock shelf with an oil pool; lava walled in at the pool's edge.
+    for x in 18..28 {
+        world.set_at(x, 12, Partical::new(ParticalType::Rock));
+    }
+    world.set_at(18, 13, Partical::new(ParticalType::Rock));
+    world.set_at(19, 13, Partical::new(ParticalType::Lava));
+    for x in 20..26 {
+        world.set_at(x, 13, Partical::new(ParticalType::Oil));
+    }
+
+    for _ in 0..60 {
+        update(&mut world);
+    }
+
+    assert!(
+        count_type(&world, ParticalType::Oil) < 6,
+        "lava must ignite the oil pool"
+    );
+}
+
+/// Lava is heavy and slow: it falls one cell per tick, then oozes sideways
+/// once it lands (much slower than water's flow).
+#[test]
+fn lava_falls_and_oozes_slowly() {
+    let mut world = test_world(24, &[(0, 0)]);
+
+    for x in 15..35 {
+        world.set_at(x, 10, Partical::new(ParticalType::Rock));
+    }
+    world.set_at(24, 20, Partical::new(ParticalType::Lava));
+
+    // Falls one cell per tick: 20 -> 11 takes 9 ticks.
+    for _ in 0..15 {
+        update(&mut world);
+    }
+    assert_eq!(
+        world.get_at(24, 11).unwrap().partical_type,
+        ParticalType::Lava,
+        "lava must fall under gravity"
+    );
+
+    // On the floor it oozes sideways (half the time per tick): it must leave
+    // its landing column within 40 more ticks.
+    for _ in 0..40 {
+        update(&mut world);
+    }
+    let oozed = (15..35).any(|x| {
+        x != 24
+            && world
+                .get_at(x, 11)
+                .map(|p| p.partical_type == ParticalType::Lava)
+                .unwrap_or(false)
+    });
+    assert!(oozed, "lava must ooze sideways once it lands");
+}
+
+// ---------------------------------------------------------------------------
 // Determinism: seeded replay test
 // ---------------------------------------------------------------------------
 
@@ -1224,6 +2213,13 @@ fn seeded_replay_produces_identical_world_hash() {
         world.spawn_at(50, 31, ParticalType::Fire);
         world.spawn_at(51, 31, ParticalType::Fire);
         paint_disc(&mut world, 45, 20, 4, ParticalType::Water);
+        // Phase 2 combustion family: an oil pool, a powder charge lit by a
+        // fire spark (blast + chain), and lava meeting water (cooling).
+        paint_disc(&mut world, 30, 40, 4, ParticalType::Oil);
+        paint_disc(&mut world, 60, 40, 3, ParticalType::Gunpowder);
+        world.spawn_at(63, 40, ParticalType::Fire);
+        paint_disc(&mut world, 45, 60, 3, ParticalType::Lava);
+        paint_disc(&mut world, 48, 63, 3, ParticalType::Water);
 
         for _ in 0..150 {
             update(&mut world);
@@ -1411,6 +2407,7 @@ fn baseline_simulate_chunk(
         coord,
         others,
         outgoing: Vec::new(),
+        overwrites: Vec::new(),
         outgoing_view: HashMap::new(),
         // Fixed seed: the baseline bench measures structure, not randomness;
         // a constant stream keeps its runs comparable.
@@ -1432,6 +2429,9 @@ fn baseline_simulate_chunk(
                 ParticalType::Water => simulate_water(&mut ctx, wx, wy),
                 ParticalType::Fire => simulate_fire(&mut ctx, wx, wy),
                 ParticalType::Smoke => simulate_smoke(&mut ctx, wx, wy),
+                ParticalType::Oil => simulate_oil(&mut ctx, wx, wy),
+                ParticalType::Gunpowder => simulate_gunpowder(&mut ctx, wx, wy),
+                ParticalType::Lava => simulate_lava(&mut ctx, wx, wy),
             }
         }
     }

@@ -361,7 +361,8 @@ impl World {
 
 /// Stable numeric id for a [`ParticalType`], used by
 /// [`World::hash_deterministic`]. Order is part of the hash contract — do not
-/// renumber without re-running the replay test.
+/// renumber without re-running the replay test. New variants append at the
+/// end (Phase 2 combustion family: 7–9).
 fn partical_type_id(t: &ParticalType) -> u8 {
     match t {
         ParticalType::Air => 0,
@@ -371,6 +372,9 @@ fn partical_type_id(t: &ParticalType) -> u8 {
         ParticalType::Wood => 4,
         ParticalType::Fire => 5,
         ParticalType::Smoke => 6,
+        ParticalType::Oil => 7,
+        ParticalType::Gunpowder => 8,
+        ParticalType::Lava => 9,
     }
 }
 

@@ -63,13 +63,16 @@ use powder::{sim, terrain, world::World};
 const HOTKEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
 
 /// Sandbox palette, mirroring the game shell's `SANDBOX_PALETTE`.
-const SANDBOX_PALETTE: [ParticalType; 7] = [
+const SANDBOX_PALETTE: [ParticalType; 10] = [
     ParticalType::Sand,
     ParticalType::Rock,
     ParticalType::Water,
     ParticalType::Wood,
     ParticalType::Fire,
     ParticalType::Smoke,
+    ParticalType::Oil,
+    ParticalType::Gunpowder,
+    ParticalType::Lava,
     ParticalType::Air,
 ];
 
@@ -93,6 +96,10 @@ fn swatch_for(t: &ParticalType) -> [u8; 3] {
         ParticalType::Wood => [54, 38, 27],
         ParticalType::Fire => [226, 88, 34],
         ParticalType::Smoke => [115, 130, 118],
+        // Phase 2 combustion family — mirrors the game shell's swatch_for.
+        ParticalType::Oil => [92, 70, 38],
+        ParticalType::Gunpowder => [62, 60, 66],
+        ParticalType::Lava => [196, 66, 22],
     }
 }
 
@@ -728,6 +735,9 @@ fn parse_element(s: &str) -> Option<ParticalType> {
         "wood" => Some(ParticalType::Wood),
         "fire" => Some(ParticalType::Fire),
         "smoke" => Some(ParticalType::Smoke),
+        "oil" => Some(ParticalType::Oil),
+        "gunpowder" => Some(ParticalType::Gunpowder),
+        "lava" => Some(ParticalType::Lava),
         _ => None,
     }
 }
@@ -751,7 +761,7 @@ options:
   --levels-dir DIR   campaign level directory (default levels)
   --seed N           sandbox world seed (default 12345)
   --paint X,Y,W,H,E  spawn a rectangle of ELEMENT before stepping (repeatable)
-                     ELEMENT: air|sand|rock|water|wood|fire|smoke
+                     ELEMENT: air|sand|rock|water|wood|fire|smoke|oil|gunpowder|lava
 
 exit codes: 0 ok, 1 runtime error, 2 usage error"
 }

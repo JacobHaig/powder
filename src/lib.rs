@@ -2,8 +2,9 @@
 //!
 //! `powder` is an engine for massive-cell particle simulations: an unbounded,
 //! chunked world of falling-sand-style particles (sand, water, rock, wood, fire,
-//! smoke) simulated in parallel across CPU cores. It is designed to be embedded
-//! as a library — the simulation core has no rendering or windowing dependency,
+//! smoke, oil, gunpowder, lava) simulated in parallel across CPU cores. It is
+//! designed to be embedded as a library — the simulation core has no rendering
+//! or windowing dependency,
 //! so a front-end (SDL, web, headless benchmark, …) can drive it independently.
 //!
 //! ## Module map

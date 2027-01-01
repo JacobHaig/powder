@@ -20,6 +20,15 @@ pub enum ParticalType {
     Wood,
     Fire,
     Smoke,
+    /// Phase 2 combustion family: a light, viscous liquid that floats on
+    /// water, soaks into sand, and burns with a long, steady fire.
+    Oil,
+    /// Phase 2 combustion family: a granular solid (powder physics) that is
+    /// inert until fire or lava touches it, then explodes.
+    Gunpowder,
+    /// Phase 2 combustion family: a heavy, slow liquid that ignites what it
+    /// touches and cools to rock when it meets water.
+    Lava,
 }
 
 impl ParticalType {
@@ -32,7 +41,13 @@ impl ParticalType {
     pub fn is_active(&self) -> bool {
         matches!(
             self,
-            ParticalType::Sand | ParticalType::Water | ParticalType::Fire | ParticalType::Smoke
+            ParticalType::Sand
+                | ParticalType::Water
+                | ParticalType::Fire
+                | ParticalType::Smoke
+                | ParticalType::Oil
+                | ParticalType::Gunpowder
+                | ParticalType::Lava
         )
     }
 
@@ -47,6 +62,9 @@ impl ParticalType {
             ParticalType::Wood => "Wood",
             ParticalType::Fire => "Fire",
             ParticalType::Smoke => "Smoke",
+            ParticalType::Oil => "Oil",
+            ParticalType::Gunpowder => "Gunpowder",
+            ParticalType::Lava => "Lava",
         }
     }
 }
@@ -138,6 +156,27 @@ fn color_lookup_with_rng(p_type: &ParticalType, rng: &mut impl Rng) -> [u8; 3] {
             (115u8).saturating_add_signed(rng.random_range(-10i8..10)),
             (130u8).saturating_add_signed(rng.random_range(-10i8..10)),
             (118u8).saturating_add_signed(rng.random_range(-10i8..10)),
+        ],
+        // Phase 2 combustion family. Colours sit in the same muted, saturated
+        // register as the terrain palette: oil is a dark amber (clearly not
+        // water-blue or wood-brown), gunpowder a cold charcoal (distinct from
+        // rock grey and smoke), lava a deep molten orange-red (darker and
+        // redder than the fire flicker so a lava pool reads as rock-melt, not
+        // open flame).
+        ParticalType::Oil => [
+            (92u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (70u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (38u8).saturating_add_signed(rng.random_range(-8i8..8)),
+        ],
+        ParticalType::Gunpowder => [
+            (62u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (60u8).saturating_add_signed(rng.random_range(-8i8..8)),
+            (66u8).saturating_add_signed(rng.random_range(-8i8..8)),
+        ],
+        ParticalType::Lava => [
+            (196u8).saturating_add_signed(rng.random_range(-14i8..14)),
+            (66u8).saturating_add_signed(rng.random_range(-10i8..10)),
+            (22u8).saturating_add_signed(rng.random_range(-6i8..6)),
         ],
     }
 }
