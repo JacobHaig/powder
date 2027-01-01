@@ -76,6 +76,7 @@ impl Chunk {
                     // runs and break seeded replays (see map::air_color).
                     color: air_color(idx),
                     lifetime: 0,
+                    level_owned: false,
                 })
                 .collect(),
             incoming: Vec::new(),

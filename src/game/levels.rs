@@ -204,7 +204,12 @@ pub fn apply_level(world: &mut World, level: &Level) -> Result<(), LevelError> {
         }
         let x = (i % w) as i32;
         let y = (i / w) as i32;
-        world.set_at(x, y, Partical::new_with_rng(t.clone(), &mut rng));
+        let mut p = Partical::new_with_rng(t.clone(), &mut rng);
+        // The level's own placed material: flagged so the campaign erase rule
+        // (erase undoes the player's placement, never the level) refuses to
+        // delete it — the L2/L3/L6 right-click sidesteps key on this flag.
+        p.level_owned = true;
+        world.set_at(x, y, p);
     }
 
     Ok(())

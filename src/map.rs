@@ -99,6 +99,20 @@ pub struct Partical {
     pub is_updated: bool,
     pub color: [u8; 3],
     pub lifetime: u32,
+    /// Whether this particle is part of the level's OWN placed material —
+    /// the terrain `apply_level` spawns from the level data (see
+    /// [`crate::game::levels::apply_level`]).
+    ///
+    /// Campaign right-click erase refuses level-owned cells (the erase rule:
+    /// "erase undoes the player's own placement, never the level") — that is
+    /// what closes the sidesteps where right-clicking the level's fires
+    /// (L2) or its EraseAll targets (L3/L6) would win a level without
+    /// solving it. Player-painted, runtime-spawned (`World::spawn_at`) and
+    /// simulation-created particles are NOT level-owned and stay erasable,
+    /// so undoing one's own placement is preserved. The flag rides along
+    /// with particle movement (swaps move the whole particle), so moved
+    /// level material stays level-owned.
+    pub level_owned: bool,
 }
 
 impl Partical {
@@ -130,6 +144,9 @@ impl Partical {
             partical_type: p_type,
             velocity: Velocity::default(),
             lifetime,
+            // Constructors never produce level-owned material: only
+            // `apply_level`'s terrain spawn flags a particle as level-owned.
+            level_owned: false,
         }
     }
 }

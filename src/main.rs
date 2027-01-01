@@ -14,8 +14,10 @@
 //! chapter/name), campaign levels open paused with the one-cell brush
 //! selected (place material first; Space starts the clock), painting
 //! decrements per-element quotas (blocked at 0), right-click erase refunds
-//! quota in campaign (free in sandbox), goals are evaluated every 10 ticks
-//! via the engine's [`powder::game::goals`], wins and losses freeze the sim
+//! quota and undoes the player's own placement only — the level's own
+//! material is immune (`game::paint::erase_player_circle`) — sandbox erase is
+//! free, goals are evaluated every 10 ticks via the engine's
+//! [`powder::game::goals`], wins and losses freeze the sim
 //! behind an overlay, and stars/best-ticks/unlocks persist to
 //! `%APPDATA%/powder/save.json` (corrupt or missing ⇒ fresh start).
 //!
@@ -890,9 +892,10 @@ pub fn main() {
                                 // drivers run the exact code the mouse drives.
                                 camp.paint(&mut world, palette, selected, wx, wy, radius);
                             } else if input.mouse_right {
-                                // Erase refunds the painted quota (the campaign
-                                // mouse path lives in the library —
-                                // campaign::Campaign::erase).
+                                // Campaign erase: undoes the player's own
+                                // placement (refunding its quota) and refuses
+                                // the level's own material — the mouse path
+                                // lives in the library (campaign::Campaign::erase).
                                 camp.erase(&mut world, palette, wx, wy, radius);
                             }
                         }

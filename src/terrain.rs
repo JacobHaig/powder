@@ -384,6 +384,9 @@ fn jittered_particle(
             base[2].saturating_add_signed(rng.random_range(-amt..=amt)),
         ],
         lifetime: 0,
+        // Procedural sandbox terrain is not level material — the campaign
+        // erase rule keys on `level_owned`, which only `apply_level` sets.
+        level_owned: false,
     }
 }
 
@@ -882,6 +885,7 @@ pub fn generate_chunk(chunk: &mut Chunk, cx: i32, cy: i32, seed: u64) {
                     is_updated: false,
                     color: air_colour_at(wx, wy, h, seed),
                     lifetime: 0,
+                    level_owned: false,
                 },
                 ParticalType::Rock => jittered_particle(
                     ParticalType::Rock,

@@ -6,9 +6,14 @@
 //! painting is quota-capped by the caller through `budget` (the shell passes
 //! the palette entry's remaining quota; sandbox passes `None` for unlimited).
 //! [`erase_circle`] clears a disc back to Air and reports the erased element
-//! types in deterministic scan order, so campaign can refund quota per type.
-//! Both spawn through [`World::spawn_at`] — the world-level deterministic
-//! spawn stream — so any paint sequence is replay-deterministic (§4.3).
+//! types in deterministic scan order, so campaign can refund quota per type —
+//! the sandbox's free-form erase. [`erase_player_circle`] is the campaign
+//! variant: it refuses [`Partical::level_owned`] cells (the level's own
+//! placed material), so right-clicking the level's fires or its EraseAll
+//! targets can never delete them and win a level without solving it, while
+//! every cell the player painted stays undoable. Both spawn through
+//! [`World::spawn_at`] — the world-level deterministic spawn stream — so any
+//! paint sequence is replay-deterministic (§4.3).
 //!
 //! [`BRUSH_SIZES`] is the brush vocabulary the mouse wheel cycles; campaign
 //! levels open with the one-cell brush (index 0) selected.
@@ -63,6 +68,10 @@ pub fn paint_circle(
 ///
 /// Returns the erased element types in deterministic scan order — campaign
 /// levels refund quota per type (capped at initial); sandbox erases free.
+///
+/// This is the sandbox's free-form erase: it clears ANY non-Air cell. The
+/// campaign mouse path uses [`erase_player_circle`] instead, which refuses
+/// level-owned cells.
 pub fn erase_circle(world: &mut world::World, wx: i32, wy: i32, radius: i32) -> Vec<ParticalType> {
     let mut erased = Vec::new();
     for yy in -radius..radius {
@@ -72,6 +81,45 @@ pub fn erase_circle(world: &mut world::World, wx: i32, wy: i32, radius: i32) -> 
                 let ty = wy + yy;
                 if let Some(p) = world.get_at(tx, ty) {
                     if p.partical_type != ParticalType::Air {
+                        erased.push(p.partical_type.clone());
+                        world.spawn_at(tx, ty, ParticalType::Air);
+                    }
+                }
+            }
+        }
+    }
+    erased
+}
+
+/// Campaign erase: set every non-Air cell in the disc around (`wx`, `wy`) back
+/// to Air — EXCEPT [`Partical::level_owned`] cells, the level's own placed
+/// material (the terrain [`crate::game::levels::apply_level`] spawns from the
+/// level data).
+///
+/// The rule: right-click undoes the player's own placement, never the level.
+/// Player-painted, runtime-spawned and simulation-created cells are not
+/// level-owned and stay erasable (undo preserved); level material — the L2
+/// fires under the grove columns, the L3/L6 EraseAll targets, the L9 gates,
+/// the L10 acid seep — is immune, closing the sidesteps where right-clicking
+/// level material would win a level without solving it. Refunds are keyed on
+/// what was actually erased, so erasing level material refunds nothing.
+///
+/// Returns the erased element types in deterministic scan order (same
+/// contract as [`erase_circle`]).
+pub fn erase_player_circle(
+    world: &mut world::World,
+    wx: i32,
+    wy: i32,
+    radius: i32,
+) -> Vec<ParticalType> {
+    let mut erased = Vec::new();
+    for yy in -radius..radius {
+        for xx in -radius..radius {
+            if xx * xx + yy * yy < radius * radius {
+                let tx = wx + xx;
+                let ty = wy + yy;
+                if let Some(p) = world.get_at(tx, ty) {
+                    if p.partical_type != ParticalType::Air && !p.level_owned {
                         erased.push(p.partical_type.clone());
                         world.spawn_at(tx, ty, ParticalType::Air);
                     }
