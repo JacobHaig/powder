@@ -3751,6 +3751,18 @@ fn build_all_elements_world() -> World {
                 bench_spawn_chunk(&mut world, cx, cy, 17, 22, ParticalType::Smoke);
                 bench_spawn_chunk(&mut world, cx, cy, 23, 18, ParticalType::Smoke);
             }
+            // --- inert rock ballast: static rock scattered in the empty sky
+            // band (rows 25..30, above every structure, reaction and smoke
+            // puff) so the world carries the same ~52k particle load as
+            // perf_bench_busy_world (52,416) without touching any reaction.
+            // Rock is never simulated, so the ballast neither falls nor burns;
+            // the scatter is deterministic (11 distinct cells per chunk — the
+            // coprime column step 11 keeps the columns distinct). ---
+            for k in 0..11i32 {
+                let lx = (cx * 13 + cy * 7 + k * 11) % CHUNK_SIZE as i32;
+                let ly = 25 + (k + cx + cy) % 6;
+                bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Rock);
+            }
         }
     }
 
