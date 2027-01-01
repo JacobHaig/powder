@@ -23,7 +23,6 @@ use crate::levels::{self, Grid};
 pub enum Status {
     Pass,
     Fail,
-    Pending,
 }
 
 impl Status {
@@ -31,7 +30,6 @@ impl Status {
         match self {
             Status::Pass => "PASS",
             Status::Fail => "FAIL",
-            Status::Pending => "PENDING-ENGINE",
         }
     }
 }
@@ -102,95 +100,13 @@ fn probe_extinguish_rule() -> bool {
 // is the game's own, not a reimplementation.
 // ---------------------------------------------------------------------------
 
-/// L1: pour the whole water quota into the basin; the outlet zone must reach
-/// `need` water within par. Two judgements are reported: the engine's
-/// `ZoneFill` win tick, and a stricter "settled" tick (count held ≥ need for
-/// 30 consecutive ticks — falling water passing through the zone must not
-/// score a false win).
-fn scenario_first_rain(level: &Level) -> Outcome {
-    let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Water)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let mut peak = 0usize;
-    let mut engine_won: Option<u32> = None;
-    let mut settled_at: Option<u32> = None;
-    let mut reached: Option<(u32, usize)> = None;
-    for tick in 0..=600u32 {
-        if (tick as u64) < quota {
-            world.spawn_at(455, 50, ParticalType::Water);
-        }
-        update(&mut world);
-        let z = count_in_rect(&world, 430, 4, 50, 16, &ParticalType::Water);
-        peak = peak.max(z);
-        if engine_won.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                engine_won = Some(tick);
-            }
-        }
-        match reached {
-            None => {
-                if z >= need {
-                    reached = Some((tick, z));
-                }
-            }
-            Some((start, _)) => {
-                if z < need {
-                    reached = None; // dropped back — not settled
-                } else if settled_at.is_none() && tick - start >= 30 {
-                    settled_at = Some(start); // held ≥ need for 30 ticks
-                }
-            }
-        }
-        if engine_won.is_some() && settled_at.is_some() && tick > settled_at.unwrap() + 60 {
-            break;
-        }
-    }
-    let water_left =
-        quota.saturating_sub((count_type(&world, &ParticalType::Water) as u64).min(quota));
-    let settled_txt = match settled_at {
-        Some(t) => format!("settled (held 30 ticks) from tick {}", t),
-        None => "never settled".to_string(),
-    };
-    match engine_won {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "engine ZoneFill won at tick {} (par {}); {}; peak {}; water left ~{}",
-                t, level.par_ticks, settled_txt, peak, water_left
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "engine ZoneFill won at tick {} but par is {}",
-                t, level.par_ticks
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "outlet never reached {} water (peak {} of {} poured); {}",
-                need, peak, quota, settled_txt
-            ),
-        },
-    }
-}
-
-/// L2: run the KeepAlive goal to `until_tick`. With no water the fires must
-/// burn enough wood to trigger the loss (level losable); spending the water
-/// quota on the threatened column bases must keep wood ≥ min_count (level
-/// winnable). Requires the engine's water-extinguishes-fire rule (A2) for the
-/// water run — reported PENDING without it.
-fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outcome {
+/// L2 losability: run the KeepAlive goal untouched. The fires at the bases of
+/// columns 2 and 4 burn enough wood to drop the count below `min_count` — the
+/// level is losable by doing nothing. The winnable run is the shared
+/// winning-run script (`powder::game::runs::grove_waterfight_run`) — the same
+/// script the enforced capture path steps to the win — driven by
+/// `shared_win_scenario` in `run`.
+fn scenario_grove_losable(level: &Level) -> Outcome {
     let mut world = build_world(level);
     let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
     let (min_count, until) = match &level.goal {
@@ -202,41 +118,8 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
         _ => unreachable!(),
     };
     let wood_start = count_type(&world, &ParticalType::Wood);
-    // Two-phase firefight (the engine's rule does all the work — no water is
-    // ever painted onto a fire cell):
-    //  * tick 0: water beside the fire lines snuffs the OUTER fires (the fire
-    //    sees the adjacent water on the same tick).
-    //  * ticks 2–6: the outer fire cells are now Air; water painted there is
-    //    adjacent to the CENTRE fires and snuffs those too.
-    // (Water poured in isolation freezes on a flat floor — |vx|=1 gives a
-    //  diagonal destination the floor blocks — so flowing water to the centre
-    //  is not an option; adjacency painting is what a player does anyway.)
-    let side_spots = [(128, 7), (132, 7), (268, 7), (272, 7)];
-    let inner_spots = [(129, 7), (131, 7), (269, 7), (271, 7)];
-    let quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Water)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let mut poured = 0u64;
     let mut traj: Vec<String> = Vec::new();
     for tick in 0..=until {
-        if use_water && poured < quota {
-            let spots: Option<&[(i32, i32)]> = if tick == 0 {
-                Some(&side_spots)
-            } else if tick == 2 || tick == 4 || tick == 6 {
-                Some(&inner_spots)
-            } else {
-                None
-            };
-            if let Some(spots) = spots {
-                for (sx, sy) in spots {
-                    world.spawn_at(*sx, *sy, ParticalType::Water);
-                    poured += 1;
-                }
-            }
-        }
         update(&mut world);
         if tick % 200 == 0 {
             traj.push(format!(
@@ -248,25 +131,6 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
         match ev.evaluate(&world, tick) {
             GoalOutcome::Lost { reason } => {
                 let wood = count_type(&world, &ParticalType::Wood);
-                if use_water {
-                    return Outcome {
-                        status: if extinguish_rule {
-                            Status::Fail
-                        } else {
-                            Status::Pending
-                        },
-                        details: format!(
-                            "water spent ({} of {}): Lost at tick {} — {} [wood {} → {}; {}]",
-                            poured,
-                            quota,
-                            tick,
-                            reason,
-                            wood_start,
-                            wood,
-                            traj.join(" ")
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Pass,
                     details: format!(
@@ -282,15 +146,6 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
             }
             GoalOutcome::Won => {
                 let wood = count_type(&world, &ParticalType::Wood);
-                if use_water {
-                    return Outcome {
-                        status: Status::Pass,
-                        details: format!(
-                            "water spent ({} of {}): Won at tick {} with wood {} → {} ≥ {} ⇒ winnable [{}]",
-                            poured, quota, tick, wood_start, wood, min_count, traj.join(" ")
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Fail,
                     details: format!(
@@ -307,6 +162,7 @@ fn scenario_grove(level: &Level, use_water: bool, extinguish_rule: bool) -> Outc
         details: "goal never settled within the tick budget".into(),
     }
 }
+
 
 /// L3 core: place fires at ignition points; the EraseAll goal wins when the
 /// last wood cell burns. Returns the outcome details plus the win tick (None
@@ -382,38 +238,12 @@ fn erase_scenario(
     (details, burn_tick)
 }
 
-/// L3 (shipped level): run the erase scenario against the level JSON itself;
-/// pass when every wood cell burns within par.
-fn scenario_pyre(level: &Level) -> Outcome {
-    let mut world = build_world(level);
-    let (details, burn_tick) = erase_scenario(&mut world, level, &levels::PYRE_FIRE_POINTS, 2000);
-    match burn_tick {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "all wood burned by tick {} (par {}) — {}",
-                t, level.par_ticks, details
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "all wood burned by tick {} but par is {} (slow chain) — {}",
-                t, level.par_ticks, details
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!("wood not erased within 2000 ticks — {}", details),
-        },
-    }
-}
-
-/// L4: run the Contain goal to `until_tick`. With no dam the draining lake
-/// must reach the protected zone (loss ⇒ losable); with a scripted mouth plug
-/// (rock filling the conduit mouth, built at tick 20) water must never enter
-/// (win ⇒ winnable).
-fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
+/// L4 losability: run the Contain goal untouched. The lake drains through the
+/// conduit mouth and reaches the protected zone — the level is losable by
+/// doing nothing. The winnable run is the shared winning-run script
+/// (`powder::game::runs::dam_mouth_plug_run`) — the same script the enforced
+/// capture path steps to the win — driven by `shared_win_scenario` in `run`.
+fn scenario_dam_losable(level: &Level) -> Outcome {
     let mut world = build_world(level);
     let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
     let until = match &level.goal {
@@ -421,26 +251,9 @@ fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
         _ => unreachable!(),
     };
     for tick in 0..=until {
-        if build_dam && tick == 20 {
-            // Plug the conduit mouth: rock fills the wall opening y 4–28
-            // (25 cells of the 30 rock quota).
-            for y in 4..=28 {
-                world.spawn_at(150, y, ParticalType::Rock);
-            }
-        }
         update(&mut world);
         match ev.evaluate(&world, tick) {
             GoalOutcome::Lost { reason } => {
-                if build_dam {
-                    return Outcome {
-                        status: Status::Fail,
-                        details: format!(
-                            "scripted mouth plug leaked: Lost at tick {} — {} (geometry \
-                             or quota needs tuning)",
-                            tick, reason
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Pass,
                     details: format!(
@@ -450,16 +263,6 @@ fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
                 };
             }
             GoalOutcome::Won => {
-                if build_dam {
-                    return Outcome {
-                        status: Status::Pass,
-                        details: format!(
-                            "scripted mouth plug held: Won at tick {} — water never \
-                             entered the zone ⇒ winnable",
-                            tick
-                        ),
-                    };
-                }
                 return Outcome {
                     status: Status::Fail,
                     details: format!(
@@ -477,6 +280,7 @@ fn scenario_dam(level: &Level, build_dam: bool) -> Outcome {
         details: "goal never settled within the tick budget".into(),
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Chapter 2 scenarios (L5–L8) and chapter 3 scenarios (L9–L12).
@@ -787,6 +591,10 @@ pub fn run(args: &[String]) -> i32 {
                 debug_dam_sweep();
                 return 0;
             }
+            "--plug-sweep" => {
+                debug_plug_sweep();
+                return 0;
+            }
             "--oil-cache-diag" => {
                 debug_oil_cache();
                 return 0;
@@ -810,7 +618,7 @@ pub fn run(args: &[String]) -> i32 {
         if extinguish_rule {
             "present"
         } else {
-            "MISSING (L2 water scenario will be PENDING)"
+            "MISSING (the extinguish rule is not implemented — L2 cannot be won)"
         }
     );
     println!();
@@ -887,23 +695,56 @@ pub fn run(args: &[String]) -> i32 {
             crate::display_path(&path)
         );
         let scenarios: Vec<(&str, Outcome)> = match idx {
-            1 => vec![("pour-into-basin", scenario_first_rain(&level))],
+            1 => vec![
+                (
+                    "pour-into-outlet (must be winnable)",
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::first_rain_pour_run,
+                        "first rain",
+                    ),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 400),
+                ),
+            ],
             2 => vec![
                 (
                     "no-water (must be losable)",
-                    scenario_grove(&level, false, extinguish_rule),
+                    scenario_grove_losable(&level),
                 ),
                 (
-                    "water-spent (must be winnable)",
-                    scenario_grove(&level, true, extinguish_rule),
+                    "scripted-waterfight (must be winnable)",
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::grove_waterfight_run,
+                        "grove waterfight",
+                    ),
                 ),
             ],
-            3 => vec![("ignite-5-fires", scenario_pyre(&level))],
-            4 => vec![
-                ("no-dam (must be losable)", scenario_dam(&level, false)),
+            3 => vec![
                 (
-                    "scripted-dam (must be winnable)",
-                    scenario_dam(&level, true),
+                    "ignite-5-pyres (must be winnable)",
+                    shared_win_scenario(&level, powder::game::runs::pyre_ignite_run, "pyre ignition"),
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 900),
+                ),
+            ],
+            4 => vec![
+                (
+                    "no-dam (must be losable)",
+                    scenario_dam_losable(&level),
+                ),
+                (
+                    "scripted-mouth-plug (must be winnable)",
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::dam_mouth_plug_run,
+                        "dam mouth plug",
+                    ),
                 ),
             ],
             5 => vec![
@@ -1270,6 +1111,76 @@ fn debug_oil_cache() {
         "first lava in the vault: {:?} (losability needs the burn to finish by t700)",
         arrival
     );
+}
+
+/// L4 star-design sweep: plug the conduit mouth at a range of ticks and
+/// report, for each, whether the run still wins, how much lake water is held
+/// at the settle tick (the `survival_stars` metric — water contained, not
+/// ticks), and how much water got past the conduit's east end. The shipped
+/// plug tick and the star thresholds are chosen from this curve.
+fn debug_plug_sweep() {
+    use powder::game::runs::{
+        DAM_LAKE_H, DAM_LAKE_W, DAM_LAKE_X, DAM_LAKE_Y, DAM_MOUTH_X, DAM_MOUTH_Y0, DAM_MOUTH_Y1,
+        DAM_TUNNEL_X1,
+    };
+    let root = crate::find_repo_root();
+    let path = root.join("levels").join("04-the-dam.json");
+    let level = powder::game::levels::load_level(&path).expect("load");
+    println!("== L4 plug sweep: plug tick -> outcome, lake held, water past the conduit ==");
+    for plug_tick in [0u32, 5, 10, 20, 40, 80, 150, 250, 400, 600] {
+        let mut world = build_world(&level);
+        let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+        let until = match &level.goal {
+            powder::game::goals::GoalSpec::Contain { until_tick, .. } => *until_tick as u32,
+            _ => unreachable!(),
+        };
+        let mut won_at = None;
+        let mut lost_at = None;
+        for tick in 0..=until {
+            if tick == plug_tick {
+                for y in DAM_MOUTH_Y0..=DAM_MOUTH_Y1 {
+                    world.spawn_at(DAM_MOUTH_X, y, ParticalType::Rock);
+                }
+            }
+            update(&mut world);
+            match ev.evaluate(&world, tick) {
+                GoalOutcome::Won => {
+                    won_at = Some(tick);
+                    break;
+                }
+                GoalOutcome::Lost { .. } => {
+                    lost_at = Some(tick);
+                    break;
+                }
+                GoalOutcome::InProgress { .. } => {}
+            }
+        }
+        let lake = count_in_rect(
+            &world,
+            DAM_LAKE_X,
+            DAM_LAKE_Y,
+            DAM_LAKE_W,
+            DAM_LAKE_H,
+            &ParticalType::Water,
+        );
+        let escaped = count_in_rect(
+            &world,
+            DAM_TUNNEL_X1 + 1,
+            DAM_MOUTH_Y0,
+            500 - DAM_TUNNEL_X1 - 1,
+            30,
+            &ParticalType::Water,
+        );
+        let outcome = match (won_at, lost_at) {
+            (Some(t), _) => format!("Won at t{}", t),
+            (None, Some(t)) => format!("Lost at t{}", t),
+            (None, None) => "unsettled".to_string(),
+        };
+        println!(
+            "  plug t{:>3}: {:<12} lake held {} water past conduit {}",
+            plug_tick, outcome, lake, escaped
+        );
+    }
 }
 
 /// L4 tuning sweep: rebuild the dam terrain in memory for a range of breach

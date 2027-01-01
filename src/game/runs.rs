@@ -31,6 +31,105 @@ use crate::sim::update;
 use crate::world::World;
 
 // ---------------------------------------------------------------------------
+// L1 — First Rain: the pour-into-the-basin run (shared with the level
+// builder's design notes and the playtest diagnostics).
+//
+// Rolling sand dunes cover the left half (x 0–340); the right half holds a
+// dry basin (floor y 4, walls x 350 / x 480 up to y 24). The outlet zone
+// (x 430–480, y 4–20) sits inside the basin, clear of the palette-bar band.
+// The intended solution is the plain pour: water down at x 455 falls into
+// the basin interior and pools in the outlet.
+// ---------------------------------------------------------------------------
+
+/// Pour point: one water cell per tick, above the basin interior (the basin
+/// runs x 351–479, open to the sky above y 24). The fall lands inside the
+/// outlet zone and pools on the bedrock floor.
+pub const FIRST_RAIN_POUR_X: i32 = 455;
+pub const FIRST_RAIN_POUR_Y: i32 = 50;
+/// The outlet zone rect (mirrors the level file's zone; the capture paths
+/// and the playtest read the geometry from here, never from the goal text).
+pub const FIRST_RAIN_OUTLET_X: i32 = 430;
+pub const FIRST_RAIN_OUTLET_Y: i32 = 4;
+pub const FIRST_RAIN_OUTLET_W: i32 = 50;
+pub const FIRST_RAIN_OUTLET_H: i32 = 16;
+/// Tick budget for the pour script (the scenario's proven horizon).
+pub const FIRST_RAIN_MAX_TICKS: u32 = 600;
+
+// ---------------------------------------------------------------------------
+// L2 — The Grove: the two-line snuff (shared with the playtest script).
+//
+// Five wood columns (x 59–61, 129–131, 199–201, 269–271, 339–341, y 8–32)
+// stand on a sand floor (top y 6). Fires burn at the base of columns 2 and
+// 4: three-cell lines at y 7 under the column bases. Water poured beside a
+// fire snuffs it (the extinguish rule); water never paints onto a live fire
+// cell, so the snuff is two-phase — the outer ends first (tick 0), then the
+// emptied end cells become cardinal neighbours of the centre fires (ticks
+// 2–6). The goal (KeepAlive Wood ≥ min_count) settles at `until_tick`; the
+// star rule rates the win by the wood still standing (`survival_stars`).
+// ---------------------------------------------------------------------------
+
+/// Tick-0 snuff spots: one cell outside each fire line's ends (cardinal
+/// neighbours of the outer fire cells).
+pub const GROVE_SNUFF_SPOTS: [(i32, i32); 4] = [(128, 7), (132, 7), (268, 7), (272, 7)];
+/// Inner snuff spots: the fire lines' own end cells — empty once the outer
+/// fires are snuffed, cardinal neighbours of the centre fires.
+pub const GROVE_INNER_SPOTS: [(i32, i32); 4] = [(129, 7), (131, 7), (269, 7), (271, 7)];
+/// Snuff ticks: the outer line at tick 0, the inner line at ticks 2, 4, 6
+/// (the playtest's proven cadence).
+pub const GROVE_OUTER_TICK: u32 = 0;
+pub const GROVE_INNER_TICKS: [u32; 3] = [2, 4, 6];
+/// The middle capture moment: the water is on the board and both fire lines
+/// are snuffed — material placed, the threat out, the grove standing.
+pub const GROVE_MID_TICK: u32 = 10;
+
+// ---------------------------------------------------------------------------
+// L3 — Pyre: the five-pyre ignition (shared with the level builder).
+//
+// Five solid pyre stacks (11 wide × 6 tall, y 4–9) at centres 90 / 170 /
+// 250 / 330 / 410. One fire per stack centre is the coverage puzzle: fire
+// spreads through dense wood in 2D, but a misplaced fire leaves its stack
+// standing and EraseAll fails. The goal settles when the last wood cell
+// burns; the star rule is tick-based (a speed goal).
+// ---------------------------------------------------------------------------
+
+/// Ignition points: the centre of each pyre stack — one fire per pyre.
+pub const PYRE_FIRE_POINTS: [(i32, i32); 5] = [(90, 6), (170, 6), (250, 6), (330, 6), (410, 6)];
+/// Tick budget for the burn script (the scenario's proven horizon).
+pub const PYRE_MAX_TICKS: u32 = 1500;
+
+// ---------------------------------------------------------------------------
+// L4 — The Dam: the mouth-plug defence (shared with the level builder).
+//
+// The lake (x 21–149, y 4–40, 4773 cells) is held by walls at x 20 and
+// x 150; the right wall carries the conduit mouth (the only leak, x 150,
+// open y 4–28). The lake drains through it into the enclosed conduit
+// (x 151–399, interior y 4–28, rock roof y 29–31), which feeds the sand
+// runout (x 400–479) under the protected zone. A thin water sheet stalls on
+// the flat; a deep body flows — so the plug must land before the conduit
+// deepens. The goal (Contain Water ∉ zone) settles at `until_tick`; the star
+// rule rates the win by the lake body still held (`survival_stars`).
+// ---------------------------------------------------------------------------
+
+/// The conduit mouth: the only leak, x 150, open y 4–28.
+pub const DAM_MOUTH_X: i32 = 150;
+pub const DAM_MOUTH_Y0: i32 = 4;
+pub const DAM_MOUTH_Y1: i32 = 28;
+/// Conduit: x 151–399, interior y 4–28, rock roof y 29–31.
+pub const DAM_TUNNEL_X1: i32 = 399;
+/// The lake body the dam holds: x 21–149, y 4–40. The Contain star rule
+/// rates a win by how much of this body is still held at the win tick.
+pub const DAM_LAKE_X: i32 = 21;
+pub const DAM_LAKE_W: i32 = 129;
+pub const DAM_LAKE_Y: i32 = 4;
+pub const DAM_LAKE_H: i32 = 37;
+/// Tick the scripted defence plugs the mouth: rock fills the opening y 4–28
+/// (25 cells of the 30 rock quota).
+pub const DAM_PLUG_TICK: u32 = 20;
+/// The middle capture moment: the plug is on the board and the conduit is
+/// still draining — material placed, threat in motion.
+pub const DAM_MID_TICK: u32 = 40;
+
+// ---------------------------------------------------------------------------
 // L8 — The Oil Cache: the defence berm (shared with the level builder's
 // design notes and the playtest diagnostics).
 // ---------------------------------------------------------------------------
@@ -315,6 +414,393 @@ fn count_in_rect(world: &World, x0: i32, y0: i32, w: i32, h: i32, t: &ParticalTy
         }
     });
     n
+}
+
+// ---------------------------------------------------------------------------
+// L1 — First Rain: the scripted pour into the catch basin
+// ---------------------------------------------------------------------------
+
+/// Run the First Rain winning script: pour the water quota down at
+/// [`FIRST_RAIN_POUR_X`], one cell per tick, above the basin. The goal
+/// (ZoneFill Water ≥ need in the outlet) must settle Won within
+/// [`FIRST_RAIN_MAX_TICKS`].
+///
+/// The middle capture moment is 10 ticks after the first water lands in the
+/// outlet — the pour in motion, the pool forming.
+///
+/// `stop_after`, when set, halts the script after that tick (the capture path
+/// uses it to reproduce the middle moment deterministically).
+pub fn first_rain_pour_run(
+    level: &Level,
+    world: &mut World,
+    stop_after: Option<u32>,
+) -> WinRunReport {
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let water_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Water)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let mut poured = 0u64;
+    let mut won_at = None;
+    let mut mid_tick = None;
+    let mut lost: Option<String> = None;
+    let mut traj: Vec<String> = Vec::new();
+    for tick in 0..=FIRST_RAIN_MAX_TICKS {
+        if poured < water_quota {
+            world.spawn_at(FIRST_RAIN_POUR_X, FIRST_RAIN_POUR_Y, ParticalType::Water);
+            poured += 1;
+        }
+        update(world);
+        let in_zone = count_in_rect(
+            world,
+            FIRST_RAIN_OUTLET_X,
+            FIRST_RAIN_OUTLET_Y,
+            FIRST_RAIN_OUTLET_W,
+            FIRST_RAIN_OUTLET_H,
+            &ParticalType::Water,
+        );
+        // The middle moment: the first water has landed in the outlet.
+        if mid_tick.is_none() && in_zone > 0 {
+            mid_tick = Some(tick + 10);
+        }
+        match ev.evaluate(world, tick) {
+            GoalOutcome::Won => {
+                won_at = Some(tick);
+                break;
+            }
+            GoalOutcome::Lost { reason } => {
+                lost = Some(reason);
+                break;
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+        if tick % 50 == 0 {
+            traj.push(format!("t{}:water_in_outlet={}", tick, in_zone));
+        }
+        if stop_after == Some(tick) {
+            break;
+        }
+    }
+    let in_zone = count_in_rect(
+        world,
+        FIRST_RAIN_OUTLET_X,
+        FIRST_RAIN_OUTLET_Y,
+        FIRST_RAIN_OUTLET_W,
+        FIRST_RAIN_OUTLET_H,
+        &ParticalType::Water,
+    );
+    let mut notes = format!(
+        "water poured {} of {}; {} in the outlet at settle; [{}]",
+        poured,
+        water_quota,
+        in_zone,
+        traj.join(" ")
+    );
+    if let Some(reason) = &lost {
+        notes = format!("LOST — {}; {}", reason, notes);
+    }
+    WinRunReport {
+        won_at,
+        mid_tick,
+        material_placed: poured,
+        notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L2 — The Grove: the scripted two-line snuff
+// ---------------------------------------------------------------------------
+
+/// Run the Grove winning script: snuff the outer fire cells at tick 0
+/// ([`GROVE_SNUFF_SPOTS`]), then the centre fires via the emptied end cells
+/// ([`GROVE_INNER_SPOTS`], [`GROVE_INNER_TICKS`]), until the water quota is
+/// spent. The goal (KeepAlive Wood ≥ min_count) must settle Won by
+/// `until_tick`; the star rule rates the win by the wood still standing
+/// (`survival_stars`), reported here as the surviving count.
+///
+/// The middle capture moment is [`GROVE_MID_TICK`]: the water is on the
+/// board, both fire lines are snuffed, the grove stands.
+///
+/// `stop_after`, when set, halts the script after that tick (the capture path
+/// uses it to reproduce the middle moment deterministically).
+pub fn grove_waterfight_run(
+    level: &Level,
+    world: &mut World,
+    stop_after: Option<u32>,
+) -> WinRunReport {
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let until = match &level.goal {
+        GoalSpec::KeepAlive { until_tick, .. } => *until_tick as u32,
+        _ => 1000,
+    };
+    let water_quota = level
+        .palette
+        .iter()
+        .find(|p| p.element == ParticalType::Water)
+        .map(|p| p.quota as u64)
+        .unwrap_or(0);
+    let wood_start = count_world(world, &ParticalType::Wood);
+    let mut poured = 0u64;
+    let mut won_at = None;
+    let mut mid_tick = None;
+    let mut lost: Option<String> = None;
+    let mut traj: Vec<String> = Vec::new();
+    for tick in 0..=until {
+        if poured < water_quota {
+            if tick == GROVE_OUTER_TICK {
+                for (sx, sy) in GROVE_SNUFF_SPOTS {
+                    world.spawn_at(sx, sy, ParticalType::Water);
+                    poured += 1;
+                }
+            } else if GROVE_INNER_TICKS.contains(&tick) {
+                for (sx, sy) in GROVE_INNER_SPOTS {
+                    world.spawn_at(sx, sy, ParticalType::Water);
+                    poured += 1;
+                }
+            }
+        }
+        if tick == GROVE_MID_TICK && mid_tick.is_none() {
+            mid_tick = Some(tick);
+        }
+        update(world);
+        match ev.evaluate(world, tick) {
+            GoalOutcome::Won => {
+                won_at = Some(tick);
+                break;
+            }
+            GoalOutcome::Lost { reason } => {
+                lost = Some(reason);
+                break;
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+        if tick % 200 == 0 {
+            traj.push(format!(
+                "t{}:wood={}",
+                tick,
+                count_world(world, &ParticalType::Wood)
+            ));
+        }
+        if stop_after == Some(tick) {
+            break;
+        }
+    }
+    let wood_end = count_world(world, &ParticalType::Wood);
+    let mut notes = format!(
+        "water poured {} of {}; wood {} → {}; [{}]",
+        poured,
+        water_quota,
+        wood_start,
+        wood_end,
+        traj.join(" ")
+    );
+    if let Some(reason) = &lost {
+        notes = format!("LOST — {}; {}", reason, notes);
+    }
+    WinRunReport {
+        won_at,
+        mid_tick,
+        material_placed: poured,
+        notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L3 — Pyre: the scripted five-pyre ignition
+// ---------------------------------------------------------------------------
+
+/// Run the Pyre winning script: light one fire on each of the five pyre
+/// stack centres at tick 0 ([`PYRE_FIRE_POINTS`]). Fire spreads through the
+/// dense stacks in 2D; the goal (EraseAll Wood) settles Won when the last
+/// wood cell burns, within [`PYRE_MAX_TICKS`].
+///
+/// The middle capture moment is 5 ticks after the first stack cell burns —
+/// the fires are lit, the chains under way, stacks still standing.
+///
+/// `stop_after`, when set, halts the script after that tick (the capture path
+/// uses it to reproduce the middle moment deterministically).
+pub fn pyre_ignite_run(level: &Level, world: &mut World, stop_after: Option<u32>) -> WinRunReport {
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let wood_start = count_world(world, &ParticalType::Wood);
+    let mut lit = 0usize;
+    let mut won_at = None;
+    let mut mid_tick = None;
+    let mut lost: Option<String> = None;
+    let mut traj: Vec<String> = Vec::new();
+    for tick in 0..=PYRE_MAX_TICKS {
+        if tick == 0 && lit == 0 {
+            for (fx, fy) in PYRE_FIRE_POINTS {
+                world.spawn_at(fx, fy, ParticalType::Fire);
+                lit += 1;
+            }
+        }
+        update(world);
+        let wood = count_world(world, &ParticalType::Wood);
+        // The middle moment: the first stack cell has burned.
+        if mid_tick.is_none() && wood < wood_start {
+            mid_tick = Some(tick + 5);
+        }
+        match ev.evaluate(world, tick) {
+            GoalOutcome::Won => {
+                won_at = Some(tick);
+                break;
+            }
+            GoalOutcome::Lost { reason } => {
+                lost = Some(reason);
+                break;
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+        if tick % 100 == 0 {
+            traj.push(format!("t{}:wood={}", tick, wood));
+        }
+        if stop_after == Some(tick) {
+            break;
+        }
+    }
+    let wood_end = count_world(world, &ParticalType::Wood);
+    let mut notes = format!(
+        "wood {} → {}; {} fires lit; [{}]",
+        wood_start,
+        wood_end,
+        lit,
+        traj.join(" ")
+    );
+    if let Some(reason) = &lost {
+        notes = format!("LOST — {}; {}", reason, notes);
+    }
+    WinRunReport {
+        won_at,
+        mid_tick,
+        material_placed: lit as u64,
+        notes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L4 — The Dam: the scripted mouth plug
+// ---------------------------------------------------------------------------
+
+/// Run the Dam winning script: plug the conduit mouth at [`DAM_PLUG_TICK`]
+/// (rock fills the opening x 150, y 4–28 — 25 cells of the 30 rock quota),
+/// then let the lake run. The goal (Contain Water ∉ protected zone) must
+/// settle Won by `until_tick`; the star rule rates the win by the lake body
+/// still held (`survival_stars`), reported here as the surviving count.
+///
+/// The middle capture moment is [`DAM_MID_TICK`]: the plug is on the board
+/// and the conduit is still draining.
+///
+/// `stop_after`, when set, halts the script after that tick (the capture path
+/// uses it to reproduce the middle moment deterministically).
+pub fn dam_mouth_plug_run(
+    level: &Level,
+    world: &mut World,
+    stop_after: Option<u32>,
+) -> WinRunReport {
+    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
+    let until = match &level.goal {
+        GoalSpec::Contain { until_tick, .. } => *until_tick as u32,
+        _ => 800,
+    };
+    let lake_start = count_in_rect(
+        world,
+        DAM_LAKE_X,
+        DAM_LAKE_Y,
+        DAM_LAKE_W,
+        DAM_LAKE_H,
+        &ParticalType::Water,
+    );
+    let mut plugged = 0u64;
+    let mut won_at = None;
+    let mut mid_tick = None;
+    let mut lost: Option<String> = None;
+    let mut traj: Vec<String> = Vec::new();
+    for tick in 0..=until {
+        if tick == DAM_PLUG_TICK {
+            for y in DAM_MOUTH_Y0..=DAM_MOUTH_Y1 {
+                world.spawn_at(DAM_MOUTH_X, y, ParticalType::Rock);
+                plugged += 1;
+            }
+        }
+        if tick == DAM_MID_TICK && mid_tick.is_none() {
+            mid_tick = Some(tick);
+        }
+        update(world);
+        match ev.evaluate(world, tick) {
+            GoalOutcome::Won => {
+                won_at = Some(tick);
+                break;
+            }
+            GoalOutcome::Lost { reason } => {
+                lost = Some(reason);
+                break;
+            }
+            GoalOutcome::InProgress { .. } => {}
+        }
+        if tick % 100 == 0 {
+            traj.push(format!(
+                "t{}:lake={} conduit={}",
+                tick,
+                count_in_rect(
+                    world,
+                    DAM_LAKE_X,
+                    DAM_LAKE_Y,
+                    DAM_LAKE_W,
+                    DAM_LAKE_H,
+                    &ParticalType::Water
+                ),
+                count_in_rect(
+                    world,
+                    DAM_MOUTH_X + 1,
+                    DAM_MOUTH_Y0,
+                    DAM_TUNNEL_X1 - DAM_MOUTH_X,
+                    DAM_MOUTH_Y1 - DAM_MOUTH_Y0 + 1,
+                    &ParticalType::Water
+                )
+            ));
+        }
+        if stop_after == Some(tick) {
+            break;
+        }
+    }
+    let lake_end = count_in_rect(
+        world,
+        DAM_LAKE_X,
+        DAM_LAKE_Y,
+        DAM_LAKE_W,
+        DAM_LAKE_H,
+        &ParticalType::Water,
+    );
+    // Water past the conduit's east end (the runout under the zone): any of
+    // it at the win tick is water the dam failed to hold back, even where the
+    // zone rect does not reach.
+    let escaped = count_in_rect(
+        world,
+        DAM_TUNNEL_X1 + 1,
+        DAM_MOUTH_Y0,
+        500 - DAM_TUNNEL_X1 - 1,
+        30,
+        &ParticalType::Water,
+    );
+    let mut notes = format!(
+        "lake {} → {}; {} rock plugged the mouth; {} water past the conduit; [{}]",
+        lake_start,
+        lake_end,
+        plugged,
+        escaped,
+        traj.join(" ")
+    );
+    if let Some(reason) = &lost {
+        notes = format!("LOST — {}; {}", reason, notes);
+    }
+    WinRunReport {
+        won_at,
+        mid_tick,
+        material_placed: plugged,
+        notes,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,6 +1602,10 @@ pub fn blast_the_ridge_charge_run(
 /// level name — explicit and readable.
 pub fn win_run(level: &Level, world: &mut World, stop_after: Option<u32>) -> Option<WinRunReport> {
     match level.name.as_str() {
+        "First Rain" => Some(first_rain_pour_run(level, world, stop_after)),
+        "The Grove" => Some(grove_waterfight_run(level, world, stop_after)),
+        "Pyre" => Some(pyre_ignite_run(level, world, stop_after)),
+        "The Dam" => Some(dam_mouth_plug_run(level, world, stop_after)),
         "Oil Run" => Some(oil_run_snuff_and_pour_run(level, world, stop_after)),
         "Powder Cache" => Some(powder_cache_five_fuses_run(level, world, stop_after)),
         "Steam and Stone" => Some(steam_and_stone_two_pour_run(level, world, stop_after)),
