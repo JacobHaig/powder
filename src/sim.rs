@@ -3418,6 +3418,345 @@ fn build_busy_world() -> (World, usize) {
     (world, particle_count)
 }
 
+/// Spawn one particle at chunk-local `(lx, ly)` of chunk `(cx, cy)`, through
+/// the world's seeded spawn stream (deterministic lifetime/colour, like every
+/// other scripted spawn). Used by [`build_all_elements_world`].
+#[cfg(test)]
+fn bench_spawn_chunk(world: &mut World, cx: i32, cy: i32, lx: i32, ly: i32, t: ParticalType) {
+    world.spawn_at(cx * CHUNK_SIZE as i32 + lx, cy * CHUNK_SIZE as i32 + ly, t);
+}
+
+/// Spawn a particle with a preset `lifetime` — a lit fuse. Fused gunpowder
+/// burns one tick at a time and detonates when its fuse hits zero, whether or
+/// not any fire ever reaches it, so fuse lengths schedule detonations across
+/// the whole run. (The busy-world bench sets lifetimes the same way; the
+/// colour stays seeded via [`World::spawn_at`], only the lifetime is pinned.)
+#[cfg(test)]
+fn bench_spawn_fused(
+    world: &mut World,
+    cx: i32,
+    cy: i32,
+    lx: i32,
+    ly: i32,
+    t: ParticalType,
+    fuse: u32,
+) {
+    bench_spawn_chunk(world, cx, cy, lx, ly, t);
+    if let Some(p) = world.get_mut_at(cx * CHUNK_SIZE as i32 + lx, cy * CHUNK_SIZE as i32 + ly) {
+        p.lifetime = fuse;
+    }
+}
+
+/// Builds the synthetic all-elements benchmark world: the same 16×13 chunk
+/// grid (~52k particles) as [`build_busy_world`], but every one of the 12
+/// elements is present and arranged so the Phase 2 reactions keep running for
+/// a good part of the tick budget instead of finishing in the first stretch.
+///
+/// Every chunk rests on a **rock keel** at row 0: static and inert, it stops
+/// the sand floor above it from sifting through the open rows of the chunk
+/// below (powders fall across chunk boundaries), so each chunk keeps its own
+/// floor, water, and kit for the whole run. The grid splits into alternating
+/// **wet** and **dry** chunks (`(cx+cy)` parity), and each chunk carries a
+/// small reactive kit:
+///
+/// Consumption is deliberately staggered so the reactions carry well into the
+/// run instead of finishing in the first stretch. Oil ignites at 25 %/tick —
+/// that is its nature — so the poured pools and the connected slick burn fast
+/// and early; the oil buried deep in the sand bed never sees a flame and
+/// survives. The gunpowder piles are lit fuses (`lifetime` pinned at spawn):
+/// fused powder burns down one tick at a time and detonates on schedule, so
+/// the blasts are spread across the whole run (~400 and ~4000 ticks in the
+/// dry chunks, ~1500 in the wet) instead of chaining all at once, and each
+/// chunk also keeps an inert reserve pile (fuse 6000, longer than the run) so
+/// gunpowder survives to the end. The wood
+/// palisades are the slow-burn backbone (2 %/tick creep), catching from the
+/// sparks, the pool fires and the blast fire balls at different times. Acid is
+/// poured in three ways: onto a rock rack (active dissolving that consumes the
+/// acid), onto open water columns (it persists on the surface, creeping to the
+/// basin edges), and sealed inside the floor under water — acid only swaps with
+/// Air, so a pocket walled in by water can never be consumed.
+///
+/// * **Wet chunks** — sand floor with a sealed acid pocket, a water basin with
+///   sand shores, two sand pillars rising through the basin with plant seeds
+///   lapping water against their sides (growth), a plant bed beside a wood tree
+///   on the east shore (plant burns like wood, so the tree fire chews through
+///   both slowly), a rock rack over the west shore under an acid pour
+///   (dissolving), a second acid pour over open basin columns (persists), lava
+///   drops above the basin (cooling to rock + steam over the first ~20 ticks),
+///   two shore lava blobs that ooze into the water — and across the chunk
+///   boundary into the next dry chunk's oil field — and two lit-fuse powder
+///   piles (the east one lights the plant bed and tree mid-run).
+/// * **Dry chunks** — deep sand floor with buried oil, a scattered oil slick
+///   plus two poured pools lit by two fire sparks, three wood palisades spread
+///   through the chunk (slow 2 %/tick burn), three buried powder piles — two
+///   lit fuses on a detonation schedule and one inert reserve — a sealed rock
+///   vault holding lava over a wood layer (the lava ignites and burns the
+///   wood, then oozes inside the vault; the roof keeps the blast craters'
+///   cross-boundary water from reaching it, so the vault lava survives), and a
+///   wood tree by the west fire spark.
+/// Placement is fully deterministic: fixed coordinates, fixed iteration order,
+/// hash-based scatter (no thread rng), and every particle goes through
+/// [`World::spawn_at`]'s seeded stream. Chunks are inserted directly (no disk
+/// access), so the world is fully deterministic.
+#[cfg(test)]
+fn build_all_elements_world() -> World {
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13;
+
+    let mut world = World::with_seed(0x5EED_B10B);
+
+    for cx in 0..CHUNKS_X {
+        for cy in 0..CHUNKS_Y {
+            world.chunks.insert((cx, cy), Chunk::new_empty());
+            let wet = (cx + cy) % 2 == 0;
+
+            if wet {
+                // --- floor: a rock keel at row 0, then sand rows 1..3. The
+                // keel is static and inert, so it stops the sand floor above
+                // it from sifting through the open rows of the chunk below
+                // (powders fall across chunk boundaries — without the keel the
+                // whole floor, and everything resting on it, would drain into
+                // the next chunk down). ---
+                for lx in 0..CHUNK_SIZE as i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, lx, 0, ParticalType::Rock);
+                }
+                for ly in 1..4i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Sand);
+                    }
+                }
+                // --- sealed acid pocket (columns 11..13, row 2): a water
+                // column (rows 1..3, columns 10..14) replaces the sand bed
+                // here, and the acid sits in the middle of it. Acid only swaps
+                // with Air and water is acid-proof, so an acid cell walled in
+                // by water on every side can never reach a soluble neighbour —
+                // it is never consumed and survives to the end of the run. ---
+                for ly in 1..4i32 {
+                    for lx in 10..15i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Water);
+                    }
+                }
+                for ly in 2..4i32 {
+                    for lx in 11..14i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Acid);
+                    }
+                }
+                // --- water basin (columns 7..23, rows 4..5) with sand shores
+                // on both sides (rows 4..5) ---
+                for ly in 4..6i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        let t = if (7..24).contains(&lx) {
+                            ParticalType::Water
+                        } else {
+                            ParticalType::Sand
+                        };
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, t);
+                    }
+                }
+                // --- two sand pillars rising through the basin, each with a
+                // pair of plant seeds lapping water against its sides: the
+                // seeds touch water + sand, so they grow into the air above ---
+                for pillar_x in [9i32, 15] {
+                    for ly in 4..6i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, pillar_x, ly, ParticalType::Sand);
+                        bench_spawn_chunk(&mut world, cx, cy, pillar_x + 1, ly, ParticalType::Sand);
+                    }
+                    bench_spawn_chunk(&mut world, cx, cy, pillar_x - 1, 5, ParticalType::Plant);
+                    bench_spawn_chunk(&mut world, cx, cy, pillar_x + 2, 5, ParticalType::Plant);
+                }
+                // --- plant bed beside the tree: dry fuel for the slow fire ---
+                for ly in 7..10i32 {
+                    for lx in 26..29i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Plant);
+                    }
+                }
+                // --- static plant posts high on the east shore: no water or
+                // sand neighbour, so they never grow; far from the tree fire
+                // and the acid pour, so they never burn or dissolve — a plant
+                // reserve that survives to the end of the run. ---
+                for ly in 10..13i32 {
+                    for lx in 24..26i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Plant);
+                    }
+                }
+                // --- rock rack (acid food) over the west shore: a sparse
+                // static grid the rack pour seeps through, dissolving on
+                // contact until the acid is consumed. ---
+                for ly in 6..11i32 {
+                    for lx in 2..8i32 {
+                        if (lx * 3 + ly * 5 + cx * 7 + cy * 11) % 7 < 2 {
+                            bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Rock);
+                        }
+                    }
+                }
+                // --- acid pour onto the rack: active dissolving of the rack
+                // and shore, consumed over a few hundred ticks. (An earlier
+                // second pour sat on the open water surface and crept across
+                // the basin, but acid that creeps to the edges dissolves the
+                // shore and floor and seeps into the dry chunks, where it eats
+                // the rock vaults — so the surface pour is gone; the sealed
+                // pocket below and this local rack pour are the acid budget.) ---
+                for ly in 11..13i32 {
+                    for lx in 2..7i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Acid);
+                    }
+                }
+                // --- lava drops above the basin (clear columns): they fall into
+                // the water over the first ~20 ticks, cooling to rock + steam ---
+                for ly in 17..19i32 {
+                    for lx in 12..14i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Lava);
+                    }
+                }
+                // --- shore lava: lands on the sand shelf and oozes toward the
+                // basin, dripping into the water — and across the chunk boundary
+                // into the neighbouring dry chunk's oil field ---
+                bench_spawn_chunk(&mut world, cx, cy, 25, 9, ParticalType::Lava);
+                bench_spawn_chunk(&mut world, cx, cy, 26, 14, ParticalType::Lava);
+                // --- two gunpowder piles buried under the floor: fire burns
+                // the surface but never reaches rows 1..2, so the fuses burn
+                // down untouched. The lx 26 pile is lit (fuse ~1500): it
+                // detonates mid-run, cratering the floor and dropping the
+                // shore kit into it. The lx 18 pile is an inert reserve (fuse
+                // 6000 > run length): it never detonates, so gunpowder survives
+                // to the end. It sits > 6 cells from the lit pile, out of the
+                // blast's chain-fuse reach. ---
+                for ly in 1..3i32 {
+                    bench_spawn_fused(&mut world, cx, cy, 26, ly, ParticalType::Gunpowder, 1500);
+                    bench_spawn_fused(&mut world, cx, cy, 18, ly, ParticalType::Gunpowder, 6000);
+                }
+                // --- wood tree on the east shore + two fire sparks: the tree
+                // and the plant bed burn slowly (2 %/tick), well clear of the
+                // water (rows 4..5), so the fire is not snuffed ---
+                for ly in 6..14i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, 29, ly, ParticalType::Wood);
+                }
+                bench_spawn_chunk(&mut world, cx, cy, 30, 6, ParticalType::Fire);
+                bench_spawn_chunk(&mut world, cx, cy, 28, 10, ParticalType::Fire);
+                // --- smoke puffs ---
+                bench_spawn_chunk(&mut world, cx, cy, 6, 15, ParticalType::Smoke);
+                bench_spawn_chunk(&mut world, cx, cy, 18, 20, ParticalType::Smoke);
+                bench_spawn_chunk(&mut world, cx, cy, 24, 17, ParticalType::Smoke);
+            } else {
+                // --- floor: rock keel at row 0 (see the wet-chunk note), then
+                // deep sand rows 1..4 ---
+                for lx in 0..CHUNK_SIZE as i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, lx, 0, ParticalType::Rock);
+                }
+                for ly in 1..5i32 {
+                    for lx in 0..CHUNK_SIZE as i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Sand);
+                    }
+                }
+                // --- rock-sealed oil capsule (columns 20..23, rows 1..2): an
+                // oil block walled in by the vault's east wall, rock and the
+                // keel. With no sand neighbour the oil can never soak away, and
+                // with rock above it it can never ooze out — buried oil migrates
+                // up through the bed and burns, but a sealed capsule is static
+                // and survives to the end of the run. (The late lx 28 blast
+                // craters the capsule's east rock side, but the oil stays put:
+                // nothing makes it flow into open air.) ---
+                for ly in 1..3i32 {
+                    for lx in 20..24i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Oil);
+                    }
+                }
+                for ly in 1..3i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, 24, ly, ParticalType::Rock);
+                }
+                for lx in 20..24i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, lx, 3, ParticalType::Rock);
+                }
+                // --- oil slick scattered on the sand surface: disconnected
+                // cells only ignite when a fire or oozy lava front reaches
+                // them, so the slick burns in staggered pulses instead of all
+                // at once. Oil also soaks into the sand (5 %/tick), turning
+                // the floor beneath the field into slow-burning fuel. ---
+                for lx in 2..30i32 {
+                    if (lx * 5 + cx * 3 + cy * 7) % 4 == 0 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, 6, ParticalType::Oil);
+                    }
+                }
+                // --- two poured oil pools: the fast, early burn (a spark
+                // lights them within a few ticks) ---
+                for ly in 6..8i32 {
+                    for lx in 3..8i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Oil);
+                    }
+                    for lx in 28..31i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Oil);
+                    }
+                }
+                // --- wood palisades: the slow-burn backbone (2 %/tick spread).
+                // They catch from the sparks, the pool fires, blast fire balls
+                // and oozing lava at different times, and burn for hundreds of
+                // ticks each, so wood fire carries well into the run. ---
+                for ly in 6..11i32 {
+                    for palisade_x in [10i32, 20, 26] {
+                        bench_spawn_chunk(&mut world, cx, cy, palisade_x, ly, ParticalType::Wood);
+                        bench_spawn_chunk(&mut world, cx, cy, palisade_x + 1, ly, ParticalType::Wood);
+                    }
+                }
+                // --- three gunpowder piles buried under the floor, scheduled
+                // across the run: the lx 4 pile is lit (fuse ~400, early-mid
+                // run), the lx 28 pile is lit late (fuse ~4000, final stretch),
+                // and the lx 16 pile is an inert reserve (fuse 6000 > run
+                // length) that never detonates, so gunpowder survives to the
+                // end. All three are buried at rows 1..2 in the sand bed: fire
+                // can never reach them early, so the fuse schedule holds, and
+                // with no air neighbour a buried cell cannot slide around —
+                // gunpowder spreads like sand, and a spreading reserve could
+                // wander into a lit pile's chain-fuse radius and detonate. The
+                // blasts crater the floor and drop the surface kit into it.
+                // ---
+                for ly in 1..3i32 {
+                    bench_spawn_fused(&mut world, cx, cy, 4, ly, ParticalType::Gunpowder, 400);
+                    bench_spawn_fused(&mut world, cx, cy, 28, ly, ParticalType::Gunpowder, 4000);
+                    bench_spawn_fused(&mut world, cx, cy, 11, ly, ParticalType::Gunpowder, 6000);
+                }
+                // --- sealed rock vault (columns 15..18), keel-based: walls at
+                // lx 14 and 19 (rows 1..9) plus a roof at row 10 hold a lava
+                // block resting directly on the keel. The keel is the world
+                // floor (solid), so the contained lava physically cannot
+                // escape downwards; an earlier design stacked the lava on a
+                // wood layer over the sand floor, and the lava eventually
+                // broke through the floor and flooded the bed. The roof also
+                // keeps the blast craters' cross-boundary water (which seeps
+                // through the floor in the later runs) from reaching the lava.
+                // ---
+                for ly in 1..10i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, 14, ly, ParticalType::Rock);
+                    bench_spawn_chunk(&mut world, cx, cy, 19, ly, ParticalType::Rock);
+                }
+                for lx in 14..20i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, lx, 10, ParticalType::Rock);
+                }
+                for ly in 1..5i32 {
+                    for lx in 15..19i32 {
+                        bench_spawn_chunk(&mut world, cx, cy, lx, ly, ParticalType::Lava);
+                    }
+                }
+                // --- wood tree on the west side, next to a fire spark ---
+                for ly in 6..14i32 {
+                    bench_spawn_chunk(&mut world, cx, cy, 1, ly, ParticalType::Wood);
+                }
+                // --- fire sparks: one beside the tree and west pool, one beside
+                // the east palisade and pool. They ignite their neighbours
+                // within a few ticks; the pool fires and blast fire balls then
+                // chase the slick, and the wood creep carries ignition onward. ---
+                bench_spawn_chunk(&mut world, cx, cy, 2, 6, ParticalType::Fire);
+                bench_spawn_chunk(&mut world, cx, cy, 28, 6, ParticalType::Fire);
+                // --- smoke puffs ---
+                bench_spawn_chunk(&mut world, cx, cy, 7, 16, ParticalType::Smoke);
+                bench_spawn_chunk(&mut world, cx, cy, 17, 22, ParticalType::Smoke);
+                bench_spawn_chunk(&mut world, cx, cy, 23, 18, ParticalType::Smoke);
+            }
+        }
+    }
+
+    world
+}
+
 /// Baseline replica of the pre-optimisation engine tick, used only by the
 /// baseline benchmark for a same-machine, same-profile before/after figure.
 ///
@@ -3569,6 +3908,98 @@ fn perf_bench_busy_world() {
         "busy-world tick regressed past the coarse guard: {:.3} ms/tick",
         ms_per_tick
     );
+}
+
+/// Print a whole-world census of all 12 element types under `label`.
+#[cfg(test)]
+fn print_element_census(label: &str, world: &World) {
+    eprintln!("perf_bench_busy_all_elements {label} census:");
+    for t in [
+        ParticalType::Air,
+        ParticalType::Sand,
+        ParticalType::Rock,
+        ParticalType::Water,
+        ParticalType::Wood,
+        ParticalType::Fire,
+        ParticalType::Smoke,
+        ParticalType::Oil,
+        ParticalType::Gunpowder,
+        ParticalType::Lava,
+        ParticalType::Acid,
+        ParticalType::Plant,
+    ] {
+        eprintln!("  {:<10} {}", t.name(), count_type(world, t));
+    }
+}
+
+/// All-element throughput: the same 208-chunk, ~52k-particle scale as
+/// `perf_bench_busy_world`, but every one of the 12 elements is placed and
+/// arranged (see [`build_all_elements_world`]) so the Phase 2 reactions — oil
+/// fires, gunpowder chains, lava flows and cooling, acid baths, plant growth
+/// and burning — keep running for a good part of the tick budget instead of
+/// finishing in the first stretch.
+///
+/// This bench only measures and prints: **no performance limit is encoded
+/// here**. The coordinator compares the average ms/tick against the 2.0 ms
+/// budget, and reads the slowest-single-step and end-state census lines to
+/// check that the reactive mix survived the run.
+#[test]
+#[ignore]
+fn perf_bench_busy_all_elements() {
+    eprintln!("power throttling disabled: {}", disable_power_throttling());
+    use std::time::Instant;
+
+    const CHUNKS_X: i32 = 16;
+    const CHUNKS_Y: i32 = 13; // 208 chunks
+
+    // Same tick budget as the other benches: TICKS env override, 5000 default.
+    let ticks: u32 = match std::env::var("TICKS") {
+        Ok(v) => v.trim().parse().unwrap_or_else(|_| {
+            panic!("perf_bench_busy_all_elements: TICKS env var is not a number: {v:?}")
+        }),
+        Err(_) => 5000,
+    };
+
+    let mut world = build_all_elements_world();
+
+    eprintln!(
+        "perf_bench_busy_all_elements: {} chunks, TICKS={ticks}",
+        CHUNKS_X * CHUNKS_Y
+    );
+    print_element_census("initial", &world);
+
+    // Warm-up ticks: rayon pool spin-up, page faults, cache warming.
+    for _ in 0..5 {
+        update(&mut world);
+    }
+
+    // Time every tick individually as well as the whole run: a large gunpowder
+    // blast or a field of plants growing could hide in the average, so the
+    // slowest single step is reported next to the average.
+    let mut worst_ms = 0.0f64;
+    let mut worst_tick = 0u32;
+    let start = Instant::now();
+    for tick in 0..ticks {
+        let t0 = Instant::now();
+        update(&mut world);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if dt_ms > worst_ms {
+            worst_ms = dt_ms;
+            worst_tick = tick;
+        }
+    }
+    let elapsed = start.elapsed();
+
+    let ms_per_tick = elapsed.as_secs_f64() * 1000.0 / ticks as f64;
+    eprintln!(
+        "perf_bench_busy_all_elements: {:.3} ms/tick over {} ticks ({:.2?} total)",
+        ms_per_tick, ticks, elapsed
+    );
+    eprintln!(
+        "perf_bench_busy_all_elements: slowest single step {:.3} ms (tick {})",
+        worst_ms, worst_tick
+    );
+    print_element_census("end-state", &world);
 }
 
 /// Empty-world overhead: 208 all-Air chunks. Measures the pure per-chunk
