@@ -18,7 +18,8 @@ pub use powder::game::runs::{
     BLAST_BASIN_WALL_X, BLAST_BASIN_WALL_Y0, BLAST_BASIN_WALL_Y1, BLAST_CISTERN_H, BLAST_CISTERN_W,
     BLAST_CISTERN_X, BLAST_CISTERN_Y, BLAST_RESERVOIR_H, BLAST_RESERVOIR_W, BLAST_RESERVOIR_X,
     BLAST_RESERVOIR_Y, BLAST_RIDGE_W, BLAST_RIDGE_X, BLAST_RIDGE_Y0, BLAST_RIDGE_Y1,
-    GREEN_CLOG_BASIN_WALL_X, GREEN_CLOG_BASIN_WALL_Y0, GREEN_CLOG_BASIN_WALL_Y1,
+    DAM_LAKE_H, DAM_LAKE_W, DAM_LAKE_X, DAM_LAKE_Y, DAM_MOUTH_X, DAM_MOUTH_Y0, DAM_MOUTH_Y1,
+    DAM_TUNNEL_X1, GREEN_CLOG_BASIN_WALL_X, GREEN_CLOG_BASIN_WALL_Y0, GREEN_CLOG_BASIN_WALL_Y1,
     GREEN_CLOG_CISTERN_H, GREEN_CLOG_CISTERN_W, GREEN_CLOG_CISTERN_X, GREEN_CLOG_CISTERN_Y,
     GREEN_CLOG_RESERVOIR_H, GREEN_CLOG_RESERVOIR_W, GREEN_CLOG_RESERVOIR_X, GREEN_CLOG_RESERVOIR_Y,
     GREEN_CLOG_W, GREEN_CLOG_X, GREEN_CLOG_Y0, GREEN_CLOG_Y1, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W,
@@ -94,6 +95,11 @@ fn bedrock(g: &mut Grid) {
 // ---------------------------------------------------------------------------
 // L1 — First Rain (zone_fill): water flows downhill and pools; quotas are
 // limited; sand can dam/channel.
+//
+// Clarity pass (chapter-1 rework): the zone carries the display label
+// "Catch Basin" and the level carries a plain `goal_sentence` — the HUD never
+// quotes the internal zone id. The zone (y 4–20) reaches above the
+// palette-bar band (y 0–13), and the pour solution is unchanged.
 // ---------------------------------------------------------------------------
 
 pub fn first_rain() -> LevelFile {
@@ -131,14 +137,17 @@ pub fn first_rain() -> LevelFile {
             y: 4,
             w: 50,
             h: 16,
-            label: None,
+            label: Some("Catch Basin".into()),
         }],
         goal: Goal::ZoneFill {
             zone: "outlet".into(),
             element: "Water".into(),
             need: 40,
         },
-        goal_sentence: None,
+        goal_sentence: Some(
+            "The basin sits dry on the right. Pour water into the catch basin and let it pool deep."
+                .into(),
+        ),
         palette: vec![
             PaletteEntry::new("Water", 60),
             PaletteEntry::new("Sand", 20),
@@ -166,6 +175,13 @@ pub fn first_rain() -> LevelFile {
 // reach it. Each threatened column gets a three-cell fire line across its base
 // (one fire per column can fail to catch — 2 %/tick spread — making the lose
 // condition probabilistic; a full base line makes it near-certain).
+//
+// Clarity pass (chapter-1 rework): fixed-tick stars measured nothing — every
+// win settles at tick 1000 — so the win is rated by the wood still standing
+// at the win tick: `survival_stars` (one = min_count 300: every win earns at
+// least 1★; three = 365 of the 375 starting cells: a near-pristine snuff —
+// the scripted two-line snuff loses no wood at all). The firefight and the
+// puzzle are unchanged.
 // ---------------------------------------------------------------------------
 
 pub const GROVE_COLUMNS: [i32; 5] = [60, 130, 200, 270, 340];
@@ -199,7 +215,10 @@ pub fn the_grove() -> LevelFile {
             min_count: 300,
             until_tick: 1000,
         },
-        goal_sentence: None,
+        goal_sentence: Some(
+            "Fires are lit under two grove columns. Snuff them with water before the wood burns away."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Water", 25)],
         par_ticks: 1000,
         stars: Stars {
@@ -207,7 +226,11 @@ pub fn the_grove() -> LevelFile {
             two: 1100,
             three: 1000,
         },
-        survival_stars: None,
+        survival_stars: Some(SurvivalStars {
+            one: 300,
+            two: 340,
+            three: 365,
+        }),
     }
 }
 
@@ -227,6 +250,11 @@ pub fn the_grove() -> LevelFile {
 // and the five-fire quota still poses the coverage puzzle (every stack needs
 // a fire; misplace one and EraseAll fails). `pyre_spec_grid` keeps the brief's
 // original geometry for the `--pyre-spec` baseline that documents the retune.
+//
+// Clarity pass (chapter-1 rework): a plain `goal_sentence` replaces the
+// generated objective. The tick stars stay — EraseAll is a speed goal, so
+// ticks rate it meaningfully (the scripted ignition burns all 330 cells by
+// tick 290, par 800). The five-fire coverage puzzle is unchanged.
 // ---------------------------------------------------------------------------
 
 /// Five pyre stack centres (x). Each stack is a solid wood block 11 wide ×
@@ -234,10 +262,9 @@ pub fn the_grove() -> LevelFile {
 /// par (single-file wood chains at 2 %/tick cannot be relied on — see the
 /// design notes in levels/README.md).
 pub const PYRE_STACK_CENTRES: [i32; 5] = [90, 170, 250, 330, 410];
-/// Ignition points for the playtest script: the centre of each stack — one
-/// fire per pyre, which is exactly the coverage puzzle (misplace a fire and
-/// that pyre survives).
-pub const PYRE_FIRE_POINTS: [(i32, i32); 5] = [(90, 6), (170, 6), (250, 6), (330, 6), (410, 6)];
+// The ignition points live with the shared winning-run script
+// (`powder::game::runs::PYRE_FIRE_POINTS`) — the playtest drives that same
+// script, so the solution and the puzzle can never disagree.
 
 pub fn pyre_grid() -> Grid {
     let mut g = Grid::new(500, 250);
@@ -260,7 +287,10 @@ pub fn pyre() -> LevelFile {
         goal: Goal::EraseAll {
             element: "Wood".into(),
         },
-        goal_sentence: None,
+        goal_sentence: Some(
+            "Five pyres stand in the field. Light one fire on each and let every stack burn to ash."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Fire", 5)],
         par_ticks: 800,
         stars: Stars {
@@ -299,20 +329,26 @@ pub const PYRE_SPEC_FIRE_POINTS: [(i32, i32); 5] =
 //
 // Design note (tuned vs. the brief): the brief's lake is sealed by full rock
 // walls at x 20 and x 150 up to y 44 with the water surface at y 40 — nothing
-// can leak, so the contain goal is won with zero action. The right wall here
-// carries a breach (open cells y 26–39) near the water line: the lake drains
-// through it onto the sand slope and creeps toward the protected zone. The
-// player spends the wood/rock quota on a dam wall before the water arrives.
+// can leak, so the contain goal is won with zero action. The shipped right
+// wall carries the conduit mouth (open cells y 4–28) instead: the lake drains
+// through it into the enclosed conduit and out at x 400 toward the protected
+// zone (see the in-builder notes and `levelgen playtest --dam-sweep`). The
+// player plugs the mouth with the wood/rock quota before the water arrives.
+//
+// Clarity pass (chapter-1 rework): the zone carries the display label "Sand
+// Flats" and the level a plain `goal_sentence` — no internal id in the HUD.
+// Fixed-tick stars measured nothing — every win settles at tick 800 — so the
+// win is rated by the lake body still held at the win tick: `survival_stars`
+// (water contained, thresholds read off the `levelgen playtest --plug-sweep`
+// curve: plug t0 holds 4773, the shipped t20 plug holds 4599, the latest
+// winning plugs (~t150–200) hold ~4250–4300). The mouth plug and the puzzle
+// are unchanged.
 // ---------------------------------------------------------------------------
 
-/// Conduit mouth in the lake's right wall (the only leak). Height is the
-/// tuning knob: tall enough that the conduit holds most of the lake (fill
-/// time = the player's reaction window), short enough that the lake overflows
-/// it and reaches the zone inside `until_tick`.
-pub const DAM_MOUTH_Y0: i32 = 4;
-pub const DAM_MOUTH_Y1: i32 = 28;
-/// Conduit: x 151–399, interior y 4–28, rock roof y 29–31.
-pub const DAM_TUNNEL_X1: i32 = 399;
+// The mouth/conduit/lake geometry lives with the shared winning-run script
+// (`powder::game::runs`: DAM_MOUTH_*, DAM_TUNNEL_X1, DAM_LAKE_*) — the
+// builder and the solution read the same constants, so terrain and star rule
+// can never disagree about where the lake is.
 
 pub fn the_dam() -> LevelFile {
     let mut g = Grid::new(500, 250);
@@ -324,17 +360,18 @@ pub fn the_dam() -> LevelFile {
     }
     // Right lake wall with the conduit mouth (y 4–28) — the only leak.
     for y in 0..DAM_MOUTH_Y0 {
-        g.set(150, y, ParticalType::Rock);
+        g.set(DAM_MOUTH_X, y, ParticalType::Rock);
     }
     for y in DAM_MOUTH_Y1 + 1..=44 {
-        g.set(150, y, ParticalType::Rock);
+        g.set(DAM_MOUTH_X, y, ParticalType::Rock);
     }
-    // Lake: x 21–149 filled with water y 4–40.
-    g.fill_rect(21, 4, 129, 37, ParticalType::Water);
+    // Lake: x 21–149 filled with water y 4–40 (the shared DAM_LAKE_* rect —
+    // the Contain star rule rates the win by this body's survival).
+    g.fill_rect(DAM_LAKE_X, DAM_LAKE_Y, DAM_LAKE_W, DAM_LAKE_H, ParticalType::Water);
 
     // Rock conduit (tuned design — see levels/README.md): the lake drains
-    // through the mouth into an enclosed tunnel (interior y 4–20, rock roof
-    // y 21–23, x 151–399). A full lake floods any open terrain at ~5 cells/tick
+    // through the mouth into an enclosed tunnel (interior y 4–28, rock roof
+    // y 29–31, x 151–399). A full lake floods any open terrain at ~5 cells/tick
     // no matter how small the breach (measured by `levelgen playtest
     // --dam-sweep`), and any enclosure tall enough to hold the lake would never
     // overflow — so the conduit gives the Contain goal real semantics: the
@@ -342,7 +379,7 @@ pub fn the_dam() -> LevelFile {
     // player plugs the mouth (or walls the tunnel) before it fills; water
     // pressure finds gaps in a partial plug.
     for y in DAM_MOUTH_Y1 + 1..=DAM_MOUTH_Y1 + 3 {
-        for x in 151..=DAM_TUNNEL_X1 {
+        for x in DAM_MOUTH_X + 1..=DAM_TUNNEL_X1 {
             g.set(x, y, ParticalType::Rock);
         }
     }
@@ -368,14 +405,17 @@ pub fn the_dam() -> LevelFile {
             y: 4,
             w: 60,
             h: 30,
-            label: None,
+            label: Some("Sand Flats".into()),
         }],
         goal: Goal::Contain {
             element: "Water".into(),
             zone: "protected".into(),
             until_tick: 800,
         },
-        goal_sentence: None,
+        goal_sentence: Some(
+            "The lake is draining. Plug the conduit mouth with rock before the water floods the sand flats."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Wood", 40), PaletteEntry::new("Rock", 30)],
         par_ticks: 800,
         stars: Stars {
@@ -383,7 +423,11 @@ pub fn the_dam() -> LevelFile {
             two: 900,
             three: 800,
         },
-        survival_stars: None,
+        survival_stars: Some(SurvivalStars {
+            one: 4000,
+            two: 4400,
+            three: 4650,
+        }),
     }
 }
 

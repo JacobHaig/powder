@@ -1046,6 +1046,7 @@
       "until_tick": 1000
     }
   },
+  "goal_sentence": "Fires are lit under two grove columns. Snuff them with water before the wood burns away.",
   "palette": [
     {
       "element": "Water",
@@ -1057,5 +1058,10 @@
     "one": 1200,
     "two": 1100,
     "three": 1000
+  },
+  "survival_stars": {
+    "one": 300,
+    "two": 340,
+    "three": 365
   }
 }

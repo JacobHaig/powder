@@ -612,7 +612,8 @@
       "x": 400,
       "y": 4,
       "w": 60,
-      "h": 30
+      "h": 30,
+      "label": "Sand Flats"
     }
   ],
   "goal": {
@@ -622,6 +623,7 @@
       "until_tick": 800
     }
   },
+  "goal_sentence": "The lake is draining. Plug the conduit mouth with rock before the water floods the sand flats.",
   "palette": [
     {
       "element": "Wood",
@@ -637,5 +639,10 @@
     "one": 1000,
     "two": 900,
     "three": 800
+  },
+  "survival_stars": {
+    "one": 4000,
+    "two": 4400,
+    "three": 4650
   }
 }

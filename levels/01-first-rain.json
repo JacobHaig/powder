@@ -2516,7 +2516,8 @@
       "x": 430,
       "y": 4,
       "w": 50,
-      "h": 16
+      "h": 16,
+      "label": "Catch Basin"
     }
   ],
   "goal": {
@@ -2526,6 +2527,7 @@
       "need": 40
     }
   },
+  "goal_sentence": "The basin sits dry on the right. Pour water into the catch basin and let it pool deep.",
   "palette": [
     {
       "element": "Water",

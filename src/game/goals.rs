@@ -153,7 +153,7 @@ pub enum GoalOutcome {
 /// Note: for fixed-tick goals (`KeepAlive`, `Contain`) every win settles at
 /// the same tick, so tick thresholds alone cannot rate skill — such levels
 /// may carry a [`SurvivalStars`] table instead (the level's `survival_stars`
-/// field).
+/// field), which the shell rates by the preserved count.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StarThresholds {
     pub one: u32,
@@ -161,13 +161,15 @@ pub struct StarThresholds {
     pub three: u32,
 }
 
-/// Minimum-count thresholds for rating a fixed-tick (`KeepAlive`) win by
-/// *how cleanly the goal was met* instead of by ticks: at the win tick the
-/// protected element's surviving count is compared against these. A win
-/// already guarantees `min_count` survivors, so `one` should sit at (or just
-/// above) `min_count` — every win then earns at least 1★, while a near-pristine
-/// defence (almost nothing lost) earns 3★. Stars reflect skill, not mere
-/// survival.
+/// Minimum-count thresholds for rating a fixed-tick survival win
+/// (`KeepAlive` / `Contain`) by *how cleanly the goal was met* instead of by
+/// ticks: at the win tick the preserved element's count is compared against
+/// these. A `KeepAlive` win already guarantees `min_count` survivors, so
+/// `one` should sit at (or just above) `min_count`; a `Contain` win has no
+/// `min_count`, so its thresholds are absolute preserved-count minimums (the
+/// Dam rates the lake body still held). Either way every win earns at least
+/// 1★, while a near-pristine defence (almost nothing lost) earns 3★. Stars
+/// reflect skill, not mere survival.
 ///
 /// Award rule (shell side): 3★ if count ≥ `three`, 2★ if count ≥ `two`,
 /// otherwise 1★.

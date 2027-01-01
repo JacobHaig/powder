@@ -89,9 +89,10 @@ pub struct Level {
     /// Par tick count for scoring reference.
     pub par_ticks: u32,
     pub stars: StarThresholds,
-    /// Optional star table for fixed-tick (`KeepAlive`) goals: rates the win
-    /// by how many protected cells survived at the win tick instead of by
-    /// ticks (see [`SurvivalStars`]). Absent ⇒ the tick + quota-slack rule.
+    /// Optional star table for fixed-tick survival goals (`KeepAlive` /
+    /// `Contain`): rates the win by how much of the protected element was
+    /// preserved at the win tick instead of by ticks (see [`SurvivalStars`]).
+    /// Absent ⇒ the tick + quota-slack rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survival_stars: Option<SurvivalStars>,
 }
@@ -272,9 +273,9 @@ fn validate(level: &Level) -> Result<(), LevelError> {
     }
 
     // Survival-star table: ordered minimums (one ≤ two ≤ three). Only
-    // meaningful with a KeepAlive goal, but a mismatch there is a design
-    // error the authoring-side validator catches; here we only check the
-    // ordering.
+    // meaningful with a fixed-tick survival goal (KeepAlive / Contain), but a
+    // mismatch there is a design error the authoring-side validator catches;
+    // here we only check the ordering.
     if let Some(ss) = &level.survival_stars {
         if !(ss.one <= ss.two && ss.two <= ss.three) {
             return Err(LevelError::BadGoal(format!(

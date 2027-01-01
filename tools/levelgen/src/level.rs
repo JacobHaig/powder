@@ -52,9 +52,9 @@ pub struct LevelFile {
     pub palette: Vec<PaletteEntry>,
     pub par_ticks: u64,
     pub stars: Stars,
-    /// Optional star table for fixed-tick (`KeepAlive`) goals — rates the win
-    /// by protected cells surviving instead of by ticks. Absent ⇒ the tick +
-    /// quota-slack rule.
+    /// Optional star table for fixed-tick survival goals (`KeepAlive` /
+    /// `Contain`) — rates the win by preserved cells instead of by ticks.
+    /// Absent ⇒ the tick + quota-slack rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub survival_stars: Option<SurvivalStars>,
 }
@@ -496,7 +496,10 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
     }
 
     // Survival stars: ascending minimum surviving counts (the opposite order
-    // to the tick thresholds), and only meaningful with a KeepAlive goal.
+    // to the tick thresholds), and only meaningful with a fixed-tick survival
+    // goal (KeepAlive or Contain — both settle at `until_tick`, so the tick
+    // rule alone cannot rate them; the shell rates them by the preserved
+    // count).
     if let Some(ss) = &level.survival_stars {
         if !(ss.one <= ss.two && ss.two <= ss.three) {
             err(
@@ -519,9 +522,13 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
                     );
                 }
             }
+            Goal::Contain { .. } => {
+                // No min_count to anchor against: the thresholds are absolute
+                // preserved-count minimums (the Dam rates the lake body).
+            }
             _ => warn(
                 &mut r,
-                "survival_stars is set but the goal is not KeepAlive — the table would never be used".to_string(),
+                "survival_stars is set but the goal is neither KeepAlive nor Contain — the table would never be used".to_string(),
             ),
         }
     }

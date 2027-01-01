@@ -28,6 +28,7 @@
 
 use powder::game::goals::{GoalEvaluator, GoalOutcome, GoalSpec, StarThresholds, SurvivalStars};
 use powder::game::levels::{apply_level, load_level, Level};
+use powder::game::runs;
 use powder::map::{self, ParticalType};
 use powder::{sim, terrain, world};
 use sdl3::keyboard::Keycode;
@@ -376,11 +377,13 @@ fn award_stars(ticks: u64, stars: &StarThresholds, total_quota: u32, spent: u32)
     }
 }
 
-/// Star rule for fixed-tick `KeepAlive` wins: rate *how cleanly the goal was
-/// met* — the protected element's surviving count at the win tick — instead
-/// of the (identical-for-every-win) tick. A win already guarantees the goal's
-/// `min_count`, so every win earns at least 1★; a near-pristine defence earns
-/// 3★. See [`SurvivalStars`].
+/// Star rule for fixed-tick survival wins (`KeepAlive` / `Contain`): rate
+/// *how cleanly the goal was met* — the preserved element's count at the win
+/// tick — instead of the (identical-for-every-win) tick. A `KeepAlive` win
+/// already guarantees the goal's `min_count`; a `Contain` win's preserved
+/// body is rated against the level's absolute thresholds. Either way every
+/// win earns at least 1★; a near-pristine defence earns 3★. See
+/// [`SurvivalStars`].
 fn award_survival_stars(survived: usize, ss: &SurvivalStars) -> u8 {
     let survived = survived as u32;
     if survived >= ss.three {
@@ -401,6 +404,25 @@ fn count_element(world: &world::World, t: &ParticalType) -> usize {
         .flat_map(|chunk| chunk.cells.iter())
         .filter(|p| &p.partical_type == t)
         .count()
+}
+
+/// Count cells of `t` inside a world rect `(x, y, w, h)` — used to rate a
+/// fixed-tick `Contain` win by how much of the contained element is still
+/// held in the level's reservoir (the Dam's lake; the rect is shared via
+/// [`runs`]), not by how much of it escaped.
+fn count_element_in_rect(
+    world: &world::World,
+    rect: (i32, i32, i32, i32),
+    t: &ParticalType,
+) -> usize {
+    let (x, y, w, h) = rect;
+    let mut n = 0usize;
+    world.for_each_cell_in_rect(x, y, w, h, |_wx, _wy, p| {
+        if &p.partical_type == t {
+            n += 1;
+        }
+    });
+    n
 }
 
 /// Start campaign level `idx`: fresh deterministic board from the level data,
@@ -474,14 +496,29 @@ fn evaluate_goal(
                 .zip(camp.quota.iter())
                 .map(|(init, rem)| (*init as i32 - *rem).max(0) as u32)
                 .sum();
-            // Fixed-tick KeepAlive levels with a survival table rate the win
-            // by how many protected cells survived (skill), not by ticks —
-            // every such win settles at `until_tick`, so the tick rule alone
-            // would hand out 3★ for any win.
+            // Fixed-tick survival levels with a survival table rate the win
+            // by how much was preserved (skill), not by ticks — every such
+            // win settles at `until_tick`, so the tick rule alone would hand
+            // out 3★ for any win. KeepAlive rates the surviving protected
+            // count; Contain rates the preserved body held in the level's
+            // reservoir (the Dam's lake — geometry shared via `runs`).
             let earned = match (&level.goal, &level.survival_stars) {
                 (GoalSpec::KeepAlive { protect, .. }, Some(ss)) => {
                     award_survival_stars(count_element(world, protect), ss)
                 }
+                (GoalSpec::Contain { element, .. }, Some(ss)) => award_survival_stars(
+                    count_element_in_rect(
+                        world,
+                        (
+                            runs::DAM_LAKE_X,
+                            runs::DAM_LAKE_Y,
+                            runs::DAM_LAKE_W,
+                            runs::DAM_LAKE_H,
+                        ),
+                        element,
+                    ),
+                    ss,
+                ),
                 _ => award_stars(ticks, &level.stars, camp.total_quota, spent),
             };
             // Record: unlock the next level, keep best ticks + best stars.
