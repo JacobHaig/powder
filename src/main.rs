@@ -149,13 +149,15 @@ const SANDBOX_PALETTE: [ParticalType; 7] = [
 ];
 
 /// Representative swatch colour for an element — calmer than the
-/// per-particle jittered sim colours.
+/// per-particle jittered sim colours. Water uses the same calm blue the
+/// terrain's water renders in (see [`terrain::WATER_SWATCH`]) so the chip
+/// matches the world instead of the old strong (0, 50, 255).
 fn swatch_for(t: &ParticalType) -> [u8; 3] {
     match t {
         ParticalType::Air => [225, 225, 225],
         ParticalType::Sand => [192, 178, 128],
         ParticalType::Rock => [135, 135, 135],
-        ParticalType::Water => [0, 50, 255],
+        ParticalType::Water => terrain::WATER_SWATCH,
         ParticalType::Wood => [54, 38, 27],
         ParticalType::Fire => [226, 88, 34],
         ParticalType::Smoke => [115, 130, 118],

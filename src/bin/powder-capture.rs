@@ -82,13 +82,14 @@ const ZONE_TINTS: [[u8; 3]; 4] = [
 ];
 
 /// Representative swatch colour for an element — snapshot of the game shell's
-/// `swatch_for` (calmer than the per-particle jittered sim colours).
+/// `swatch_for` (calmer than the per-particle jittered sim colours). Water
+/// uses the terrain's calm blue so the chip matches the world's water.
 fn swatch_for(t: &ParticalType) -> [u8; 3] {
     match t {
         ParticalType::Air => [225, 225, 225],
         ParticalType::Sand => [192, 178, 128],
         ParticalType::Rock => [135, 135, 135],
-        ParticalType::Water => [0, 50, 255],
+        ParticalType::Water => terrain::WATER_SWATCH,
         ParticalType::Wood => [54, 38, 27],
         ParticalType::Fire => [226, 88, 34],
         ParticalType::Smoke => [115, 130, 118],
@@ -542,39 +543,54 @@ fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32) {
 
     let chip_y = bar_y + 4 * fs;
     let swatch = 12 * fs;
-    let mut x = pad + 8 * fs + 3 * fs; // leave room for the hotkey glyph
+    // One chip lays out as [hotkey][gap][swatch][gap][label]. The gap between
+    // chips (`chip_gap`) is deliberately much wider than the gap binding a
+    // hotkey to its own swatch, so each number reads as belonging to the
+    // swatch+name that follows it instead of standing midway between the word
+    // before it and its own colour. The gap is capped at `CHIP_GAP_MAX` but
+    // shrinks to whatever the image width allows, so a narrow (scale 1)
+    // capture never runs the last chip off the edge.
+    let hotkey_swatch_gap = 4 * fs;
+    let swatch_label_gap = 6 * fs;
+    const CHIP_GAP_MAX: i32 = 18;
+    // Everything a chip occupies except the gap that separates it from the next
+    // one: hotkey glyph, the two inner gaps, and the swatch.
+    let within_chip = 8 * fs + hotkey_swatch_gap + swatch + swatch_label_gap;
+    let sum_labels: i32 = hud.chips.iter().map(|c| text_width(&c.label, fs)).sum();
+    let n = hud.chips.len() as i32;
+    let chip_gap = if n > 1 {
+        // Solve `pad + n*within_chip + sum_labels + (n-1)*chip_gap <= iw - pad`
+        // for the largest chip_gap that still leaves the last label on-image.
+        let avail = iw - 2 * pad - n * within_chip - sum_labels;
+        (avail / (n - 1)).clamp(2 * fs, CHIP_GAP_MAX * fs)
+    } else {
+        CHIP_GAP_MAX * fs
+    };
+    let mut x = pad;
     for (i, chip) in hud.chips.iter().enumerate() {
-        let start_x = x - 8 * fs - 3 * fs;
+        let chip_x = x;
         // Hotkey glyph.
-        img.draw_text(
-            chip.hotkey,
-            x - 8 * fs - 3 * fs,
-            chip_y,
-            [255, 255, 255],
-            fs,
-        );
+        img.draw_text(chip.hotkey, chip_x, chip_y, [255, 255, 255], fs);
+        x += 8 * fs + hotkey_swatch_gap;
         // Swatch with a dark border.
         img.blend_rect(x, chip_y, swatch, swatch, chip.color, 255);
         img.outline_rect(x, chip_y, swatch, swatch, [20, 20, 20]);
-        x += swatch + 4 * fs;
+        x += swatch + swatch_label_gap;
         // Label.
         img.draw_text(&chip.label, x, chip_y, [255, 255, 255], fs);
-        let label_w = text_width(&chip.label, fs);
-        // Space each entry clearly from the next: the advance leaves room for
-        // the following chip's hotkey, and the highlight box (below) ends at
-        // this chip's label instead of running into the next hotkey glyph —
-        // the "1 Sand" frame used to touch the "2" of Rock.
-        x += label_w + 16 * fs;
+        x += text_width(&chip.label, fs);
         if i == hud.selected {
-            // Re-draw the highlight box now that the full extent is known.
+            // Highlight the whole chip (hotkey through label) with a little
+            // padding, stopping well short of the next chip's number.
             img.outline_rect(
-                start_x - 2 * fs,
+                chip_x - 2 * fs,
                 chip_y - 2 * fs,
-                x - 8 * fs - start_x - 6 * fs,
+                (x - chip_x) + 4 * fs,
                 swatch + 4 * fs,
                 [255, 255, 255],
             );
         }
+        x += chip_gap;
     }
 }
 
