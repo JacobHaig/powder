@@ -3694,7 +3694,14 @@ fn build_all_elements_world() -> World {
                 for ly in 6..11i32 {
                     for palisade_x in [10i32, 20, 26] {
                         bench_spawn_chunk(&mut world, cx, cy, palisade_x, ly, ParticalType::Wood);
-                        bench_spawn_chunk(&mut world, cx, cy, palisade_x + 1, ly, ParticalType::Wood);
+                        bench_spawn_chunk(
+                            &mut world,
+                            cx,
+                            cy,
+                            palisade_x + 1,
+                            ly,
+                            ParticalType::Wood,
+                        );
                     }
                 }
                 // --- three gunpowder piles buried under the floor, scheduled
