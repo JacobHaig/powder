@@ -45,6 +45,7 @@
 //!
 //! ```text
 //! powder-capture --level <n>      [--ticks N] [--out shot.bmp] [--scale S]
+//! powder-capture --level <n> --paused-start --out shot.bmp [--scale S]
 //! powder-capture --level-file <path> [--ticks N] --out shot.bmp
 //! powder-capture --level <n>|--level-file <path> --win-run --out PREFIX.bmp
 //! powder-capture --sandbox [--seed S] [--ticks N] --out shot.bmp
@@ -71,11 +72,20 @@
 //! unless the run ends on `GoalOutcome::Won` — a progression shot that does
 //! not end on a win is a bug, not a deliverable.
 //!
+//! `--paused-start` renders the level's opening pause — the paused-start UX
+//! the game shell gives every campaign level: the pristine tick-0 board with
+//! the PAUSED indicator and the campaign placement hint
+//! (`powder::game::campaign::PAUSE_HINT` — the same constant the shell
+//! draws, so the picture cannot drift from the game) centred under the top
+//! bar. Requires `--level`/`--level-file`; combine with neither `--win-run`,
+//! `--ticks`, `--paint` nor `--sandbox`.
+//!
 //! Exit codes: 0 success, 1 runtime error, 2 usage error.
 
 use std::path::{Path, PathBuf};
 
 use powder::chunk::{Chunk, CHUNK_SIZE};
+use powder::game::campaign::PAUSE_HINT;
 use powder::game::goals::{GoalEvaluator, GoalOutcome};
 use powder::game::layout;
 use powder::game::levels::{apply_level, load_level, Level};
@@ -556,6 +566,13 @@ struct HudInfo {
     par_ticks: Option<u32>,
     chips: Vec<Chip>,
     selected: usize,
+    /// The level sits in its opening pause (the `--paused-start` capture):
+    /// draw the PAUSED indicator under the top bar, as the game does while a
+    /// campaign level is paused before its first tick.
+    paused: bool,
+    /// The placement hint shown under PAUSED (the game's campaign opening-
+    /// pause hint, `PAUSE_HINT`); empty = no hint line.
+    hint: String,
 }
 
 /// Draw the HUD overlay onto the final (post-upscale) image. Layout is
@@ -604,6 +621,24 @@ fn draw_hud(img: &mut Image, hud: &HudInfo, fs: i32, world_h: i32) {
     if !hud.progress.is_empty() {
         let gw = text_width(&hud.progress, fs);
         img.draw_text(&hud.progress, (iw - gw) / 2, 12 * fs, [190, 190, 190], fs);
+    }
+
+    // Opening-pause overlay (the --paused-start capture): the PAUSED
+    // indicator and the campaign placement hint, centred under the top bar
+    // where the game shell draws them while a campaign level sits paused
+    // before its first tick (render::draw_hud_top). Colours mirror the game
+    // verbatim: PAUSED in pale yellow, the hint in the objective amber. The
+    // hint text is the library's PAUSE_HINT — the same constant the game
+    // draws, so the picture cannot drift from the game.
+    if hud.paused {
+        const P: &str = "PAUSED";
+        let pw = text_width(P, fs);
+        let py = top_h + 4 * fs;
+        img.draw_text(P, (iw - pw) / 2, py, [255, 255, 120], fs);
+        if !hud.hint.is_empty() {
+            let hw = text_width(&hud.hint, fs);
+            img.draw_text(&hud.hint, (iw - hw) / 2, py + 12 * fs, [255, 220, 120], fs);
+        }
     }
 
     // --- bottom bar: palette chips in the reserved band ---
@@ -778,6 +813,7 @@ struct Args {
     scale: i32,
     hud: bool,
     win_run: bool,
+    paused_start: bool,
     paints: Vec<PaintRect>,
 }
 
@@ -822,6 +858,7 @@ fn usage() -> String {
         + "\
 usage:
   powder-capture --level <n> [--ticks N] --out <path.bmp> [options]
+  powder-capture --level <n> --paused-start --out <path.bmp> [options]
   powder-capture --level-file <path> [--ticks N] --out <path.bmp> [options]
   powder-capture --sandbox [--seed N] [--ticks N] --out <path.bmp> [options]
   powder-capture --list-levels [--levels-dir DIR]
@@ -834,6 +871,12 @@ options:
                      viewport 500x236 for levels, 500x250 for sandbox)
   --scale N          nearest-neighbour upscale 1..=8 (default 1)
   --no-hud           omit the HUD overlay
+  --paused-start     capture the level's opening pause: the pristine tick-0
+                     board with the PAUSED indicator and the campaign
+                     placement hint (Place now. Space starts.) centred under
+                     the top bar — the paused-start UX the game shows.
+                     Requires --level/--level-file; combine with neither
+                     --win-run, --ticks, --paint nor --sandbox.
   --win-run          the enforced progression capture: run the level's scripted
                      winning run (powder::game::runs — the same script
                      `levelgen playtest` uses) to the win and write the start
@@ -866,6 +909,7 @@ fn parse_args() -> Result<Args, String> {
         scale: 1,
         hud: true,
         win_run: false,
+        paused_start: false,
         paints: Vec::new(),
     };
     let mut argv = std::env::args().skip(1);
@@ -914,6 +958,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--no-hud" => args.hud = false,
             "--win-run" => args.win_run = true,
+            "--paused-start" => args.paused_start = true,
             "--paint" => {
                 let v = value("--paint")?;
                 let mut it = v.split(',');
@@ -983,12 +1028,14 @@ fn reserve_palette_band(img: &Image, band_cells: i32, scale: i32) -> Image {
     out
 }
 
-/// The shared tail of both capture paths (plain `--level` and `--win-run`):
-/// reserve the palette-bar band under the upscaled world image (zone labels
-/// already drawn on it — board content) and draw the HUD overlay, its bottom
-/// bar confined to the reserved band. `level` is `None` for sandbox (no band
-/// — the game's sandbox palette bar overlays the world); `world` feeds the
-/// HUD's live goal evaluation; `sandbox_seed` only labels sandbox HUD text.
+/// The shared tail of every capture path (plain `--level`, `--win-run` and
+/// `--paused-start`): reserve the palette-bar band under the upscaled world
+/// image (zone labels already drawn on it — board content) and draw the HUD
+/// overlay, its bottom bar confined to the reserved band. `level` is `None`
+/// for sandbox (no band — the game's sandbox palette bar overlays the world);
+/// `world` feeds the HUD's live goal evaluation; `sandbox_seed` only labels
+/// sandbox HUD text; `paused_start` marks the level's opening pause (the HUD
+/// then draws the PAUSED indicator + placement hint under the top bar).
 /// The drift test `capture_matches_game_world_layout` runs this same tail,
 /// so a change here that hides world rows under the bar fails the suite.
 fn finish_capture(
@@ -998,6 +1045,7 @@ fn finish_capture(
     sandbox_seed: u64,
     scale: i32,
     hud: bool,
+    paused_start: bool,
 ) -> Image {
     let world_h = world_img.h;
     let band_cells = if level.is_some() {
@@ -1008,7 +1056,7 @@ fn finish_capture(
     let mut img = reserve_palette_band(&world_img, band_cells, scale);
     if hud {
         let fs = (scale / 2).max(1);
-        let info = build_hud(level, world, sandbox_seed);
+        let info = build_hud(level, world, sandbox_seed, paused_start);
         draw_hud(&mut img, &info, fs, world_h);
     }
     img
@@ -1030,7 +1078,7 @@ fn write_capture(
     let img = world_to_image(world, cam.0, cam.1, view.0, view.1);
     let mut img = upscale(&img, scale);
     draw_zone_labels(&mut img, lvl, cam, scale);
-    let img = finish_capture(img, &Some(lvl.clone()), world, 0, scale, hud);
+    let img = finish_capture(img, &Some(lvl.clone()), world, 0, scale, hud, false);
     let size = write_bmp(path, &img).unwrap_or_else(|e| {
         eprintln!("powder-capture: writing {}: {}", path.display(), e);
         std::process::exit(1);
@@ -1221,6 +1269,35 @@ fn main() {
     }
     let out = args.out.clone().unwrap();
 
+    // --- paused-start captures: the level's opening pause -------------------
+    // Validated up front: the mode captures the pristine tick-0 board with
+    // the PAUSED indicator + placement hint, so it is a campaign capture
+    // (--level/--level-file, already enforced by the source check above) and
+    // takes no ticks, paints, sandbox or win-run.
+    if args.paused_start {
+        if args.win_run {
+            eprintln!(
+                "powder-capture: --paused-start and --win-run are different \n\
+                 pictures — pass one or the other"
+            );
+            std::process::exit(2);
+        }
+        if args.sandbox {
+            eprintln!(
+                "powder-capture: --paused-start is a campaign capture — use it \n\
+                 without --sandbox"
+            );
+            std::process::exit(2);
+        }
+        if args.ticks != 0 || !args.paints.is_empty() {
+            eprintln!(
+                "powder-capture: --paused-start captures the pristine tick-0 \n\
+                 board — use it without --ticks and --paint"
+            );
+            std::process::exit(2);
+        }
+    }
+
     // --- winning-run captures: the enforced progression path ----------------
     if args.win_run {
         if args.sandbox || args.ticks != 0 || !args.paints.is_empty() {
@@ -1398,7 +1475,15 @@ fn main() {
     // Campaign captures reserve the palette bar's game band under the world
     // image (the game draws its bar there, over no world row); sandbox
     // captures reserve none — the game's sandbox bar overlays the world.
-    let img = finish_capture(img, &level, &world, args.seed, args.scale, args.hud);
+    let img = finish_capture(
+        img,
+        &level,
+        &world,
+        args.seed,
+        args.scale,
+        args.hud,
+        args.paused_start,
+    );
 
     // --- save + verify ---
     let size = write_bmp(&out, &img).unwrap_or_else(|e| {
@@ -1421,8 +1506,11 @@ fn main() {
 }
 
 /// Assemble the HUD information for the current capture: campaign title/
-/// objective/live goal progress, or sandbox seed info.
-fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64) -> HudInfo {
+/// objective/live goal progress, or sandbox seed info. `paused_start` marks
+/// the level's opening pause: the HUD draws the PAUSED indicator and the
+/// campaign placement hint (the library's `PAUSE_HINT` — the same constant
+/// the game shell draws) under the top bar.
+fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64, paused_start: bool) -> HudInfo {
     match level {
         Some(lvl) => {
             let mut evaluator = GoalEvaluator::new(&lvl.goal, &lvl.zones);
@@ -1455,6 +1543,12 @@ fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64) -> HudInfo
                     })
                     .collect(),
                 selected: 0,
+                paused: paused_start,
+                hint: if paused_start {
+                    PAUSE_HINT.to_string()
+                } else {
+                    String::new()
+                },
             }
         }
         None => HudInfo {
@@ -1473,6 +1567,10 @@ fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64) -> HudInfo
                 })
                 .collect(),
             selected: 0,
+            // --paused-start is rejected for sandbox before the HUD is built;
+            // a sandbox capture never shows the campaign pause overlay.
+            paused: false,
+            hint: String::new(),
         },
     }
 }
@@ -1745,8 +1843,9 @@ mod tests {
         let world_img = world_to_image(&world, cam.0, cam.1, view.0, view.1);
         let img = upscale(&world_img, scale);
         // The production tail: reserved band + HUD overlay — the same path
-        // every --level and --win-run capture runs.
-        let img = finish_capture(img, &Some(lvl), &world, 0, scale, true);
+        // every --level, --win-run and --paused-start capture runs (this test
+        // exercises the plain, non-paused tail; paused_start = false).
+        let img = finish_capture(img, &Some(lvl), &world, 0, scale, true, false);
         // Campaign capture geometry: 500 x (236 world + 14 band) cells.
         assert_eq!((img.w, img.h), (1000, 500));
         let top_band = layout::top_hud_band_cells();
@@ -1844,6 +1943,128 @@ mod tests {
                     vh,
                     vh - top_band,
                     vh
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Paused-start capture (the game's opening-pause UX)
+    // -----------------------------------------------------------------------
+
+    /// The capture side of the game's `pause_hint_uses_only_font_covered_chars`
+    /// gate: the campaign placement hint (the library's `PAUSE_HINT` — the
+    /// same constant the game shell draws) must use only characters the
+    /// capture's FONT8X8 snapshot can draw, so the paused-start picture never
+    /// shows a gap where the game shows a glyph.
+    #[test]
+    fn pause_hint_uses_only_font_covered_chars() {
+        for ch in PAUSE_HINT.chars() {
+            let rows = glyph_rows(ch);
+            assert!(
+                ch == ' ' || rows.iter().any(|&r| r != 0),
+                "PAUSE_HINT contains {:?} (U+{:04X}), which the capture's \n\
+                 FONT8X8 snapshot cannot render — the paused-start picture \n\
+                 would show a gap (an em dash shows as a gap)",
+                ch,
+                ch as u32
+            );
+        }
+    }
+
+    /// The paused-start capture path end to end: `finish_capture` with
+    /// `paused_start` draws the PAUSED indicator and the placement hint under
+    /// the top bar (the game's paused-start UX) over the pristine tick-0
+    /// board, and the overlay touches no board pixel below it. The plain
+    /// tick-0 capture (same world, `paused_start = false`) shows neither line.
+    ///
+    /// Geometry pins (scale 2 ⇒ fs = 1, campaign image 1000x500): the top bar
+    /// is 22 px; PAUSED (6 chars * 8 px = 48 wide) sits centred at x = (1000
+    /// - 48) / 2 = 476, y = 22 + 4 = 26; the hint (24 chars * 8 px = 192 wide)
+    /// sits centred at x = (1000 - 192) / 2 = 404, y = 26 + 12 = 38. Both 'P'
+    /// glyphs light their row-1 column-1 pixel ('P' row 1 = 0xF0, cols 0-3 —
+    /// the same row the game's HUD test pins): (477, 27) pale yellow and
+    /// (405, 39) objective amber, the game's verbatim colours.
+    #[test]
+    fn paused_start_capture_overlays_hint_and_paused() {
+        let lvl = probe_level();
+        let mut world = World::with_seed(0);
+        apply_level(&mut world, &lvl).expect("apply probe level");
+        let (cam, view) = campaign_framing();
+        let scale = 2;
+        let world_img = world_to_image(&world, cam.0, cam.1, view.0, view.1);
+
+        let plain = finish_capture(
+            upscale(&world_img, scale),
+            &Some(lvl.clone()),
+            &world,
+            0,
+            scale,
+            true,
+            false,
+        );
+        let paused = finish_capture(
+            upscale(&world_img, scale),
+            &Some(lvl.clone()),
+            &world,
+            0,
+            scale,
+            true,
+            true,
+        );
+
+        // Campaign geometry: 500 x (236 world + 14 band) cells at scale 2.
+        assert_eq!((plain.w, plain.h), (1000, 500));
+        assert_eq!((paused.w, paused.h), (1000, 500));
+
+        const PAUSED_RGB: [u8; 3] = [255, 255, 120];
+        const HINT_RGB: [u8; 3] = [255, 220, 120];
+
+        // The exact glyph pixels: PAUSED's 'P' at (477, 27), the hint's 'P'
+        // at (405, 39) — the game's verbatim colours.
+        assert_eq!(
+            paused.get(477, 27),
+            Some(PAUSED_RGB),
+            "the PAUSED indicator is not drawn where the game puts it"
+        );
+        assert_eq!(
+            paused.get(405, 39),
+            Some(HINT_RGB),
+            "the placement hint is not drawn where the game puts it"
+        );
+
+        // The plain tick-0 capture shows neither line anywhere in the overlay
+        // bands (the probe board is Air — the 245..255 white band — so these
+        // colours can only come from the overlay).
+        let top_h = 22; // 22 * fs, fs = 1 at scale 2
+        let overlay = top_h..top_h + 24; // PAUSED band + hint band
+        for (img, what) in [(&plain, "plain"), (&paused, "paused-start")] {
+            for y in overlay.clone() {
+                for x in 0..img.w {
+                    let px = img.get(x, y).expect("in-image");
+                    if px == PAUSED_RGB || px == HINT_RGB {
+                        assert!(
+                            what == "paused-start",
+                            "the plain capture shows a pause-overlay pixel at ({}, {})",
+                            x,
+                            y
+                        );
+                    }
+                }
+            }
+        }
+
+        // The overlay adds no pixel below the hint band: the board is
+        // untouched (the game draws PAUSED + hint over the world's top rows
+        // only; everything else is the same picture).
+        for y in top_h + 24..plain.h {
+            for x in 0..plain.w {
+                assert_eq!(
+                    plain.get(x, y),
+                    paused.get(x, y),
+                    "the pause overlay touched a board pixel at ({}, {})",
+                    x,
+                    y
                 );
             }
         }

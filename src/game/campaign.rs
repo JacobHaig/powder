@@ -16,6 +16,9 @@
 //! * [`load_campaign`] — scan `levels/*.json`, load and validate each, sort by
 //!   (chapter, filename): the campaign's level order (the index the shell, the
 //!   capture tool, and the proof harness all key levels by).
+//! * [`PAUSE_HINT`] — the campaign opening-pause hint, library-resident so
+//!   the game shell and the capture tool's paused-start picture read one
+//!   constant and can never drift.
 //!
 //! Determinism: [`start_campaign`] goes through
 //! [`levels::apply_level`] (reseed from `level.seed`) and every paint goes
@@ -30,6 +33,16 @@ use crate::game::paint::{erase_circle, paint_circle};
 use crate::game::runs;
 use crate::map::ParticalType;
 use crate::world::World;
+
+/// The campaign opening-pause hint: the line the game shell draws under the
+/// PAUSED indicator while a campaign level sits paused before its first tick
+/// ("place material now, Space starts the clock"). Library-resident single
+/// source of truth — `render::PAUSE_HINT` re-exports it for the shell, and
+/// powder-capture's `--paused-start` picture draws this same constant, so the
+/// hint can never drift between game and capture. FONT8X8-only text: the
+/// font-coverage tests (render.rs and powder-capture) fail the build on an
+/// uncovered character (the font has no em dash or arrow glyphs).
+pub const PAUSE_HINT: &str = "Place now. Space starts.";
 
 /// One in-flight campaign attempt.
 pub struct Campaign {

@@ -428,12 +428,12 @@ pub fn draw_star<T: RenderTarget>(
 pub use powder::game::layout::{HUD_BOTTOM_H, HUD_TOP_H};
 /// HUD text scale (glyphs are 8 px tall at scale 1 → 16 px here).
 const HUD_SCALE: i32 = 2;
-/// The campaign opening-pause hint, drawn under the PAUSED indicator while a
-/// campaign level sits paused before its first tick (the shell supplies it
-/// through [`HudState::hint`]). FONT8X8-only text — gated by
-/// `pause_hint_uses_only_font_covered_chars` below (the font has no em dash
-/// or arrow glyphs; an uncovered char would show as a gap).
-pub const PAUSE_HINT: &str = "Place now. Space starts.";
+// The campaign opening-pause hint lives in the library (single source of
+// truth: the shell and powder-capture's --paused-start picture both read
+// `powder::game::campaign::PAUSE_HINT`) — re-exported here so
+// `render::PAUSE_HINT` keeps resolving for the shell and for the font-
+// coverage test `pause_hint_uses_only_font_covered_chars` below.
+pub use powder::game::campaign::PAUSE_HINT;
 /// Tints cycled across goal zones so multiple zones stay distinguishable.
 const ZONE_TINTS: [[u8; 3]; 4] = [
     [80, 200, 255],  // cyan
