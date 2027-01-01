@@ -420,12 +420,12 @@ pub fn draw_star<T: RenderTarget>(
 // B2: HUD rendering (view state structs live in main.rs)
 // ---------------------------------------------------------------------------
 
-/// Height in pixels of the top HUD bar.
-const HUD_TOP_H: i32 = 48;
-/// Height in pixels of the bottom HUD bar (the palette bar). Public: the game
-/// shell reserves this band — the campaign world viewport is drawn above it,
-/// so no world cell ever renders under the bar.
-pub const HUD_BOTTOM_H: i32 = 56;
+// The HUD band heights live in the shared layout contract (`powder::game::
+// layout`) — the single source of truth the capture tool mirrors (see the
+// module docs there). Re-exported here so `render::HUD_BOTTOM_H` keeps
+// resolving for the shell: the campaign world viewport is drawn above the
+// bottom band, so no world cell ever renders under the palette bar.
+pub use powder::game::layout::{HUD_BOTTOM_H, HUD_TOP_H};
 /// HUD text scale (glyphs are 8 px tall at scale 1 → 16 px here).
 const HUD_SCALE: i32 = 2;
 /// Tints cycled across goal zones so multiple zones stay distinguishable.
@@ -446,10 +446,17 @@ fn view_scale() -> f32 {
 /// each with its player-facing label drawn inside the zone's top-left corner.
 ///
 /// Zones are y-up world rects; screen y grows downward, so a zone's top edge
-/// sits at world `y + h`. Drawn after the world texture and before the HUD
-/// bars. Zones partly or wholly outside the viewport clip naturally (SDL
-/// clips draws to the render target). A zone whose `label` is empty gets no
-/// text (the pre-label behaviour — levels without labels keep working).
+/// sits at world `y + h`. The flip runs through the *viewport* height
+/// (`hud.view_h`), never the full grid height: in campaign the viewport is
+/// the region above the reserved palette-bar band, and zones must map
+/// through the same height the world texture uses or they drift off the
+/// world content they describe (the capture tool's `draw_zones` mirrors this
+/// with the world image's height — see the drift test
+/// `capture_matches_game_world_layout`). Drawn after the world texture and
+/// before the HUD bars. Zones partly or wholly outside the viewport clip
+/// naturally (SDL clips draws to the render target). A zone whose `label` is
+/// empty gets no text (the pre-label behaviour — levels without labels keep
+/// working).
 pub fn draw_zones<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
     if hud.zones.is_empty() {
         return;
@@ -460,7 +467,7 @@ pub fn draw_zones<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
     for (i, z) in hud.zones.iter().enumerate() {
         let tint = ZONE_TINTS[i % ZONE_TINTS.len()];
         let left = (z.x as f32 - cam_x as f32) * s;
-        let top = (cam_y as f32 + map::GRID_HEIGHT as f32 - (z.y + z.h) as f32) * s;
+        let top = (cam_y as f32 + hud.view_h as f32 - (z.y + z.h) as f32) * s;
         let w = z.w as f32 * s;
         let h = z.h as f32 * s;
         // ~22 % translucent fill (game plan §4.6: "tinted at ~30 % alpha").
@@ -892,6 +899,44 @@ mod tests {
         }
     }
 
+    /// Drift gate (game side): the shell's campaign frame layout must be the
+    /// shared layout contract powder-capture mirrors — the capture side's
+    /// gate is powder-capture's `capture_matches_game_world_layout`. The
+    /// frame loop's viewport and blit destination go through
+    /// [`crate::frame_viewport`] / [`crate::frame_world_dest`], pinned to the
+    /// contract here: if the reservation moves without the contract (or the
+    /// contract moves without the shell), this fails.
+    #[test]
+    fn campaign_frame_layout_matches_shared_contract() {
+        use powder::game::layout;
+        // The frame loop's campaign layout IS the contract …
+        let (vw, vh) = crate::frame_viewport(true, layout::CAMPAIGN_PPC);
+        assert_eq!((vw, vh), layout::campaign_view_cells());
+        assert_eq!(
+            crate::frame_world_dest(true),
+            Some(layout::campaign_world_dest_px())
+        );
+        // … and the contract still pins the numbers the campaign pictures
+        // are drawn against: 2000x1000 window, 4 px/cell, 56 px palette bar
+        // -> 500x236 viewport (world rows 0..235), 944 px world band, a
+        // 14-cell reserved palette band, and a 12-cell translucent top HUD
+        // band. The world band and the palette band tile the window.
+        assert_eq!((vw, vh), (500, 236));
+        assert_eq!(layout::campaign_world_dest_px(), (0, 0, 2000, 944));
+        assert_eq!(layout::palette_band_cells(), 14);
+        assert_eq!(layout::top_hud_band_cells(), 12);
+        assert_eq!(
+            vh * layout::CAMPAIGN_PPC + layout::HUD_BOTTOM_H,
+            map::WINDOW_HEIGHT as i32
+        );
+        // Zone placement mirrors the world texture's row flip through the
+        // viewport height: a zone with top edge world y + h = 20 (camera 0)
+        // maps to screen row (236 - 20) * 4 = 864 px — the same rows the
+        // world texture shows there (world rows 0..19 at px 864..944), and
+        // the same formula the capture's draw_zones runs on its world image.
+        assert_eq!((vh - 20) * layout::CAMPAIGN_PPC, 864);
+    }
+
     // NOTE: all SDL-touching assertions live in ONE test: the first
     // `sdl3::init()` call declares its thread as SDL's main thread, and
     // parallel test threads would otherwise fail the check.
@@ -980,6 +1025,11 @@ mod tests {
             selected: 0,
             zones: &zones,
             camera: (0, 0),
+            // The campaign viewport height (the zone flip runs through the
+            // viewport height, not the full grid — see draw_zones): the zone
+            // assertions below are pinned to the campaign mapping the world
+            // texture uses, so a flip that drifts back to GRID_HEIGHT fails.
+            view_h: 236,
             paused: false,
             brush_radius: 8,
         };
@@ -1011,21 +1061,37 @@ mod tests {
         // 118) stays CHIP_GAP clear of chip 1's hotkey (x = 132).
         assert_eq!(surface_pixel_rgb(&surface, 120, 970), (55, 55, 55));
 
-        // Zone outline: world rect (100, 20, 40, 20) at camera (0, 0) maps to
-        // screen rect (400, 840, 160, 80); the cyan outline must appear on one
-        // of the pixels along its left edge (border rasterisation tolerance).
+        // Zone outline: world rect (100, 20, 40, 20) at camera (0, 0) maps
+        // through the campaign viewport height (236): top edge world y + h =
+        // 40 -> screen row (236 - 40) * 4 = 784, so the rect is
+        // (400, 784, 160, 80) — the same rows the world texture shows there.
+        // The cyan outline must appear on one of the pixels along its left
+        // edge (border rasterisation tolerance) at y = 824, mid-rect.
         let cyan = (80, 200, 255);
         let on_outline = [400u32, 399, 401]
             .iter()
-            .any(|&x| surface_pixel_rgb(&surface, x, 880) == cyan);
+            .any(|&x| surface_pixel_rgb(&surface, x, 824) == cyan);
         assert!(on_outline, "zone outline not found at left edge");
+        // Drift guard: the outline must NOT sit at the pre-reservation
+        // (GRID_HEIGHT = 250) mapping — rect top (250 - 40) * 4 = 840, which
+        // would put the left edge at y = 880, 56 px (the palette band) below
+        // where the world texture shows the zone.
+        let off_grid_flip = [400u32, 399, 401]
+            .iter()
+            .any(|&x| surface_pixel_rgb(&surface, x, 880) == cyan);
+        assert!(
+            !off_grid_flip,
+            "zone outline drifted to the GRID_HEIGHT mapping — draw_zones must \n\
+             flip through the viewport height (the capture's draw_zones mirrors \n\
+             this; see capture_matches_game_world_layout)"
+        );
         // Zone label: "Cistern" drawn inside the zone's top-left corner —
         // glyph pixels appear in cyan near the rect's top edge (label origin
-        // (400 + 16, 840 + 16), scale 2; 'C' row 1 cols 1–4 → x ≈ 420–427,
-        // y ≈ 848–850).
+        // (400 + 16, 784 + 16), scale 2; 'C' body spans x ≈ 418–425,
+        // y ≈ 802–814).
         let label_px = cyan;
-        let has_label = (416..440u32)
-            .any(|x| (844..860u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px));
+        let has_label = (414..442u32)
+            .any(|x| (796..820u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px));
         assert!(has_label, "zone label not found inside the zone rect");
 
         // --- win/lose overlay (B2): panel stars ---

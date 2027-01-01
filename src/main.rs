@@ -27,6 +27,7 @@
 //! rendering happens every frame, and the loop paces itself to ~100 Hz.
 
 use powder::game::goals::{GoalEvaluator, GoalOutcome, GoalSpec, StarThresholds, SurvivalStars};
+use powder::game::layout;
 use powder::game::levels::{apply_level, load_level, Level};
 use powder::game::runs;
 use powder::map::{self, ParticalType};
@@ -95,6 +96,11 @@ pub struct HudState<'a> {
     pub zones: &'a [ZoneRect<'a>],
     /// World coords of the viewport bottom-left (the camera).
     pub camera: (i32, i32),
+    /// Viewport height in cells — the world rows on screen (campaign: the
+    /// region above the reserved palette-bar band; sandbox: the full window).
+    /// The zone overlay flips through this height so zones map onto the world
+    /// texture exactly (see [`render::draw_zones`]).
+    pub view_h: i32,
     pub paused: bool,
     pub brush_radius: i32,
 }
@@ -193,9 +199,12 @@ const PAN_CELLS_PER_FRAME: f32 = 2.0;
 /// WINDOW_WIDTH (2000) and WINDOW_HEIGHT (1000) so the cell viewport stays a
 /// whole number of cells and the nearest-neighbour upscale stays crisp. The
 /// lowest level (2) keeps the per-frame cell count manageable; index 1 (4
-/// px/cell) is the default and matches the campaign's fixed viewport.
+/// px/cell) is the default. Campaign does not zoom: it uses the fixed
+/// [`layout::CAMPAIGN_PPC`] from the shared layout contract (kept equal to
+/// index 1 here so the two framings stay visually consistent).
 const ZOOM_LEVELS: [i32; 7] = [2, 4, 8, 10, 20, 50, 100];
-/// Default zoom level index (4 px/cell — the campaign viewport).
+/// Default zoom level index (4 px/cell — matches the campaign's fixed
+/// [`layout::CAMPAIGN_PPC`]).
 const DEFAULT_ZOOM_LEVEL: usize = 1;
 /// Holding Shift while panning multiplies this into the pan speed.
 const SHIFT_PAN_MULT: f32 = 3.0;
@@ -930,32 +939,25 @@ pub fn main() {
             }
         }
 
-        // Viewport for the current mode: campaign levels are framed for the
-        // fixed 4 px/cell viewport *minus the bottom palette bar* — the world
-        // is drawn into the region above the bar ([`render::HUD_BOTTOM_H`]),
-        // which is reserved empty space, so no world cell ever renders under
-        // the bar (the "nothing important under the bar" mechanism). The
-        // sandbox uses the owner's zoom level over the full window.
-        // Computed after the wheel/keys handlers so a zoom or mode change this
-        // frame takes effect immediately; the world texture is rebuilt whenever
-        // the viewport changes.
+        // Viewport for the current mode, through the shared campaign layout
+        // contract ([`powder::game::layout`]): campaign levels are framed for
+        // the fixed [`layout::CAMPAIGN_PPC`] viewport *minus the bottom
+        // palette bar* — the world is drawn into the region above the bar
+        // ([`layout::HUD_BOTTOM_H`]), which is reserved empty space, so no
+        // world cell ever renders under the bar (the "nothing important under
+        // the bar" mechanism; powder-capture mirrors the same contract, gated
+        // by its `capture_matches_game_world_layout` drift test). The sandbox
+        // uses the owner's zoom level over the full window. Computed after
+        // the wheel/keys handlers so a zoom or mode change this frame takes
+        // effect immediately; the world texture is rebuilt whenever the
+        // viewport changes.
         let in_campaign = matches!(mode, Mode::Playing | Mode::WinOverlay | Mode::LoseOverlay);
         let ppc = if in_campaign {
-            ZOOM_LEVELS[DEFAULT_ZOOM_LEVEL]
+            layout::CAMPAIGN_PPC
         } else {
             ZOOM_LEVELS[zoom_level]
         };
-        let (view_w, view_h) = if in_campaign {
-            (
-                map::GRID_WIDTH as i32,
-                ((map::WINDOW_HEIGHT as i32 - render::HUD_BOTTOM_H) / ppc) as i32,
-            )
-        } else {
-            (
-                (map::WINDOW_WIDTH / ppc as usize) as i32,
-                (map::WINDOW_HEIGHT / ppc as usize) as i32,
-            )
-        };
+        let (view_w, view_h) = frame_viewport(in_campaign, ppc);
         if (view_w, view_h) != current_view {
             texture = texture_creator
                 .create_texture(
@@ -969,17 +971,9 @@ pub fn main() {
             current_view = (view_w, view_h);
         }
         // Where the world texture blits: campaign → the viewport region above
-        // the palette bar; sandbox → the full window.
-        let texture_dest = if in_campaign {
-            Some((
-                0,
-                0,
-                map::WINDOW_WIDTH as i32,
-                map::WINDOW_HEIGHT as i32 - render::HUD_BOTTOM_H,
-            ))
-        } else {
-            None
-        };
+        // the palette bar (the shared layout contract); sandbox → the full
+        // window.
+        let texture_dest = frame_world_dest(in_campaign);
 
         // Panning (sandbox): arrow keys or WASD, Shift to move faster. Speed is
         // scaled by zoom so a held key moves a consistent number of screen
@@ -1148,6 +1142,7 @@ pub fn main() {
                     selected,
                     zones: &zones,
                     camera: (world.camera.x as i32, world.camera.y as i32),
+                    view_h,
                     paused,
                     brush_radius: BRUSH_SIZES[brush],
                 };
@@ -1205,6 +1200,7 @@ pub fn main() {
                             selected,
                             zones: &zones,
                             camera: (world.camera.x as i32, world.camera.y as i32),
+                            view_h,
                             paused,
                             brush_radius: BRUSH_SIZES[brush],
                         };
@@ -1420,6 +1416,34 @@ fn render_level_select<T: sdl3::render::RenderTarget>(
         Color::RGB(110, 110, 110),
         2,
     );
+}
+
+/// Per-frame world viewport (in cells) for the current mode, through the
+/// shared layout contract ([`powder::game::layout`]): campaign → the world
+/// rows above the reserved palette-bar band (the same framing powder-capture
+/// mirrors — pinned to the contract by
+/// `campaign_frame_layout_matches_shared_contract` in the render tests);
+/// sandbox → the full window at the owner's zoom.
+fn frame_viewport(in_campaign: bool, ppc: i32) -> (i32, i32) {
+    if in_campaign {
+        layout::campaign_view_cells()
+    } else {
+        (
+            (map::WINDOW_WIDTH / ppc as usize) as i32,
+            (map::WINDOW_HEIGHT / ppc as usize) as i32,
+        )
+    }
+}
+
+/// Where the world texture blits for the current mode: campaign → the
+/// viewport region above the palette bar (the shared layout contract's
+/// [`layout::campaign_world_dest_px`]); sandbox → the full window (`None`).
+fn frame_world_dest(in_campaign: bool) -> Option<(i32, i32, i32, i32)> {
+    if in_campaign {
+        Some(layout::campaign_world_dest_px())
+    } else {
+        None
+    }
 }
 
 /// Enter the sandbox: turn on procedural terrain generation and guarantee a

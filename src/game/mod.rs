@@ -13,11 +13,16 @@
 //!   source of truth behind `levelgen playtest`'s winnable verdicts and the
 //!   enforced start/mid/end progression captures (which refuse to ship a
 //!   picture that does not end on a win).
+//! * [`layout`] — the campaign world→screen layout contract: the shared
+//!   source of truth for the game shell's viewport reservation and the
+//!   capture tool's mirror of it (same world rows visible, same positions,
+//!   palette bar in the same reserved band).
 //!
 //! Determinism: levels carry a `seed`; [`levels::apply_level`] reseeds the
 //! world from it, so the same level always produces the same board and the
 //! same simulation evolution (see [`crate::world::World::with_seed`]).
 
 pub mod goals;
+pub mod layout;
 pub mod levels;
 pub mod runs;
