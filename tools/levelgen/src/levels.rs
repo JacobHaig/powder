@@ -11,6 +11,21 @@ use crate::level::{
     encode_rle_runs, Goal, LevelFile, PaletteEntry, Stars, SurvivalStars, Terrain, Zone,
 };
 use powder::map::ParticalType;
+// The round-2 clarity rework shares its play-area geometry with the winning-
+// run scripts (`powder::game::runs`), so terrain and solution can never
+// disagree about where the puzzle's moving parts are.
+pub use powder::game::runs::{
+    BLAST_BASIN_WALL_X, BLAST_BASIN_WALL_Y0, BLAST_BASIN_WALL_Y1, BLAST_CISTERN_H, BLAST_CISTERN_W,
+    BLAST_CISTERN_X, BLAST_CISTERN_Y, BLAST_RESERVOIR_H, BLAST_RESERVOIR_W, BLAST_RESERVOIR_X,
+    BLAST_RESERVOIR_Y, BLAST_RIDGE_W, BLAST_RIDGE_X, BLAST_RIDGE_Y0, BLAST_RIDGE_Y1,
+    GREEN_CLOG_BASIN_WALL_X, GREEN_CLOG_BASIN_WALL_Y0, GREEN_CLOG_BASIN_WALL_Y1,
+    GREEN_CLOG_CISTERN_H, GREEN_CLOG_CISTERN_W, GREEN_CLOG_CISTERN_X, GREEN_CLOG_CISTERN_Y,
+    GREEN_CLOG_RESERVOIR_H, GREEN_CLOG_RESERVOIR_W, GREEN_CLOG_RESERVOIR_X, GREEN_CLOG_RESERVOIR_Y,
+    GREEN_CLOG_W, GREEN_CLOG_X, GREEN_CLOG_Y0, GREEN_CLOG_Y1, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W,
+    OIL_RUN_BRAZIER_X, OIL_RUN_BRAZIER_Y, OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y, OIL_RUN_SHAFT_EAST_X,
+    OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0, OIL_RUN_SHAFT_Y1, SPROUT_SEED_X, SPROUT_SEED_Y,
+    STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0, STEAM_BASIN_Y1,
+};
 
 /// Flat cell grid, indexed `x + y * width` (y up, row-major from y=0).
 pub struct Grid {
@@ -379,7 +394,7 @@ pub fn the_dam() -> LevelFile {
 // chapter finale combines two of them. All fit one 500×250 viewport.
 // ---------------------------------------------------------------------------
 
-/// L5 — Oil Run (zone_fill, Oil).
+/// L5 — Oil Run (zone_fill, Oil) — round-2 clarity rework.
 ///
 /// Oil is a light, flammable liquid: it falls down a shaft and pools, and it
 /// burns with a long, steady fire. A fire burns inside the pour shaft — oil
@@ -387,31 +402,51 @@ pub fn the_dam() -> LevelFile {
 /// snuff it with water first (the Phase 1 extinguish rule) or pour around it.
 /// Teaches: oil flows/falls, oil is flammable, water extinguishes, quotas.
 ///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **Nothing under the palette bar.** The brazier basin sits on a
+///   full-width rock pedestal (top y 15): the oil pools at y 16+ and the zone
+///   (y 16–29) is clear of the bottom bar band (y 0–13).
+/// * **The board fills.** The pour shaft now runs the full board height
+///   (y 21–200): the oil *runs* ~185 cells from the top of the board down to
+///   the basin — the level's name on the board — and the pedestal ground band
+///   (y 4–15) runs to both edges instead of leaving the basin floating in
+///   empty space.
+/// * **No dead decoration.** There was none to drop (the old board was
+///   bedrock + basin + shaft + the hazard fire, all load-bearing); the fire
+///   is the puzzle, not scenery.
+/// * **No id leak.** The zone carries the display label "Brazier" and the
+///   level carries a plain `goal_sentence`.
+///
 /// Geometry: a vertical pour shaft (rock walls x 100 / x 112, interior
-/// x 101–111, y 4–130) drops into a wide brazier basin (rock walls x 80 /
-/// x 230, y 4–20). A terrain fire sits in the shaft at (106, 100). The
-/// brazier zone is the basin interior.
+/// x 101–111, y 21–200) drops into the brazier basin (rock walls x 80 /
+/// x 230, y 16–32) on the pedestal. A terrain fire sits in the shaft at
+/// (106, 100), mid-fall. The snuff/pour geometry lives with the shared
+/// winning-run script (`powder::game::runs`).
 pub fn oil_run() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Brazier basin: rock walls x 80 and x 230 (y 4–20); interior x 81–229
-    // is open air down to the bedrock. Oil poured down the shaft pools here.
-    for y in 4..=20 {
+    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — the ground
+    // fills the board and every play body sits above the palette-bar band.
+    g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
+    // Brazier basin on the pedestal: rock walls x 80 and x 230 (y 16–32);
+    // interior x 81–229 is open air down to the pedestal top. Oil poured down
+    // the shaft pools here (it floats on any water that reaches it).
+    for y in 16..=32 {
         g.set(80, y, ParticalType::Rock);
         g.set(230, y, ParticalType::Rock);
     }
-    // Pour shaft: rock walls x 100 and x 112 (y 21–130); interior x 101–111
-    // is the falling column. The shaft mouth opens into the basin (below
-    // y 21 is basin air).
-    for y in 21..=130 {
-        g.set(100, y, ParticalType::Rock);
-        g.set(112, y, ParticalType::Rock);
+    // Pour shaft: rock walls x 100 and x 112 (y 21–200); interior x 101–111
+    // is the falling column. The shaft mouth opens into the basin (the basin
+    // floor is the pedestal top y 15; the mouth sits at y 21).
+    for y in OIL_RUN_SHAFT_Y0..=OIL_RUN_SHAFT_Y1 {
+        g.set(OIL_RUN_SHAFT_WEST_X, y, ParticalType::Rock);
+        g.set(OIL_RUN_SHAFT_EAST_X, y, ParticalType::Rock);
     }
-    // The hazard: a fire burning in the shaft. Oil poured past it ignites;
-    // the player snuffs it with water first (or waits out its 100–300 tick
-    // lifetime, or pours around it).
-    g.set(106, 100, ParticalType::Fire);
+    // The hazard: a fire burning in the shaft, mid-fall. Oil poured past it
+    // ignites; the player snuffs it with water first (or waits out its
+    // 100–300 tick lifetime, or pours around it).
+    g.set(OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y, ParticalType::Fire);
 
     LevelFile {
         name: "Oil Run".into(),
@@ -421,18 +456,23 @@ pub fn oil_run() -> LevelFile {
         terrain: Terrain::Rle(g.rle()),
         zones: vec![Zone {
             id: "brazier".into(),
-            x: 90,
-            y: 4,
-            w: 130,
-            h: 14,
-            label: None,
+            x: OIL_RUN_BRAZIER_X,
+            y: OIL_RUN_BRAZIER_Y,
+            w: OIL_RUN_BRAZIER_W,
+            h: OIL_RUN_BRAZIER_H,
+            label: Some("Brazier".into()),
         }],
         goal: Goal::ZoneFill {
             zone: "brazier".into(),
             element: "Oil".into(),
             need: 30,
         },
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Fill the brazier with oil. Snuff the shaft fire with water first, or the oil burns."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Oil", 50), PaletteEntry::new("Water", 15)],
         par_ticks: 400,
         stars: Stars {
@@ -444,7 +484,7 @@ pub fn oil_run() -> LevelFile {
     }
 }
 
-/// L6 — Powder Cache (erase_all, Gunpowder).
+/// L6 — Powder Cache (erase_all, Gunpowder) — round-2 clarity rework.
 ///
 /// Gunpowder is inert until fire or lava touches it, then detonates — and a
 /// detonation fuses any powder within radius 6, so a packed cache chain-
@@ -453,17 +493,33 @@ pub fn oil_run() -> LevelFile {
 /// that cache survives `EraseAll`). Teaches: gunpowder chains, plan ignition
 /// coverage. Caches are 90 cells apart — far beyond the radius-6 chain — so
 /// no cache can light another.
+///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **Nothing under the palette bar.** The caches sit on a full-width rock
+///   shelf (top y 15): the powder stacks at y 16–20, clear of the bottom bar
+///   band (y 0–13) — the whole puzzle reads on the board, and the demolition
+///   craters the blasts carve in the shelf read as consequences, not damage.
+/// * **The board fills.** The shelf band (y 4–15) runs to both edges instead
+///   of leaving five caches sitting in an empty void; the spread across
+///   x 65–435 is the coverage puzzle's own geometry.
+/// * **No dead decoration.** Nothing to drop — bedrock, shelf, caches and the
+///   five ignition points are all load-bearing. The ignition points live with
+///   the shared winning-run script (`powder::game::runs`), so the playtest
+///   verdict and the progression captures light the same five fuses.
 pub fn powder_cache() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Five gunpowder caches (solid blocks, y 4–8) on the bedrock, centres
+    // Rock shelf: full-width band x 0–499, y 4–15 (top y 15) — the caches sit
+    // above the palette-bar band and the blasts leave readable craters.
+    g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
+    // Five gunpowder caches (solid blocks, y 16–20) on the shelf, centres
     // 90 apart. Each is ≤ 14 wide, so one ignition chains the whole block
     // (every cell is within the radius-6 fuse reach of a chain front).
     const CACHE_CENTRES: [i32; 5] = [70, 160, 250, 340, 430];
     const CACHE_HALFWIDTHS: [i32; 5] = [5, 6, 4, 7, 5];
     for (cx, hw) in CACHE_CENTRES.iter().zip(CACHE_HALFWIDTHS.iter()) {
-        g.fill_rect(cx - hw, 4, hw * 2, 5, ParticalType::Gunpowder);
+        g.fill_rect(cx - hw, 16, hw * 2, 5, ParticalType::Gunpowder);
     }
 
     LevelFile {
@@ -476,7 +532,12 @@ pub fn powder_cache() -> LevelFile {
         goal: Goal::EraseAll {
             element: "Gunpowder".into(),
         },
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Burn every powder cache. Each cache needs its own fire; one spark chain-burns the rest."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Fire", 5)],
         par_ticks: 700,
         stars: Stars {
@@ -488,11 +549,7 @@ pub fn powder_cache() -> LevelFile {
     }
 }
 
-/// Ignition points for the L6 playtest: one fire above each cache top.
-pub const POWDER_CACHE_FIRE_POINTS: [(i32, i32); 5] =
-    [(70, 9), (160, 9), (250, 9), (340, 9), (430, 9)];
-
-/// L7 — Steam and Stone (transform, Lava).
+/// L7 — Steam and Stone (transform, Lava) — round-2 clarity rework.
 ///
 /// The transmute verb: Water + Lava -> Rock + smoke. The board is deliberately
 /// rock-free (a sand floor and a dry sand-walled basin) so every rock cell in
@@ -500,6 +557,24 @@ pub const POWDER_CACHE_FIRE_POINTS: [(i32, i32); 5] =
 /// rock bedrock would count toward the goal for free. The basin starts dry: the
 /// player must bring BOTH elements (pour water, then lava, or vice versa) to
 /// make rock. Teaches: lava + water -> rock, transmutation, quotas.
+///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **The board fills.** The mixing basin is widened to x 180–320 (was
+///   x 220–280) and deepened to y 8–52: the level's one feature now reads at
+///   board scale instead of as a small pit in a void. The rock-free rule caps
+///   what scenery this board can carry — there is deliberately no rock
+///   anywhere, so the basin + sand floor are the whole board by design.
+/// * **No dead decoration.** The basin walls are the containment (load-
+///   bearing); nothing inert was added to fill space — under the rock-free
+///   rule, extra decoration could only be sand, which would read as terrain
+///   without being part of the puzzle.
+/// * **No id leak.** Zoneless level; the `goal_sentence` names both elements
+///   and the order.
+///
+/// The pour band (x 222–278, rotated one cell per tick) lives with the shared
+/// winning-run script (`powder::game::runs`): a single-point pour lets the
+/// first rock pile up and shield the pour point from the water (measured:
+/// 22/45 rock), so both pours spread across the band.
 pub fn steam_and_stone() -> LevelFile {
     let mut g = Grid::new(500, 250);
     // Sand floor (NOT rock — the Transform goal counts rock cells, and a rock
@@ -507,16 +582,16 @@ pub fn steam_and_stone() -> LevelFile {
     // y<0 is solid), so the sand floor is for readability, not containment.
     g.fill_rect(0, 0, 500, 8, ParticalType::Sand);
 
-    // Dry mixing basin: sand walls x 220 and x 280 (y 8–40); interior
-    // x 221–279 is empty. Wide, so the poured water spreads into a thin film the
-    // lava meets wherever it lands (a narrow basin lets the first rock pile up
-    // and shield the pour point from the water — measured in playtest). The
-    // player pours water in (it pools on the sand floor, held by the walls —
-    // liquids only move into Air), then lava: each lava cell touching water
-    // cools to Rock.
-    for y in 8..=40 {
-        g.set(220, y, ParticalType::Sand);
-        g.set(280, y, ParticalType::Sand);
+    // Dry mixing basin: sand walls x 180 and x 320 (y 8–52); interior
+    // x 181–319 is empty. Wide, so the poured water spreads into a thin film
+    // the lava meets wherever it lands (a narrow basin lets the first rock
+    // pile up and shield the pour point from the water — measured in
+    // playtest). The player pours water in (it pools on the sand floor, held
+    // by the walls — liquids only move into Air), then lava: each lava cell
+    // touching water cools to Rock.
+    for y in STEAM_BASIN_Y0..=STEAM_BASIN_Y1 {
+        g.set(STEAM_BASIN_WEST_X, y, ParticalType::Sand);
+        g.set(STEAM_BASIN_EAST_X, y, ParticalType::Sand);
     }
 
     LevelFile {
@@ -530,7 +605,12 @@ pub fn steam_and_stone() -> LevelFile {
             target: "Rock".into(),
             need: 30,
         },
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Make rock from water and lava. Pour water into the basin, then pour the lava into it."
+                .into(),
+        ),
         palette: vec![
             PaletteEntry::new("Lava", 60),
             PaletteEntry::new("Water", 60),
@@ -850,28 +930,73 @@ pub fn acid_bath() -> LevelFile {
         survival_stars: None,
     }
 }
-/// L10 — The Green Clog (zone_fill, Acid + Plant — mixed verb).
+/// L10 — The Green Clog (zone_fill, Acid + Plant — mixed verb) — round-2
+/// clarity rework.
 ///
 /// A plant clog plugs the outlet of a water reservoir; the cistern downstream
 /// is dry. Acid dissolves the plant (plant is on acid's menu), opening the
 /// outlet so water flows into the cistern — the dissolve and flow verbs mixed
-/// in one level. The clog stands on bedrock (rock, not sand) and touches water
-/// but never sand, so under the §5 growth rule it never grows — it is inert
+/// in one level. The clog stands on rock (never sand) and touches water but
+/// never sand, so under the §5 growth rule it never grows — it is inert
 /// biomass waiting to be dissolved. Teaches: acid dissolves plant, flow.
+///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **Nothing under the palette bar.** Reservoir, clog and cistern all sit
+///   on a full-width rock pedestal (top y 15): the water pools at y 16–26 and
+///   the cistern zone (y 16–31) is clear of the bottom bar band (y 0–13).
+/// * **The board fills.** The pedestal band (y 4–15) runs to both edges and
+///   the reservoir wall rises to y 42: the puzzle spans x 80–400 instead of
+///   hugging the bedrock in the west half.
+/// * **No dead decoration.** Nothing inert on the old board; the clog is the
+///   puzzle (the dissolve target), not scenery.
+/// * **Distinct from Acid Bath / Blast the Ridge.** The verb is poured acid on
+///   a PLANT plug that dissolves gradually from the top down; the clog is a
+///   short broad pillar in a shallow wide reservoir, and the water walks east
+///   across flat pedestal rock into the cistern — no gates, no fall, no
+///   charge. Acid Bath is a staged two-gate cascade with a vertical torrent;
+///   Blast the Ridge is a packed charge fired at a rock base.
+/// * **No id leak.** The zone carries the display label "Cistern".
+///
+/// The clog/reservoir/cistern geometry lives with the shared winning-run
+/// script (`powder::game::runs`), so terrain and solution agree on where the
+/// puzzle's moving parts are.
 pub fn green_clog() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Reservoir: rock left wall x 80 (y 4–30); water pooled x 81–244, y 4–14.
-    for y in 4..=30 {
+    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — reservoir,
+    // clog and cistern all sit above the palette-bar band.
+    g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
+    // Reservoir: rock west wall x 80 (y 16–42); water pooled x 81–244,
+    // y 16–26 (the surface is 2 cells below the clog top y 28, so the clog
+    // holds the water back).
+    for y in 16..=42 {
         g.set(80, y, ParticalType::Rock);
     }
-    g.fill_rect(81, 4, 164, 11, ParticalType::Water);
+    g.fill_rect(
+        GREEN_CLOG_RESERVOIR_X,
+        GREEN_CLOG_RESERVOIR_Y,
+        GREEN_CLOG_RESERVOIR_W,
+        GREEN_CLOG_RESERVOIR_H,
+        ParticalType::Water,
+    );
 
     // The clog: a plant pillar plugging the reservoir outlet at x 245–252,
-    // y 4–16 (taller than the water surface y 14, so it holds the water back).
-    // Air above it (y 17+) is where acid is poured.
-    g.fill_rect(245, 4, 8, 13, ParticalType::Plant);
+    // y 16–28 (taller than the water surface y 26, so it holds the water
+    // back). Air above it (y 29+) is where acid is poured.
+    g.fill_rect(
+        GREEN_CLOG_X,
+        GREEN_CLOG_Y0,
+        GREEN_CLOG_W,
+        GREEN_CLOG_Y1 - GREEN_CLOG_Y0 + 1,
+        ParticalType::Plant,
+    );
+    // Cistern basin containment: a rock east wall (x 400–401) so the drained
+    // water pools in the cistern instead of spreading out of the zone.
+    for y in GREEN_CLOG_BASIN_WALL_Y0..=GREEN_CLOG_BASIN_WALL_Y1 {
+        g.set(GREEN_CLOG_BASIN_WALL_X, y, ParticalType::Rock);
+        g.set(GREEN_CLOG_BASIN_WALL_X + 1, y, ParticalType::Rock);
+    }
 
     LevelFile {
         name: "The Green Clog".into(),
@@ -881,18 +1006,23 @@ pub fn green_clog() -> LevelFile {
         terrain: Terrain::Rle(g.rle()),
         zones: vec![Zone {
             id: "cistern".into(),
-            x: 280,
-            y: 4,
-            w: 120,
-            h: 16,
-            label: None,
+            x: GREEN_CLOG_CISTERN_X,
+            y: GREEN_CLOG_CISTERN_Y,
+            w: GREEN_CLOG_CISTERN_W,
+            h: GREEN_CLOG_CISTERN_H,
+            label: Some("Cistern".into()),
         }],
         goal: Goal::ZoneFill {
             zone: "cistern".into(),
             element: "Water".into(),
             need: 40,
         },
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Acid eats plant. Dissolve the clog and let the reservoir wash into the cistern."
+                .into(),
+        ),
         palette: vec![PaletteEntry::new("Acid", 100)],
         par_ticks: 700,
         stars: Stars {
@@ -904,7 +1034,7 @@ pub fn green_clog() -> LevelFile {
     }
 }
 
-/// L11 — Sprouts (grow_to, Plant).
+/// L11 — Sprouts (grow_to, Plant) — round-2 clarity rework.
 ///
 /// The cultivate verb. Plant growth is sparse and interface-local (§5): a seed
 /// only grows into an adjacent Air cell while it touches BOTH Water and Sand,
@@ -915,24 +1045,38 @@ pub fn green_clog() -> LevelFile {
 /// or above touches Water+Sand and sprouts into the air. The goal element is
 /// deliberately NOT in the palette (painting Plant would satisfy `GrowTo`
 /// without cultivating). Teaches: the water+sand growth interface, quotas.
-pub const SPROUT_SEED_X: [i32; 10] = [70, 118, 166, 214, 262, 310, 358, 406, 454, 490 - 4];
-
+///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **Nothing under the palette bar.** The sand bed is raised to y 4–26 (was
+///   y 4–14): the seeds (y 27) and the watering row (y 28) sit clear of the
+///   bottom bar band (y 0–13) — the whole cultivation reads on the board.
+/// * **No dead decoration.** The old board carried a stray tenth seed east of
+///   the containment wall (x 486, floating over bedrock off the sand bed — it
+///   could never sprout and read as a bug). The bed now runs to x 490 with the
+///   wall at x 492: all ten seeds rest on the bed, each able to sprout.
+/// * **Distinct from the dissolve/blast levels.** This is the only level where
+///   the player's element GROWS the goal: no reservoir, no wall to break —
+///   ten dry seeds, one watering each.
+///
+/// The seed/water rows live with the shared winning-run script
+/// (`powder::game::runs`), so terrain and solution agree on where the seeds
+/// are.
 pub fn sprouts() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Contained sand bed (x 40–470, y 4–14) with rock end walls so a watered
+    // Contained sand bed (x 40–490, y 4–26) with rock end walls so a watered
     // bed (and any spilled water) stays put. Flat plateau: the top sand cells
     // are supported, so the bed is stable without sloped repose.
-    g.fill_rect(40, 4, 431, 11, ParticalType::Sand);
-    for y in 4..=20 {
+    g.fill_rect(40, 4, 451, 23, ParticalType::Sand);
+    for y in 4..=32 {
         g.set(38, y, ParticalType::Rock);
-        g.set(472, y, ParticalType::Rock);
+        g.set(492, y, ParticalType::Rock);
     }
-    // Ten dry plant seeds resting on the bed (y 15), each touching sand below
+    // Ten dry plant seeds resting on the bed (y 27), each touching sand below
     // and air above/beside — dry seeds never grow (no water).
     for sx in SPROUT_SEED_X {
-        g.set(sx, 15, ParticalType::Plant);
+        g.set(sx, SPROUT_SEED_Y, ParticalType::Plant);
     }
 
     LevelFile {
@@ -948,7 +1092,11 @@ pub fn sprouts() -> LevelFile {
         },
         // No Plant in the palette: GrowTo counts world-wide Plant cells, so a
         // Plant chip would let the player paint the goal instead of growing it.
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Water the dry seeds to grow them. Each watered seed sprouts into the air.".into(),
+        ),
         palette: vec![PaletteEntry::new("Water", 24)],
         par_ticks: 500,
         stars: Stars {
@@ -960,7 +1108,8 @@ pub fn sprouts() -> LevelFile {
     }
 }
 
-/// L12 — Blast the Ridge (zone_fill, Gunpowder — mixed verb).
+/// L12 — Blast the Ridge (zone_fill, Gunpowder — mixed verb) — round-2
+/// clarity rework.
 ///
 /// The demolish verb mixed with flow. A rock ridge holds back a reservoir; the
 /// cistern downstream is dry. Gunpowder is inert until fire touches it — the
@@ -969,23 +1118,57 @@ pub fn sprouts() -> LevelFile {
 /// drains through the low gap into the cistern. The charge goes on the dry
 /// side because painting only fills Air cells (the wet face is underwater).
 /// Teaches: gunpowder demolition, blasting a way through, quotas.
+///
+/// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
+/// * **Nothing under the palette bar.** Reservoir, ridge and cistern all sit
+///   on a full-width rock pedestal (top y 15): the water pools at y 16–28 and
+///   the cistern zone (y 16–31) is clear of the bottom bar band (y 0–13).
+/// * **The board fills.** The pedestal band (y 4–15) runs to both edges and
+///   the ridge rises to y 42: a tall thin spire against the deep reservoir —
+///   the demolition target reads at board scale.
+/// * **Distinct from The Green Clog.** The verb is a PACKED charge fired at a
+///   ROCK ridge base (instant breach, low gap); the clog level's verb is acid
+///   poured on a plant plug (gradual dissolve from the top). Different
+///   element, different placement, different breach.
+/// * **No id leak.** The zone carries the display label "Cistern".
+///
+/// The ridge/charge/cistern geometry lives with the shared winning-run script
+/// (`powder::game::runs`), so terrain and solution agree on where the puzzle's
+/// moving parts are.
 pub fn blast_the_ridge() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Reservoir: rock left wall x 58 (y 4–30); water pooled x 61–244, y 4–16.
-    for y in 4..=30 {
-        g.set(58, y, ParticalType::Rock);
+    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — reservoir,
+    // ridge and cistern all sit above the palette-bar band.
+    g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
+    // Reservoir: rock west wall x 60 (y 16–42); water pooled x 61–244,
+    // y 16–28 (the ridge top y 42 stands well above the water surface, so the
+    // ridge holds the water back).
+    for y in 16..=42 {
+        g.set(60, y, ParticalType::Rock);
     }
-    g.fill_rect(61, 4, 184, 13, ParticalType::Water);
+    g.fill_rect(
+        BLAST_RESERVOIR_X,
+        BLAST_RESERVOIR_Y,
+        BLAST_RESERVOIR_W,
+        BLAST_RESERVOIR_H,
+        ParticalType::Water,
+    );
 
-    // The ridge: four cells of rock (x 245–248, y 4–30) holding the water back.
-    // Thin enough that one well-placed charge's radius-4 cavity blows through.
-    for y in 4..=30 {
-        g.set(245, y, ParticalType::Rock);
-        g.set(246, y, ParticalType::Rock);
-        g.set(247, y, ParticalType::Rock);
-        g.set(248, y, ParticalType::Rock);
+    // The ridge: four cells of rock (x 245–248, y 16–42) holding the water
+    // back. Thin enough that one well-placed charge's radius-4 cavity blows
+    // through at its base.
+    for y in BLAST_RIDGE_Y0..=BLAST_RIDGE_Y1 {
+        for dx in 0..BLAST_RIDGE_W {
+            g.set(BLAST_RIDGE_X + dx, y, ParticalType::Rock);
+        }
+    }
+    // Cistern basin containment: a rock east wall (x 420–421) so the drained
+    // water pools in the cistern instead of spreading out of the zone.
+    for y in BLAST_BASIN_WALL_Y0..=BLAST_BASIN_WALL_Y1 {
+        g.set(BLAST_BASIN_WALL_X, y, ParticalType::Rock);
+        g.set(BLAST_BASIN_WALL_X + 1, y, ParticalType::Rock);
     }
 
     LevelFile {
@@ -996,18 +1179,23 @@ pub fn blast_the_ridge() -> LevelFile {
         terrain: Terrain::Rle(g.rle()),
         zones: vec![Zone {
             id: "cistern".into(),
-            x: 270,
-            y: 4,
-            w: 150,
-            h: 16,
-            label: None,
+            x: BLAST_CISTERN_X,
+            y: BLAST_CISTERN_Y,
+            w: BLAST_CISTERN_W,
+            h: BLAST_CISTERN_H,
+            label: Some("Cistern".into()),
         }],
         goal: Goal::ZoneFill {
             zone: "cistern".into(),
             element: "Water".into(),
             need: 50,
         },
-        goal_sentence: None,
+        // No em dash / arrows: FONT8X8 has no glyph for them (the
+        // font-coverage test in render.rs fails the build if one returns).
+        goal_sentence: Some(
+            "Gunpowder breaks rock. Pack a charge on the dry base, fire it, and drain the reservoir."
+                .into(),
+        ),
         palette: vec![
             PaletteEntry::new("Gunpowder", 30),
             PaletteEntry::new("Fire", 4),

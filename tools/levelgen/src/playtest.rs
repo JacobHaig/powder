@@ -12,6 +12,7 @@
 
 use powder::game::goals::{GoalEvaluator, GoalOutcome};
 use powder::game::levels::{apply_level, Level, Terrain};
+use powder::game::runs::WinRunReport;
 use powder::map::ParticalType;
 use powder::sim::update;
 use powder::world::World;
@@ -525,137 +526,57 @@ fn scenario_no_action(level: &Level, max_ticks: u32) -> Outcome {
     }
 }
 
-/// L5 Oil Run — winnable: snuff the shaft fire with water, then pour the oil
-/// quota down the pour shaft into the brazier. Also reports the hazard: oil
-/// poured past a burning fire ignites (checked in the no-fire variant below).
-fn scenario_oil_run(level: &Level, snuff: bool) -> Outcome {
+/// The shared win scenario for a level whose intended solution is encoded as
+/// a winning-run script (`powder::game::runs`): run the script — the SAME one
+/// the enforced start/mid/end capture path steps to the win — and judge the
+/// engine's own GoalEvaluator. Win must land within par.
+///
+/// Determinism gate (load-bearing): the script is run a second time on a
+/// fresh world; the two settled worlds must agree on the win tick AND the
+/// full world hash. The capture path re-runs the script to reproduce its
+/// middle moment, so any divergence would make the progression shots
+/// unreproducible.
+fn shared_win_scenario(
+    level: &Level,
+    script: fn(&Level, &mut World, Option<u32>) -> WinRunReport,
+    what: &str,
+) -> Outcome {
     let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Oil)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let mut poured = 0u64;
-    let mut won_at: Option<u32> = None;
-    let mut peak = 0usize;
-    for tick in 0..=600u32 {
-        // Tick 0: snuff the shaft fire (water beside it — the extinguish rule
-        // checks adjacency on the fire's own tick).
-        if snuff && tick == 0 {
-            world.spawn_at(105, 100, ParticalType::Water);
-            world.spawn_at(107, 100, ParticalType::Water);
-        }
-        // Pour oil down the shaft mouth once the fire is out (or from tick 5).
-        if tick >= 5 && poured < quota {
-            world.spawn_at(106, 135, ParticalType::Oil);
-            poured += 1;
-        }
-        update(&mut world);
-        let z = count_in_rect(&world, 90, 4, 130, 14, &ParticalType::Oil);
-        peak = peak.max(z);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() && tick > won_at.unwrap() + 30 {
-            break;
-        }
-    }
-    match won_at {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "snuff={} : oil ZoneFill won at tick {} (par {}); peak {} in brazier; {} oil poured",
-                snuff, t, level.par_ticks, peak, poured
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!("oil ZoneFill won at tick {} but par is {}", t, level.par_ticks),
-        },
+    let report = script(level, &mut world, None);
+    match report.won_at {
         None => Outcome {
             status: Status::Fail,
-            details: format!(
-                "brazier never reached {} oil (peak {}; {} poured; snuff={})",
-                need, peak, poured, snuff
-            ),
+            details: format!("{} never won — [{}]", what, report.notes),
         },
-    }
-}
-
-/// L7 Steam and Stone — winnable: pour the water quota into the dry basin,
-/// then the lava quota into it; each lava-water contact cools to rock. The
-/// Transform goal wins at ≥ `need` rock cells.
-fn scenario_steam_and_stone(level: &Level, pour: bool) -> Outcome {
-    let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::Transform { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let water_quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Water)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let lava_quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Lava)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let mut won_at: Option<u32> = None;
-    for tick in 0..=800u32 {
-        if pour {
-            // Water first (ticks 0–59), then lava (ticks 60+). Both are spread
-            // across the basin mouth (x 222–278, one cell per tick rotating):
-            // a single-point pour lets the first rock pile up and shield the
-            // pour point from the water, wasting lava (measured: 22/45 rock).
-            let px = 222 + (tick as usize) % 57;
-            if (tick as u64) < water_quota {
-                world.spawn_at(px as i32, 35, ParticalType::Water);
-            } else if (tick as u64) < water_quota + lava_quota {
-                world.spawn_at(px as i32, 35, ParticalType::Lava);
+        Some(t) if t > level.par_ticks => Outcome {
+            status: Status::Fail,
+            details: format!("{} won at tick {} but par is {}", what, t, level.par_ticks),
+        },
+        Some(t) => {
+            // Determinism gate: a second run must settle identically.
+            let mut world2 = build_world(level);
+            let report2 = script(level, &mut world2, None);
+            let h1 = world.hash_deterministic();
+            let h2 = world2.hash_deterministic();
+            if report2.won_at != report.won_at || h1 != h2 {
+                Outcome {
+                    status: Status::Fail,
+                    details: format!(
+                        "{} not deterministic: win {:?} vs {:?}, hash {:016x} vs {:016x}",
+                        what, report.won_at, report2.won_at, h1, h2
+                    ),
+                }
+            } else {
+                Outcome {
+                    status: Status::Pass,
+                    details: format!(
+                        "{}: Won at tick {} (par {}); {} [{}] — deterministic 
+                         (2 runs, hash {:016x})",
+                        what, t, level.par_ticks, report.material_placed, report.notes, h1
+                    ),
+                }
             }
         }
-        update(&mut world);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() && tick > won_at.unwrap() + 30 {
-            break;
-        }
-    }
-    let rock = count_type(&world, &ParticalType::Rock);
-    match won_at {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "pour={} : rock Transform won at tick {} (par {}); {} rock cells (need {})",
-                pour, t, level.par_ticks, rock, need
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "rock Transform won at tick {} but par is {}",
-                t, level.par_ticks
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!("rock never reached {} (have {}; pour={})", need, rock, pour),
-        },
     }
 }
 
@@ -829,198 +750,6 @@ fn level_survival_stars(level: &Level) -> Option<powder::game::goals::SurvivalSt
     level.survival_stars.clone()
 }
 
-/// L10 The Green Clog — winnable: pour acid onto the plant clog top; as the
-/// clog dissolves below the waterline the reservoir drains into the cistern.
-/// ZoneFill Water wins at ≥ `need`.
-fn scenario_green_clog(level: &Level, pour: bool) -> Outcome {
-    let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let acid_quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Acid)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let mut poured = 0u64;
-    let mut won_at: Option<u32> = None;
-    let mut peak = 0usize;
-    for tick in 0..=1000u32 {
-        if pour && poured < acid_quota {
-            // Rotate acid across the clog width (x 245–252, top y 16): pour
-            // one cell per tick above the clog.
-            let cx = 245 + (tick as usize) % 8;
-            world.spawn_at(cx as i32, 18, ParticalType::Acid);
-            poured += 1;
-        }
-        update(&mut world);
-        let z = count_in_rect(&world, 280, 4, 120, 16, &ParticalType::Water);
-        peak = peak.max(z);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() && tick > won_at.unwrap() + 30 {
-            break;
-        }
-    }
-    match won_at {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "pour={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern; {} 
-                 acid poured",
-                pour, t, level.par_ticks, peak, poured
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "cistern ZoneFill won at tick {} but par is {}",
-                t, level.par_ticks
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "cistern never reached {} water (peak {}; {} acid poured; pour={})",
-                need, peak, poured, pour
-            ),
-        },
-    }
-}
-
-/// L11 Sprouts — winnable: water each dry seed (a cell above it); a seed
-/// touching Water+Sand sprouts into the air. GrowTo Plant wins at ≥ `need`.
-fn scenario_sprouts(level: &Level, water: bool) -> Outcome {
-    let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::GrowTo { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let water_quota = level
-        .palette
-        .iter()
-        .find(|p| p.element == ParticalType::Water)
-        .map(|p| p.quota as u64)
-        .unwrap_or(0);
-    let mut poured = 0u64;
-    let mut won_at: Option<u32> = None;
-    for tick in 0..=800u32 {
-        if water && poured < water_quota {
-            // Water each seed in turn (one cell above it), one per 3 ticks.
-            if tick % 3 == 0 {
-                let idx = (tick / 3) as usize;
-                if idx < levels::SPROUT_SEED_X.len() {
-                    world.spawn_at(levels::SPROUT_SEED_X[idx], 16, ParticalType::Water);
-                    poured += 1;
-                }
-            }
-        }
-        update(&mut world);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() {
-            break;
-        }
-    }
-    let plant = count_type(&world, &ParticalType::Plant);
-    match won_at {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "water={} : plant GrowTo won at tick {} (par {}); {} plant cells (need {}); {} 
-                 water poured",
-                water, t, level.par_ticks, plant, need, poured
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "plant GrowTo won at tick {} but par is {}",
-                t, level.par_ticks
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "plant never reached {} (have {}; {} water poured; water={})",
-                need, plant, poured, water
-            ),
-        },
-    }
-}
-
-/// L12 Blast the Ridge — winnable: pack a gunpowder charge against the ridge's
-/// dry base and fire it; the blast cavity blows through the four-cell ridge and
-/// the reservoir drains into the cistern. ZoneFill Water wins at ≥ `need`.
-fn scenario_blast_ridge(level: &Level, blast: bool) -> Outcome {
-    let mut world = build_world(level);
-    let mut ev = GoalEvaluator::new(&level.goal, &level.zones);
-    let need = match &level.goal {
-        powder::game::goals::GoalSpec::ZoneFill { need, .. } => *need,
-        _ => unreachable!(),
-    };
-    let mut won_at: Option<u32> = None;
-    let mut peak = 0usize;
-    for tick in 0..=1000u32 {
-        if blast && tick == 10 {
-            // Pack the charge on the dry side of the ridge (x 249–253, y 4–7 —
-            // air cells the paint stream can fill), then fire it at tick 15.
-            for y in 4..=7 {
-                for x in 249..=253 {
-                    world.spawn_at(x, y, ParticalType::Gunpowder);
-                }
-            }
-        }
-        if blast && tick == 15 {
-            world.spawn_at(254, 6, ParticalType::Fire);
-        }
-        update(&mut world);
-        let z = count_in_rect(&world, 270, 4, 150, 16, &ParticalType::Water);
-        peak = peak.max(z);
-        if won_at.is_none() {
-            if let GoalOutcome::Won = ev.evaluate(&world, tick) {
-                won_at = Some(tick);
-            }
-        }
-        if won_at.is_some() && tick > won_at.unwrap() + 30 {
-            break;
-        }
-    }
-    match won_at {
-        Some(t) if t <= level.par_ticks => Outcome {
-            status: Status::Pass,
-            details: format!(
-                "blast={} : cistern ZoneFill won at tick {} (par {}); peak {} in cistern",
-                blast, t, level.par_ticks, peak
-            ),
-        },
-        Some(t) => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "cistern ZoneFill won at tick {} but par is {}",
-                t, level.par_ticks
-            ),
-        },
-        None => Outcome {
-            status: Status::Fail,
-            details: format!(
-                "cistern never reached {} water (peak {}; blast={})",
-                need, peak, blast
-            ),
-        },
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1180,51 +909,39 @@ pub fn run(args: &[String]) -> i32 {
             5 => vec![
                 (
                     "snuff-then-pour (must be winnable)",
-                    scenario_oil_run(&level, true),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::oil_run_snuff_and_pour_run,
+                        "oil run",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",
                     scenario_no_action(&level, 600),
                 ),
             ],
-            6 => {
-                // L6 Powder Cache: the winnable run is the erase scenario (one
-                // fire above each cache); the no-action run must not win.
-                let mut world = build_world(&level);
-                let (details, burn_tick) =
-                    erase_scenario(&mut world, &level, &levels::POWDER_CACHE_FIRE_POINTS, 1000);
-                let win = match burn_tick {
-                    Some(t) if t <= level.par_ticks => Outcome {
-                        status: Status::Pass,
-                        details: format!(
-                            "all gunpowder chain-detonated by tick {} (par {}) — {}",
-                            t, level.par_ticks, details
-                        ),
-                    },
-                    Some(t) => Outcome {
-                        status: Status::Fail,
-                        details: format!(
-                            "gunpowder erased at tick {} but par is {} — {}",
-                            t, level.par_ticks, details
-                        ),
-                    },
-                    None => Outcome {
-                        status: Status::Fail,
-                        details: format!("gunpowder not erased within 1000 ticks — {}", details),
-                    },
-                };
-                vec![
-                    ("ignite-5-caches (must be winnable)", win),
-                    (
-                        "no-action (must not be winnable)",
-                        scenario_no_action(&level, 600),
+            6 => vec![
+                (
+                    "ignite-5-caches (must be winnable)",
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::powder_cache_five_fuses_run,
+                        "five-fuse coverage",
                     ),
-                ]
-            }
+                ),
+                (
+                    "no-action (must not be winnable)",
+                    scenario_no_action(&level, 600),
+                ),
+            ],
             7 => vec![
                 (
                     "pour-water-then-lava (must be winnable)",
-                    scenario_steam_and_stone(&level, true),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::steam_and_stone_two_pour_run,
+                        "two-pour transmute",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",
@@ -1254,7 +971,11 @@ pub fn run(args: &[String]) -> i32 {
             10 => vec![
                 (
                     "acid-on-clog (must be winnable)",
-                    scenario_green_clog(&level, true),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::green_clog_acid_run,
+                        "acid-on-clog",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",
@@ -1264,7 +985,11 @@ pub fn run(args: &[String]) -> i32 {
             11 => vec![
                 (
                     "water-seeds (must be winnable)",
-                    scenario_sprouts(&level, true),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::sprouts_water_run,
+                        "water-the-seeds",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",
@@ -1274,7 +999,11 @@ pub fn run(args: &[String]) -> i32 {
             12 => vec![
                 (
                     "charge-and-blast (must be winnable)",
-                    scenario_blast_ridge(&level, true),
+                    shared_win_scenario(
+                        &level,
+                        powder::game::runs::blast_the_ridge_charge_run,
+                        "charge-and-blast",
+                    ),
                 ),
                 (
                     "no-action (must not be winnable)",

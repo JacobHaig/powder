@@ -10,7 +10,7 @@
     "Rle": [
       [
         "Rock",
-        2000
+        8000
       ],
       [
         "Air",
@@ -214,7 +214,7 @@
       ],
       [
         "Air",
-        120565
+        114565
       ]
     ]
   },
@@ -224,6 +224,7 @@
       "element": "Gunpowder"
     }
   },
+  "goal_sentence": "Burn every powder cache. Each cache needs its own fire; one spark chain-burns the rest.",
   "palette": [
     {
       "element": "Fire",
