@@ -83,7 +83,9 @@ pub fn draw_texture(
         .update(None, &pixels, (view_w as usize) * COLORS)
         .expect("Error updating texture");
     let dst = dest.map(|(x, y, w, h)| FRect::new(x as f32, y as f32, w as f32, h as f32));
-    canvas.copy(texture, None, dst).expect("Error copying texture");
+    canvas
+        .copy(texture, None, dst)
+        .expect("Error copying texture");
 }
 
 // ---------------------------------------------------------------------------
@@ -961,9 +963,8 @@ mod tests {
         // (400 + 16, 840 + 16), scale 2; 'C' row 1 cols 1–4 → x ≈ 420–427,
         // y ≈ 848–850).
         let label_px = cyan;
-        let has_label = (416..440u32).any(|x|
-            (844..860u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px)
-        );
+        let has_label = (416..440u32)
+            .any(|x| (844..860u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px));
         assert!(has_label, "zone label not found inside the zone rect");
 
         // --- win/lose overlay (B2): panel stars ---
