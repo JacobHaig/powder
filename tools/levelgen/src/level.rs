@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 
 /// Element names allowed in level files (the engine's `ParticalType`
 /// variants). Phase 2 piece 1 added the heat & combustibles family
-/// (Oil/Gunpowder/Lava); Plant and Acid come in a later piece.
-pub const LEVEL_ELEMENTS: [&str; 10] = [
+/// (Oil/Gunpowder/Lava); piece 2 added the corrosive & living family
+/// (Acid/Plant).
+pub const LEVEL_ELEMENTS: [&str; 12] = [
     "Air",
     "Sand",
     "Rock",
@@ -29,6 +30,8 @@ pub const LEVEL_ELEMENTS: [&str; 10] = [
     "Oil",
     "Gunpowder",
     "Lava",
+    "Acid",
+    "Plant",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +123,8 @@ pub fn element_from_name(name: &str) -> Option<ParticalType> {
         "Oil" => Some(ParticalType::Oil),
         "Gunpowder" => Some(ParticalType::Gunpowder),
         "Lava" => Some(ParticalType::Lava),
+        "Acid" => Some(ParticalType::Acid),
+        "Plant" => Some(ParticalType::Plant),
         _ => None,
     }
 }
@@ -137,6 +142,8 @@ pub fn element_name(t: &ParticalType) -> &'static str {
         ParticalType::Oil => "Oil",
         ParticalType::Gunpowder => "Gunpowder",
         ParticalType::Lava => "Lava",
+        ParticalType::Acid => "Acid",
+        ParticalType::Plant => "Plant",
     }
 }
 
@@ -505,10 +512,10 @@ mod tests {
 
     #[test]
     fn decode_rejects_unknown_element() {
-        // "Plant" stays unknown until the later Phase 2 piece.
+        // "Mud" is not an engine element — the decoder must reject it.
         let level = LevelFile {
             size: [4, 3],
-            terrain: Terrain::Rle(vec![("Plant".into(), 12)]),
+            terrain: Terrain::Rle(vec![("Mud".into(), 12)]),
             ..sample()
         };
         let e = decode_rle(&level).unwrap_err();
@@ -521,9 +528,9 @@ mod tests {
             let t = element_from_name(name).expect("level element name must map");
             assert_eq!(element_name(&t), name);
         }
-        // Plant/Acid land in a later Phase 2 piece.
-        assert!(element_from_name("Plant").is_none());
-        assert!(element_from_name("Acid").is_none());
+        // Phase 2 piece 2 landed Acid and Plant — they round-trip above.
+        assert!(element_from_name("Plant").is_some());
+        assert!(element_from_name("Acid").is_some());
     }
 
     #[test]
@@ -544,7 +551,7 @@ mod tests {
     fn validate_flags_unknown_element_and_zero_run() {
         let level = LevelFile {
             terrain: Terrain::Rle(vec![
-                ("Plant".into(), 8),
+                ("Mud".into(), 8),
                 ("Air".into(), 0),
                 ("Rock".into(), 4),
             ]),
@@ -552,7 +559,7 @@ mod tests {
         };
         let errs = errors_of(level);
         assert!(
-            errs.iter().any(|e| e.contains("unknown element 'Plant'")),
+            errs.iter().any(|e| e.contains("unknown element 'Mud'")),
             "{:?}",
             errs
         );
@@ -605,12 +612,12 @@ mod tests {
         let mut level = sample();
         level.goal = Goal::ZoneFill {
             zone: "goal".into(),
-            element: "Plant".into(),
+            element: "Mud".into(),
             need: 2,
         };
         assert!(errors_of(level)
             .iter()
-            .any(|e| e.contains("unknown element 'Plant'")));
+            .any(|e| e.contains("unknown element 'Mud'")));
 
         let mut level = sample();
         level.goal = Goal::KeepAlive {

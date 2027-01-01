@@ -55,9 +55,10 @@ corner of the grid.
 merges adjacent same-type cells, and `levelgen validate` rejects any file whose
 runs do not sum to the grid size.
 
-Element names (Phase 1): `Air, Sand, Rock, Water, Wood, Fire, Smoke`.
-(Phase 2 adds `Plant/Lava/Oil/Gunpowder/Acid` — do not use them yet; the
-validator rejects unknown names.)
+Element names: `Air, Sand, Rock, Water, Wood, Fire, Smoke` (Phase 1), plus
+the Phase 2 families — combustibles `Oil/Gunpowder/Lava` (piece 1) and
+corrosive/living `Acid/Plant` (piece 2). The validator rejects unknown
+names.
 
 ### Goal variants
 

@@ -759,6 +759,8 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
         ParticalType::Oil => 'o',
         ParticalType::Gunpowder => 'g',
         ParticalType::Lava => 'L',
+        ParticalType::Acid => 'A',
+        ParticalType::Plant => 'P',
         ParticalType::Air => ' ',
     };
 
@@ -848,7 +850,7 @@ fn ascii_preview(level: &LevelFile, cells: &[powder::map::ParticalType]) -> Stri
         out.push('\n');
     }
     out.push_str(
-        "  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  o Oil  g Gunpowder  L Lava  (space) Air  [+---+] zone\n",
+        "  legend: # Rock  . Sand  ~ Water  T Wood  * Fire  % Smoke  o Oil  g Gunpowder  L Lava  A Acid  P Plant  (space) Air  [+---+] zone\n",
     );
     out
 }
