@@ -1129,15 +1129,22 @@ pub fn main() {
                 );
                 if let Some(camp) = &campaign {
                     if let Some(level) = levels.get(camp.index) {
+                        // Every zone carries a visible label: the authored one
+                        // when present, else the id title-cased (never blank,
+                        // never the raw id) — `render::draw_zones` draws it on
+                        // the board.
+                        let zone_labels: Vec<String> =
+                            level.zones.iter().map(|z| z.display_label()).collect();
                         let zones: Vec<ZoneRect> = level
                             .zones
                             .iter()
-                            .map(|z| ZoneRect {
+                            .zip(&zone_labels)
+                            .map(|(z, label)| ZoneRect {
                                 x: z.x,
                                 y: z.y,
                                 w: z.w,
                                 h: z.h,
-                                label: z.label.as_deref().unwrap_or(""),
+                                label: label.as_str(),
                             })
                             .collect();
                         let chips: Vec<ChipInfo> = level

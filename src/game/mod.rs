@@ -9,6 +9,10 @@
 //! * [`levels`] — [`levels::Level`], [`levels::load_level`] and
 //!   [`levels::apply_level`]: the JSON level format (`levels/*.json`), RLE
 //!   terrain, and applying a level to a seeded world.
+//! * [`runs`] — the scripted winning runs for campaign levels: the shared
+//!   source of truth behind `levelgen playtest`'s winnable verdicts and the
+//!   enforced start/mid/end progression captures (which refuse to ship a
+//!   picture that does not end on a win).
 //!
 //! Determinism: levels carry a `seed`; [`levels::apply_level`] reseeds the
 //! world from it, so the same level always produces the same board and the
@@ -16,3 +20,4 @@
 
 pub mod goals;
 pub mod levels;
+pub mod runs;

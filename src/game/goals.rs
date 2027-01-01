@@ -38,6 +38,26 @@ pub struct Zone {
     pub label: Option<String>,
 }
 
+impl Zone {
+    /// The zone's player-facing display name: the authored `label` when the
+    /// level file carries one, otherwise the zone id title-cased ("outlet" ⇒
+    /// "Outlet"). The board overlay draws this over *every* zone, so a label
+    /// is visible wherever a zone exists even when the level file has no
+    /// explicit one — the id itself never reaches the screen raw.
+    pub fn display_label(&self) -> String {
+        match &self.label {
+            Some(l) if !l.trim().is_empty() => l.clone(),
+            _ => {
+                let mut chars: Vec<char> = self.id.chars().collect();
+                if let Some(first) = chars.first_mut() {
+                    *first = first.to_ascii_uppercase();
+                }
+                chars.into_iter().collect()
+            }
+        }
+    }
+}
+
 /// What the player must achieve in a level.
 ///
 /// Serialises as a tagged JSON object, e.g.
@@ -566,6 +586,41 @@ mod tests {
             GoalOutcome::Lost { reason } => assert!(reason.contains("home")),
             other => panic!("expected Lost, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn zone_display_label_falls_back_to_title_cased_id() {
+        // No label: the id title-cased — a label is visible wherever a zone
+        // exists, and the raw id never reaches the screen.
+        let z = Zone {
+            id: "outlet".into(),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            label: None,
+        };
+        assert_eq!(z.display_label(), "Outlet");
+        // Authored label wins verbatim.
+        let z = Zone {
+            id: "cistern".into(),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            label: Some("Big Cistern".into()),
+        };
+        assert_eq!(z.display_label(), "Big Cistern");
+        // A blank label falls back like an absent one.
+        let z = Zone {
+            id: "basin".into(),
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            label: Some("   ".into()),
+        };
+        assert_eq!(z.display_label(), "Basin");
     }
 
     #[test]
