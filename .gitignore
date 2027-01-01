@@ -5,6 +5,10 @@
 # Headless capture artifacts (before/after BMPs, analysis helpers) —
 # verification output, never committed.
 /captures/
+# Agent/orchestration scratch space: .remember/tmp holds worker design notes
+# (e.g. per-level section drafts), .remember/logs/autonomous holds worker logs.
+# Tool notes only, never project source — keep out of git but do not delete.
+/.remember/
 # Stray `nul` files: in cmd.exe `2>nul` hits the null device, but in bash
 # (Git Bash/MSYS) it creates a literal file named `nul`. Ignore the artifact
 # so it can never be committed by accident.
