@@ -34,6 +34,7 @@
 //! ```text
 //! powder-capture --level <n>      [--ticks N] [--out shot.bmp] [--scale S]
 //! powder-capture --level-file <path> [--ticks N] --out shot.bmp
+//! powder-capture --level <n>|--level-file <path> --win-run --out PREFIX.bmp
 //! powder-capture --sandbox [--seed S] [--ticks N] --out shot.bmp
 //! powder-capture --list-levels
 //! ```
@@ -48,6 +49,15 @@
 //! X,Y,W,H,ELEMENT` (repeatable) spawn a rectangle of an element before
 //! stepping. Output is always 24-bit BMP regardless of file extension.
 //!
+//! `--win-run` is the enforced progression-capture path: it runs the level's
+//! scripted winning run (`powder::game::runs` — the same script
+//! `levelgen playtest` uses) to the win and writes the start (tick 0),
+//! middle (player material on the board) and end (winning tick) pictures as
+//! `PREFIX.bmp`, `PREFIX_mid.bmp`, `PREFIX_end.bmp` plus their no-HUD
+//! variants under `<PREFIX dir>/nohud/`. It FAILS (exit 1, nothing written)
+//! unless the run ends on `GoalOutcome::Won` — a progression shot that does
+//! not end on a win is a bug, not a deliverable.
+//!
 //! Exit codes: 0 success, 1 runtime error, 2 usage error.
 
 use std::path::{Path, PathBuf};
@@ -55,6 +65,7 @@ use std::path::{Path, PathBuf};
 use powder::chunk::{Chunk, CHUNK_SIZE};
 use powder::game::goals::{GoalEvaluator, GoalOutcome};
 use powder::game::levels::{apply_level, load_level, Level};
+use powder::game::runs;
 use powder::map::{self, ParticalType};
 use powder::{sim, terrain, world::World};
 
@@ -486,6 +497,28 @@ fn draw_zones(img: &mut Image, cam_x: i32, cam_y: i32, zones: &[powder::game::go
     }
 }
 
+/// Draw the goal zones' display labels over the final (post-upscale) image —
+/// board content, so it runs for every level capture including `--no-hud`
+/// ones. Mirrors the game shell's `render::draw_zones` label pass: the label
+/// sits inside the zone's top-left corner, 4 cells in, in the zone's tint
+/// colour (opaque, over the translucent fill). Glyph scale `fs = scale/2`
+/// keeps the game's proportions: at scale 2 an 8 px glyph is 4 world cells —
+/// the same ratio as the game's 16 px glyph at 4 px/cell. The label text is
+/// the zone's `display_label()` (authored label, else the id title-cased),
+/// so a label is visible wherever a zone exists.
+fn draw_zone_labels(img: &mut Image, lvl: &Level, cam: (i32, i32), scale: i32) {
+    let fs = (scale / 2).max(1);
+    let view_h = img.h / scale; // viewport height in cells
+    for (i, z) in lvl.zones.iter().enumerate() {
+        let tint = ZONE_TINTS[i % ZONE_TINTS.len()];
+        let label = z.display_label();
+        // The zone's top edge is world y + h (y-up rects); map to the image.
+        let left = (z.x - cam.0) * scale;
+        let top = (cam.1 + view_h - (z.y + z.h)) * scale;
+        img.draw_text(&label, left + 4 * scale, top + 4 * scale, tint, fs);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HUD overlay (compact verification rendering — see module docs)
 // ---------------------------------------------------------------------------
@@ -714,6 +747,7 @@ struct Args {
     view: Option<(i32, i32)>,
     scale: i32,
     hud: bool,
+    win_run: bool,
     paints: Vec<PaintRect>,
 }
 
@@ -769,6 +803,15 @@ options:
   --view W,H         viewport size in cells (default: level size, or 500x250)
   --scale N          nearest-neighbour upscale 1..=8 (default 1)
   --no-hud           omit the HUD overlay
+  --win-run          the enforced progression capture: run the level's scripted
+                     winning run (powder::game::runs — the same script
+                     `levelgen playtest` uses) to the win and write the start
+                     (tick 0), middle (player material on the board) and end
+                     (winning tick) pictures as PREFIX.bmp, PREFIX_mid.bmp,
+                     PREFIX_end.bmp + no-HUD variants under <dir>/nohud/.
+                     FAILS (exit 1, nothing written) unless the run ends on
+                     GoalOutcome::Won. Requires --level/--level-file; combine
+                     with neither --ticks nor --paint nor --sandbox.
   --levels-dir DIR   campaign level directory (default levels)
   --seed N           sandbox world seed (default 12345)
   --paint X,Y,W,H,E  spawn a rectangle of ELEMENT before stepping (repeatable)
@@ -791,6 +834,7 @@ fn parse_args() -> Result<Args, String> {
         view: None,
         scale: 1,
         hud: true,
+        win_run: false,
         paints: Vec::new(),
     };
     let mut argv = std::env::args().skip(1);
@@ -838,6 +882,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| "--scale needs a number")?
             }
             "--no-hud" => args.hud = false,
+            "--win-run" => args.win_run = true,
             "--paint" => {
                 let v = value("--paint")?;
                 let mut it = v.split(',');
@@ -875,6 +920,168 @@ fn parse_args() -> Result<Args, String> {
 // ---------------------------------------------------------------------------
 // Capture
 // ---------------------------------------------------------------------------
+
+/// Rasterise `world` over the level's viewport and write the BMP at `path`.
+/// Zone labels are board content and always drawn; the HUD overlay is drawn
+/// only when `hud` is set.
+fn write_capture(
+    world: &World,
+    lvl: &Level,
+    path: &Path,
+    cam: (i32, i32),
+    view: (i32, i32),
+    scale: i32,
+    hud: bool,
+) {
+    let img = world_to_image(world, cam.0, cam.1, view.0, view.1);
+    let mut img = upscale(&img, scale);
+    draw_zone_labels(&mut img, lvl, cam, scale);
+    if hud {
+        let fs = (scale / 2).max(1);
+        let info = build_hud(&Some(lvl.clone()), world, 0);
+        draw_hud(&mut img, &info, fs);
+    }
+    let size = write_bmp(path, &img).unwrap_or_else(|e| {
+        eprintln!("powder-capture: writing {}: {}", path.display(), e);
+        std::process::exit(1);
+    });
+    println!(
+        "powder-capture: wrote {} ({}x{} px, {} bytes)",
+        path.display(),
+        img.w,
+        img.h,
+        size
+    );
+}
+
+/// The enforced winning-run capture path: run the level's scripted winning
+/// run (`powder::game::runs::win_run` — the same script `levelgen playtest`
+/// drives) to the win, then capture three moments of that real run:
+///
+/// * **start** — the pristine tick-0 board;
+/// * **mid** — the script's middle moment with the player's material on the
+///   board (reproduced deterministically by re-running to that tick);
+/// * **end** — the winning tick; the HUD progress line reads `GOAL: WON`.
+///
+/// Files: `--out` is a prefix — `PREFIX.bmp` / `PREFIX_mid.bmp` /
+/// `PREFIX_end.bmp`, plus no-HUD variants under `<PREFIX dir>/nohud/`.
+///
+/// ENFORCEMENT: if the run does not settle `GoalOutcome::Won` (or the middle
+/// moment is unusable), nothing is written and the process exits 1 — a
+/// progression shot that does not end on a win is a bug, not a deliverable.
+fn cmd_win_run(lvl: &Level, out: &Path, scale: i32) {
+    let cam = (0, 0);
+    let view = (lvl.size.0 as i32, lvl.size.1 as i32);
+
+    // --- pass 1: run the winning script; the world ends at the win ----------
+    let mut world = World::with_seed(0);
+    apply_level(&mut world, lvl).unwrap_or_else(|e| {
+        eprintln!("powder-capture: level '{}': {}", lvl.name, e);
+        std::process::exit(1);
+    });
+    let report = match runs::win_run(lvl, &mut world, None) {
+        Some(r) => r,
+        None => {
+            eprintln!(
+                "powder-capture: WIN-RUN FAILED — level '{}' has no winning-run \n\
+                 script in powder::game::runs yet; the enforced capture discipline \n\
+                 has not landed for this level (later pieces)",
+                lvl.name
+            );
+            std::process::exit(1);
+        }
+    };
+    if report.won_at.is_none() {
+        eprintln!(
+            "powder-capture: WIN-RUN FAILED — level '{}' did not reach \n\
+             GoalOutcome::Won within its tick budget; refusing to write \n\
+             progression captures — a progression shot that does not end on a \n\
+             win is a bug, not a deliverable. Run: [{}]",
+            lvl.name, report.notes
+        );
+        std::process::exit(1);
+    }
+    // Double-check with a fresh evaluator against the settled world.
+    let mut check = GoalEvaluator::new(&lvl.goal, &lvl.zones);
+    let settled_tick = world.tick.min(u32::MAX as u64) as u32;
+    if !matches!(check.evaluate(&world, settled_tick), GoalOutcome::Won) {
+        eprintln!(
+            "powder-capture: WIN-RUN FAILED — the run reported a win at tick {:?} \n\
+             but a fresh GoalEvaluator on the settled world does not agree; \n\
+             refusing to write captures",
+            report.won_at
+        );
+        std::process::exit(1);
+    }
+    let mid_tick = match report.mid_tick {
+        Some(m) if m < report.won_at.unwrap() => m,
+        _ => {
+            eprintln!(
+                "powder-capture: WIN-RUN FAILED — level '{}' has no usable middle \n\
+                 moment (mid_tick {:?} vs win {:?}); the script's capture policy \n\
+                 is broken",
+                lvl.name, report.mid_tick, report.won_at
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // --- output paths --------------------------------------------------------
+    let stem = out.with_extension("");
+    let parent = stem.parent().unwrap_or_else(|| Path::new("."));
+    let base = stem
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    let hud_path = |suffix: &str| -> PathBuf {
+        PathBuf::from(format!("{}{}.bmp", stem.to_string_lossy(), suffix))
+    };
+    let nohud_path =
+        |suffix: &str| -> PathBuf { parent.join("nohud").join(format!("{}{}.bmp", base, suffix)) };
+
+    // --- end pictures: the settled (winning) world ---------------------------
+    write_capture(&world, lvl, &hud_path("_end"), cam, view, scale, true);
+    write_capture(&world, lvl, &nohud_path("_end"), cam, view, scale, false);
+
+    // --- mid pictures: deterministic re-run to the middle moment -------------
+    let mut mid_world = World::with_seed(0);
+    apply_level(&mut mid_world, lvl).unwrap_or_else(|e| {
+        eprintln!("powder-capture: level '{}': {}", lvl.name, e);
+        std::process::exit(1);
+    });
+    let _ = runs::win_run(lvl, &mut mid_world, Some(mid_tick));
+    write_capture(&mid_world, lvl, &hud_path("_mid"), cam, view, scale, true);
+    write_capture(
+        &mid_world,
+        lvl,
+        &nohud_path("_mid"),
+        cam,
+        view,
+        scale,
+        false,
+    );
+
+    // --- start pictures: the pristine tick-0 board ---------------------------
+    let mut start_world = World::with_seed(0);
+    apply_level(&mut start_world, lvl).unwrap_or_else(|e| {
+        eprintln!("powder-capture: level '{}': {}", lvl.name, e);
+        std::process::exit(1);
+    });
+    write_capture(&start_world, lvl, &hud_path(""), cam, view, scale, true);
+    write_capture(&start_world, lvl, &nohud_path(""), cam, view, scale, false);
+    // (the start picture is the bare `PREFIX.bmp` / `nohud/PREFIX.bmp` that
+    //  verify_levels.py checks for terrain and zone labels)
+
+    println!(
+        "powder-capture: win-run '{}' — Won at tick {:?}, middle moment tick {}; \n\
+         wrote 6 progression captures (start/mid/end × HUD/no-HUD) under {}",
+        lvl.name,
+        report.won_at,
+        mid_tick,
+        stem.to_string_lossy()
+    );
+}
 
 fn main() {
     let args = match parse_args() {
@@ -921,6 +1128,38 @@ fn main() {
         std::process::exit(2);
     }
     let out = args.out.clone().unwrap();
+
+    // --- winning-run captures: the enforced progression path ----------------
+    if args.win_run {
+        if args.sandbox || args.ticks != 0 || !args.paints.is_empty() {
+            eprintln!(
+                "powder-capture: --win-run drives its own ticks and paints — use it \n\
+                 without --sandbox, --ticks and --paint"
+            );
+            std::process::exit(2);
+        }
+        let lvl: Level = if let Some(path) = &args.level_file {
+            load_level(path).unwrap_or_else(|e| {
+                eprintln!("powder-capture: {}: {}", path.display(), e);
+                std::process::exit(1);
+            })
+        } else {
+            let campaign = load_campaign(&args.levels_dir);
+            let idx = args.level.unwrap_or(0);
+            if idx >= campaign.len() {
+                eprintln!(
+                    "powder-capture: --level {} out of range ({} levels in {:?})",
+                    idx,
+                    campaign.len(),
+                    args.levels_dir
+                );
+                std::process::exit(2);
+            }
+            campaign[idx].1.clone()
+        };
+        cmd_win_run(&lvl, &out, args.scale);
+        return;
+    }
 
     // --- build the world ---
     let mut world = World::with_seed(0);
@@ -1053,6 +1292,11 @@ fn main() {
         draw_zones(&mut img, args.camera.0, args.camera.1, &lvl.zones);
     }
     let mut img = upscale(&img, args.scale);
+
+    // --- zone labels (board content — drawn even with --no-hud) ---
+    if let Some(lvl) = &level {
+        draw_zone_labels(&mut img, lvl, args.camera, args.scale);
+    }
 
     // --- HUD overlay ---
     if args.hud {
