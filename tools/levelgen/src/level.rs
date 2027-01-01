@@ -44,9 +44,19 @@ pub struct LevelFile {
     pub terrain: Terrain,
     pub zones: Vec<Zone>,
     pub goal: Goal,
+    /// Optional plain player-facing sentence saying what to do (the HUD
+    /// objective line). Absent ⇒ the engine falls back to the generated text,
+    /// which may quote internal zone ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_sentence: Option<String>,
     pub palette: Vec<PaletteEntry>,
     pub par_ticks: u64,
     pub stars: Stars,
+    /// Optional star table for fixed-tick (`KeepAlive`) goals — rates the win
+    /// by protected cells surviving instead of by ticks. Absent ⇒ the tick +
+    /// quota-slack rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survival_stars: Option<SurvivalStars>,
 }
 
 /// `{"Rle": [["Sand", 120], ["Air", 380], …]}` — row-major from y=0 (bottom).
@@ -63,6 +73,11 @@ pub struct Zone {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// Optional player-facing display name, drawn on the board over the zone
+    /// and used by the goal progress strings instead of the internal id.
+    /// Absent ⇒ the id is shown (the pre-label behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Externally tagged goal variants: `{"ZoneFill": {"zone": …, …}}`.
@@ -109,6 +124,18 @@ pub enum Goal {
 pub struct PaletteEntry {
     pub element: String,
     pub quota: u32,
+}
+
+/// Minimum-count thresholds for rating a fixed-tick (`KeepAlive`) win by how
+/// cleanly the goal was met: at the win tick the protected element's
+/// surviving count is compared against these (3★ if ≥ `three`, 2★ if ≥
+/// `two`, else 1★). Ordered ascending — unlike [`Stars`], which are tick
+/// thresholds ordered descending.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurvivalStars {
+    pub one: u64,
+    pub two: u64,
+    pub three: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -454,6 +481,45 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
         err(&mut r, "par_ticks must be > 0".into());
     }
 
+    // Goal sentence: a plain player-facing statement of what to do. Empty
+    // sentences are ignored by the engine (fallback), so flag them.
+    if let Some(s) = &level.goal_sentence {
+        if s.trim().is_empty() {
+            warn(&mut r, "goal_sentence is present but empty".into());
+        }
+    }
+
+    // Survival stars: ascending minimum surviving counts (the opposite order
+    // to the tick thresholds), and only meaningful with a KeepAlive goal.
+    if let Some(ss) = &level.survival_stars {
+        if !(ss.one <= ss.two && ss.two <= ss.three) {
+            err(
+                &mut r,
+                format!(
+                    "survival_stars must satisfy one <= two <= three (got {} / {} / {})",
+                    ss.one, ss.two, ss.three
+                ),
+            );
+        }
+        match &level.goal {
+            Goal::KeepAlive { min_count, .. } => {
+                if ss.one < *min_count as u64 {
+                    warn(
+                        &mut r,
+                        format!(
+                            "survival_stars.one ({}) is below the goal's min_count ({}) - a win could earn 0 stars",
+                            ss.one, min_count
+                        ),
+                    );
+                }
+            }
+            _ => warn(
+                &mut r,
+                "survival_stars is set but the goal is not KeepAlive — the table would never be used".to_string(),
+            ),
+        }
+    }
+
     r
 }
 
@@ -483,12 +549,14 @@ mod tests {
                 y: 0,
                 w: 4,
                 h: 2,
+                label: None,
             }],
             goal: Goal::ZoneFill {
                 zone: "goal".into(),
                 element: "Water".into(),
                 need: 2,
             },
+            goal_sentence: None,
             palette: vec![PaletteEntry::new("Water", 10)],
             par_ticks: 100,
             stars: Stars {
@@ -496,6 +564,7 @@ mod tests {
                 two: 200,
                 three: 100,
             },
+            survival_stars: None,
         }
     }
 
@@ -630,6 +699,7 @@ mod tests {
             y: 2,
             w: 1,
             h: 1,
+            label: None,
         });
         assert!(errors_of(level)
             .iter()
@@ -804,6 +874,94 @@ mod tests {
             "{:?}",
             r.warnings
         );
+    }
+
+    #[test]
+    fn validate_flags_survival_star_and_sentence_problems() {
+        // survival_stars must be ascending (the opposite order to tick stars).
+        let mut level = sample();
+        level.goal = Goal::KeepAlive {
+            protect: "Wood".into(),
+            min_count: 10,
+            until_tick: 100,
+        };
+        level.survival_stars = Some(SurvivalStars {
+            one: 300,
+            two: 200,
+            three: 100,
+        });
+        assert!(
+            errors_of(level)
+                .iter()
+                .any(|e| e.contains("one <= two <= three")),
+            "descending survival table should error"
+        );
+        // Ascending table on a KeepAlive goal: valid, no warnings.
+        let mut level = sample();
+        level.goal = Goal::KeepAlive {
+            protect: "Wood".into(),
+            min_count: 10,
+            until_tick: 100,
+        };
+        level.survival_stars = Some(SurvivalStars {
+            one: 10,
+            two: 200,
+            three: 300,
+        });
+        let r = validate(&level, "test");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // survival_stars.one below min_count: warning (a win could earn 0).
+        let mut level = sample();
+        level.goal = Goal::KeepAlive {
+            protect: "Wood".into(),
+            min_count: 50,
+            until_tick: 100,
+        };
+        level.survival_stars = Some(SurvivalStars {
+            one: 10,
+            two: 200,
+            three: 300,
+        });
+        let r = validate(&level, "test");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("min_count")),
+            "{:?}",
+            r.warnings
+        );
+        // Empty goal sentence: warning.
+        let mut level = sample();
+        level.goal_sentence = Some("  ".into());
+        let r = validate(&level, "test");
+        assert!(
+            r.warnings.iter().any(|w| w.contains("goal_sentence")),
+            "{:?}",
+            r.warnings
+        );
+    }
+
+    #[test]
+    fn optional_fields_round_trip_through_json() {
+        // Absent optional fields serialise to nothing (old level files stay
+        // valid, and the engine's loader never sees the keys).
+        let json = serde_json::to_string(&sample()).unwrap();
+        assert!(!json.contains("goal_sentence"), "{}", json);
+        assert!(!json.contains("survival_stars"), "{}", json);
+        assert!(!json.contains("label"), "{}", json);
+        // Present optional fields round-trip.
+        let mut level = sample();
+        level.goal_sentence = Some("Fill the goal.".into());
+        level.zones[0].label = Some("Goal".into());
+        level.survival_stars = Some(SurvivalStars {
+            one: 1,
+            two: 2,
+            three: 3,
+        });
+        let json = serde_json::to_string(&level).unwrap();
+        let back: LevelFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.goal_sentence.as_deref(), Some("Fill the goal."));
+        assert_eq!(back.zones[0].label.as_deref(), Some("Goal"));
+        assert_eq!(back.survival_stars.unwrap().three, 3);
     }
 
     #[test]
