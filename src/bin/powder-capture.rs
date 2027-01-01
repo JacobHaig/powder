@@ -1510,7 +1510,12 @@ fn main() {
 /// the level's opening pause: the HUD draws the PAUSED indicator and the
 /// campaign placement hint (the library's `PAUSE_HINT` — the same constant
 /// the game shell draws) under the top bar.
-fn build_hud(level: &Option<Level>, world: &World, sandbox_seed: u64, paused_start: bool) -> HudInfo {
+fn build_hud(
+    level: &Option<Level>,
+    world: &World,
+    sandbox_seed: u64,
+    paused_start: bool,
+) -> HudInfo {
     match level {
         Some(lvl) => {
             let mut evaluator = GoalEvaluator::new(&lvl.goal, &lvl.zones);
