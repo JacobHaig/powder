@@ -19,14 +19,14 @@ pub use powder::game::runs::{
     BLAST_CISTERN_X, BLAST_CISTERN_Y, BLAST_RESERVOIR_H, BLAST_RESERVOIR_W, BLAST_RESERVOIR_X,
     BLAST_RESERVOIR_Y, BLAST_RIDGE_W, BLAST_RIDGE_X, BLAST_RIDGE_Y0, BLAST_RIDGE_Y1, DAM_LAKE_H,
     DAM_LAKE_W, DAM_LAKE_X, DAM_LAKE_Y, DAM_MOUTH_X, DAM_MOUTH_Y0, DAM_MOUTH_Y1, DAM_TUNNEL_X1,
-    DRIP_GARDEN_ACID_CLUSTERS, DRIP_GARDEN_BASE_Y0, DRIP_GARDEN_BASE_Y1, DRIP_GARDEN_BED_W,
-    DRIP_GARDEN_BED_X, DRIP_GARDEN_BED_Y0, DRIP_GARDEN_BED_Y1, DRIP_GARDEN_SAND_Y0,
-    DRIP_GARDEN_SAND_Y1, DRIP_GARDEN_SEED_STEP, DRIP_GARDEN_SEED_X0, DRIP_GARDEN_SEED_X1,
-    DRIP_GARDEN_SEED_Y, OIL_RUN_BRAZIER_H, OIL_RUN_BRAZIER_W, OIL_RUN_BRAZIER_X, OIL_RUN_BRAZIER_Y,
-    OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y, OIL_RUN_SHAFT_EAST_X, OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0,
-    OIL_RUN_SHAFT_Y1, SPROUT_SEED_STEP, SPROUT_TERRACE_BASE_Y, SPROUT_TERRACE_RISE,
-    SPROUT_TERRACE_STEPS, SPROUT_TERRACE_W, SPROUT_TERRACE_X0, SPROUT_WALL_EAST_X,
-    SPROUT_WALL_WEST_X, STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0, STEAM_BASIN_Y1,
+    DRIP_GARDEN_ACID_EVERY, DRIP_GARDEN_SEED_STEP, DRIP_GARDEN_TERRACE_BASE_Y,
+    DRIP_GARDEN_TERRACE_RISE, DRIP_GARDEN_TERRACE_STEPS, DRIP_GARDEN_TERRACE_W,
+    DRIP_GARDEN_TERRACE_X0, DRIP_GARDEN_WALL_EAST_X, DRIP_GARDEN_WALL_WEST_X, OIL_RUN_BRAZIER_H,
+    OIL_RUN_BRAZIER_W, OIL_RUN_BRAZIER_X, OIL_RUN_BRAZIER_Y, OIL_RUN_FIRE_X, OIL_RUN_FIRE_Y,
+    OIL_RUN_SHAFT_EAST_X, OIL_RUN_SHAFT_WEST_X, OIL_RUN_SHAFT_Y0, OIL_RUN_SHAFT_Y1,
+    SPROUT_SEED_STEP, SPROUT_TERRACE_BASE_Y, SPROUT_TERRACE_RISE, SPROUT_TERRACE_STEPS,
+    SPROUT_TERRACE_W, SPROUT_TERRACE_X0, SPROUT_WALL_EAST_X, SPROUT_WALL_WEST_X,
+    STEAM_BASIN_EAST_X, STEAM_BASIN_WEST_X, STEAM_BASIN_Y0, STEAM_BASIN_Y1,
 };
 
 /// Flat cell grid, indexed `x + y * width` (y up, row-major from y=0).
@@ -989,94 +989,92 @@ pub fn acid_bath() -> LevelFile {
     }
 }
 /// L10 — The Drip Garden (keep_alive, Plant — cultivate under a threat) —
-/// round-3 redesign.
+/// round-3 visibility rework: terraced beds.
 ///
-/// The manager's finding: the old L10 (The Green Clog) was an Acid Bath
-/// clone — acid dissolves a plug, water fills a cistern. The redesign keeps
-/// Acid featured but as the SUPPORTING threat; the core idea and verb are
-/// PLANTS: acid seeps up through a plant garden and dissolves the plants it
-/// wells up under, and the player's only element is Water — watered plants
-/// touch Water+Sand and grow into the air (§5 growth rule), refilling the
-/// gaps the acid opens. Keep the garden at or above `min_count` plants until
-/// `until_tick`. Teaches: plant growth as regeneration, acid dissolves plant,
-/// sustained quotas.
+/// The core idea and verb are PLANTS: acid wells up among a plant garden and
+/// dissolves the plants it touches, and the player's only element is Water —
+/// watered plants touch Water+Sand and grow UP into the air above their bed
+/// (§5 growth rule), refilling the gaps the acid opens. Keep the garden at or
+/// above `min_count` plants until `until_tick`. Teaches: plant growth as
+/// regeneration, acid dissolves plant, sustained quotas.
+///
+/// The round-3 fix (the manager's finding) is about what the WIN PICTURE reads
+/// as. §5 growth is interface-local — a plant cell only grows while IT touches
+/// Water+Sand — so on the old single flat bed the whole garden was a 1–2-cell
+/// band under a layer of poured water: at the win tick the plants were green
+/// dots under blue, not a garden. The beds are now TERRACES (as in Sprouts):
+/// `DRIP_GARDEN_TERRACE_STEPS` sand steps rise east, each carrying a dry
+/// sowing. Every wetted seed sprouts UP into the air above its terrace, so at
+/// the win tick the garden is a stack of green bands climbing the terraces —
+/// clearly visible above the water line and clearly more numerous than the dry
+/// sowing at t0, even after the acid seep has eaten its share.
 ///
 /// Why this is not the Acid Bath / old-Clog puzzle: no gate, no plug to
 /// dissolve, no reservoir, no cistern, and the player never pours acid. The
 /// acid is an environmental seep (terrain, not palette); the player's verb is
-/// cultivate — water the bed so the garden outgrows the acid. L9 shows acid
+/// cultivate — water the beds so the garden outgrows the acid. L9 shows acid
 /// as a precision tool on wood; this shows plants living (and being eaten).
 ///
 /// Clarity standard (shared with the round-2 rework):
-/// * **Nothing under the palette bar.** Pedestal (top y 15), garden bed
-///   (y 16–30) and the seep pool (y 31+) all sit clear of the bottom bar
-///   band (y 0–13).
-/// * **The board fills.** The garden bed spans x 100–400 and the acid seep
-///   wells up among the seeds across it: the threat (seep), the target
-///   (garden) and the tool (water pour) all read at board scale.
-/// * **No dead decoration.** Bed, end walls, seeds and the acid clusters are
-///   all load-bearing. No Plant in the palette: KeepAlive counts world-wide
-///   Plant cells, so a Plant chip would let the player paint the goal
-///   instead of cultivating it.
+/// * **Nothing under the palette bar.** The terraces rise from the bedrock
+///   (y 4); the lowest seed row (y 27) and the whole garden sit clear of the
+///   bottom bar band (y 0–13). The containing walls keep every drop of water
+///   on the terraces.
+/// * **The board fills.** The terraces span x 40–489 and the acid seep wells
+///   up among the seeds across them: the threat (seep), the target (garden)
+///   and the tool (water pour) all read at board scale.
+/// * **No dead decoration.** Every terrace, wall, seed and acid well is
+///   load-bearing. No Plant in the palette: KeepAlive counts world-wide Plant
+///   cells, so a Plant chip would let the player paint the goal instead of
+///   cultivating it.
 /// * **No id leak.** Zoneless level; the goal sentence names the threat and
 ///   the verb.
 ///
-/// The garden/seep geometry lives with the shared winning-run script
+/// The terrace/seep geometry lives with the shared winning-run script
 /// (`powder::game::runs`), so terrain and solution agree on where the
 /// puzzle's moving parts are.
 pub fn drip_garden() -> LevelFile {
     let mut g = Grid::new(500, 250);
     bedrock(&mut g);
 
-    // Pedestal: full-width rock band x 0–499, y 4–15 (top y 15) — garden and
-    // spout sit above the palette-bar band.
-    g.fill_rect(0, 4, 500, 12, ParticalType::Rock);
-
-    // Garden bed: a shallow sand layer (y 28–30) over a rock base (y 16–27),
-    // x 100–400 on the pedestal; rock end walls (x 98–99 / x 401–402,
-    // y 16–40) keep the bed and the poured water in place. The rock base
-    // stops the acid seep eating down through the bed and consuming itself
-    // (measured: a deep sand bed lets the pool drain straight down).
-    g.fill_rect(
-        DRIP_GARDEN_BED_X,
-        DRIP_GARDEN_BASE_Y0,
-        DRIP_GARDEN_BED_W,
-        DRIP_GARDEN_BASE_Y1 - DRIP_GARDEN_BASE_Y0 + 1,
-        ParticalType::Rock,
-    );
-    g.fill_rect(
-        DRIP_GARDEN_BED_X,
-        DRIP_GARDEN_SAND_Y0,
-        DRIP_GARDEN_BED_W,
-        DRIP_GARDEN_SAND_Y1 - DRIP_GARDEN_SAND_Y0 + 1,
-        ParticalType::Sand,
-    );
-    for y in DRIP_GARDEN_BED_Y0..=40 {
-        g.set(98, y, ParticalType::Rock);
-        g.set(99, y, ParticalType::Rock);
-        g.set(401, y, ParticalType::Rock);
-        g.set(402, y, ParticalType::Rock);
+    // Terraced garden beds: DRIP_GARDEN_TERRACE_STEPS sand steps, each 30 wide,
+    // rising east by DRIP_GARDEN_TERRACE_RISE. Step i is solid sand from the
+    // bedrock (y 4) up to its top (DRIP_GARDEN_TERRACE_BASE_Y + i*RISE); a dry
+    // sowing of seeds rests on each surface, one cell above the top. The sand
+    // is deep enough that an acid well cannot eat down through a terrace and
+    // consume itself.
+    for i in 0..DRIP_GARDEN_TERRACE_STEPS {
+        let x0 = DRIP_GARDEN_TERRACE_X0 + i * DRIP_GARDEN_TERRACE_W;
+        let top = DRIP_GARDEN_TERRACE_BASE_Y + i * DRIP_GARDEN_TERRACE_RISE;
+        g.fill_rect(x0, 4, DRIP_GARDEN_TERRACE_W, top - 3, ParticalType::Sand);
+        let surf = top + 1;
+        let mut sx = x0 + 1;
+        let mut j = 0;
+        while sx < x0 + DRIP_GARDEN_TERRACE_W {
+            g.set(sx, surf, ParticalType::Plant);
+            // The acid seep: a single well directly over every N-th seed. The
+            // acid's down-neighbour scan hits the seed first, so its bites land
+            // on the garden instead of the bed; it is consumed as it feeds
+            // (25 %/bite), so the seep is a finite burst the watered growth
+            // outgrows.
+            if j % DRIP_GARDEN_ACID_EVERY == 0 {
+                g.set(sx, surf + 1, ParticalType::Acid);
+            }
+            j += 1;
+            sx += DRIP_GARDEN_SEED_STEP;
+        }
     }
-
-    // The seeds: dry plant cells resting on the bed (y 31), spaced
-    // DRIP_GARDEN_SEED_STEP apart. Dry seeds never grow (no water) — the
-    // garden only moves when the player waters it or the acid eats it.
-    let mut x = DRIP_GARDEN_SEED_X0;
-    while x <= DRIP_GARDEN_SEED_X1 {
-        g.set(x, DRIP_GARDEN_SEED_Y, ParticalType::Plant);
-        x += DRIP_GARDEN_SEED_STEP;
+    // Containing walls: west holds the lowest terrace's water, east the top
+    // terraces'. Both run from the bedrock past the highest water line so no
+    // drop reaches the palette-bar band.
+    let west_top = DRIP_GARDEN_TERRACE_BASE_Y + 10;
+    let east_top =
+        DRIP_GARDEN_TERRACE_BASE_Y + DRIP_GARDEN_TERRACE_STEPS * DRIP_GARDEN_TERRACE_RISE + 8;
+    for y in 4..=west_top {
+        g.set(DRIP_GARDEN_WALL_WEST_X, y, ParticalType::Rock);
     }
-
-    // The acid seep: single-cell wells welling up over seed columns. Each
-    // well sits directly over a seed at (s, 31): the acid's down-neighbour
-    // scan hits the seed first, so its bites land on the garden instead of
-    // the bed. Measured alternatives failed: a falling spout dumps ~16
-    // cells/tick (a flash flood), a surface pool oozes at ~0.2 cells/tick
-    // but eats straight down and vanishes before reaching the seeds, and
-    // dense multi-cell clusters eat the garden faster than watered growth
-    // can ramp (a loss at tick 5).
-    for s in DRIP_GARDEN_ACID_CLUSTERS {
-        g.set(s, DRIP_GARDEN_SEED_Y + 1, ParticalType::Acid);
+    for y in 4..=east_top {
+        g.set(DRIP_GARDEN_WALL_EAST_X, y, ParticalType::Rock);
     }
 
     LevelFile {
@@ -1088,19 +1086,21 @@ pub fn drip_garden() -> LevelFile {
         zones: vec![],
         goal: Goal::KeepAlive {
             protect: "Plant".into(),
-            min_count: 46,
+            min_count: 122,
             until_tick: 600,
         },
         // No em dash / arrows: FONT8X8 has no glyph for them (the
         // font-coverage test in render.rs fails the build if one returns).
         goal_sentence: Some(
-            "Acid seeps up through the garden. Water it and let the plants outgrow the acid."
+            "Acid seeps up through the terraced garden. Water it and let the plants outgrow the acid."
                 .into(),
         ),
         // No Plant in the palette: KeepAlive counts world-wide Plant cells,
         // so a Plant chip would let the player paint the goal instead of
-        // growing it.
-        palette: vec![PaletteEntry::new("Water", 800)],
+        // growing it. Water quota trimmed 800 -> 300: on terraces the water
+        // lands as droplets on each bed, so a third of the old dump wets every
+        // terrace and the win picture reads green, not blue.
+        palette: vec![PaletteEntry::new("Water", 300)],
         par_ticks: 600,
         stars: Stars {
             one: 900,
@@ -1108,11 +1108,14 @@ pub fn drip_garden() -> LevelFile {
             three: 600,
         },
         // Fixed-tick win: rate the defence by the garden still standing at
-        // the win tick (the script's notes carry the measured curve).
+        // the win tick (the script's notes carry the measured curve). A well
+        // watered garden reaches ~208 plants across the terraces by t600; a
+        // no-action run settles at ~120, below min_count (the level is losable
+        // by doing nothing).
         survival_stars: Some(SurvivalStars {
-            one: 46,
-            two: 60,
-            three: 70,
+            one: 122,
+            two: 160,
+            three: 195,
         }),
     }
 }

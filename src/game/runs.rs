@@ -263,63 +263,67 @@ pub const STEAM_MAX_TICKS: u32 = 800;
 
 // ---------------------------------------------------------------------------
 // L10 — The Drip Garden: the acid-seep cultivation race (shared with the
-// level builder). A plant garden rests on a contained sand bed; acid seeps up
-// through it in clusters welling up among the seeds, dissolving the plants it
-// touches. The player has water only: watered plants touch Water+Sand and
-// grow into the air (§5 growth rule), refilling the gaps the acid opens. The
-// goal (KeepAlive Plant) holds the garden above min_count until until_tick —
-// the core verb is cultivate; acid is the supporting threat, never the
-// player's tool.
+// level builder). A plant garden rests on TERRACED sand beds; acid wells up
+// among the seeds on every terrace, dissolving the plants it touches. The
+// player has water only: watered plants touch Water+Sand and grow UP into the
+// air above their terrace (§5 growth rule), refilling the gaps the acid opens.
+// The goal (KeepAlive Plant) holds the garden above min_count until
+// until_tick — the core verb is cultivate; acid is the supporting threat.
+//
+// Why terraces (the round-3 visibility fix): on the old single flat bed the
+// win tick showed a 1-2-cell plant band under a layer of poured water — blue
+// dots, not a garden (§5 growth is interface-local, so a flat bed caps the
+// garden at the seed row). Stepping the beds up east gives every terrace its
+// own wet seed row that sprouts UP into the air above it: at the win tick the
+// garden is a stack of green bands climbing the terraces, clearly visible
+// above the water line and clearly more numerous than the dry sowing at t0,
+// even after the acid seep has eaten its share.
 // ---------------------------------------------------------------------------
 
-/// The garden bed: contained sand bed x 100-400, y 16-30 (top y 30) on the
-/// pedestal (top y 15). Rock end walls (x 98-99 / x 401-402, y 16-40) keep
-/// the bed and the poured water in place.
-pub const DRIP_GARDEN_BED_X: i32 = 100;
-pub const DRIP_GARDEN_BED_W: i32 = 301;
-pub const DRIP_GARDEN_BED_Y0: i32 = 16;
-pub const DRIP_GARDEN_BED_Y1: i32 = 30;
-/// The seeds: dry plant cells resting on the bed (top y 30), one cell row at
-/// y 31, spaced [`DRIP_GARDEN_SEED_STEP`] apart across x 110-390 (57 seeds).
-/// Dry seeds never grow (no water) — the garden only moves when the player
-/// waters it or the acid eats it.
-pub const DRIP_GARDEN_SEED_Y: i32 = 31;
-pub const DRIP_GARDEN_SEED_X0: i32 = 110;
-pub const DRIP_GARDEN_SEED_X1: i32 = 390;
-pub const DRIP_GARDEN_SEED_STEP: i32 = 5;
-/// The acid seep: clusters of acid welling up among the seeds (the bed is
-/// a shallow sand layer over a rock base). Measured alternatives all failed:
-/// a falling spout dumps ~16 cells/tick (a flash flood that consumes itself
-/// on the bed in ~20 ticks), and a surface pool oozes at ~0.2 cells/tick but
-/// eats straight down and vanishes before reaching the seeds. Clusters placed
-/// AT the seed rows put acid in cardinal contact with plants, so its bites
-/// land on the garden instead of the bed: the seep eats the plants it wells
-/// up under, and the player outgrows it with water.
+/// Terrace geometry: `DRIP_GARDEN_TERRACE_STEPS` beds, each
+/// `DRIP_GARDEN_TERRACE_W` wide, stepping up east by `DRIP_GARDEN_TERRACE_RISE`.
+/// Step `i` occupies x [`DRIP_GARDEN_TERRACE_X0`] + i*W .. +W-1 with its sand
+/// top at `DRIP_GARDEN_TERRACE_BASE_Y` + i*RISE; its seed row is one cell
+/// above that. Solid sand fill from the bedrock up (stable, and deep enough
+/// that an acid well cannot eat down through a terrace and consume itself).
+pub const DRIP_GARDEN_TERRACE_X0: i32 = 40;
+pub const DRIP_GARDEN_TERRACE_W: i32 = 30;
+pub const DRIP_GARDEN_TERRACE_RISE: i32 = 2;
+pub const DRIP_GARDEN_TERRACE_STEPS: i32 = 15;
+pub const DRIP_GARDEN_TERRACE_BASE_Y: i32 = 26;
+/// Seed spacing along each terrace surface. Dry seeds never grow (no water):
+/// the garden only moves when the player waters it or the acid eats it.
+pub const DRIP_GARDEN_SEED_STEP: i32 = 3;
+/// The acid seep: a single acid cell directly over EVERY `N`-th seed on every
+/// terrace (`DRIP_GARDEN_ACID_EVERY`). The acid's down-neighbour scan hits the
+/// seed first, so its bites land on the garden instead of the bed; it is
+/// consumed as it feeds (25 %/bite, §5), so the seep is a finite burst that
+/// eats its share of the garden before the watered growth outgrows it.
+/// Measured: N=4 (one well per 4 seeds, ~45 wells) is the balance — a no-action
+/// run settles below min_count (losable), while a watered run outgrows the
+/// seep and the garden reads as a thicket at the win tick. N=3 was too hot:
+/// the seep ate the watered garden's ramp low enough that no min_count kept
+/// the no-action run losable AND the watered run alive.
+pub const DRIP_GARDEN_ACID_EVERY: i32 = 4;
+/// Containing walls: west (x 38) holds the lowest terrace's water, east
+/// (x 490) holds the top terraces'. Both run from the bedrock past the
+/// highest water line so no drop reaches the palette-bar band.
+pub const DRIP_GARDEN_WALL_WEST_X: i32 = 38;
+pub const DRIP_GARDEN_WALL_EAST_X: i32 = 490;
+/// Water pour: [`DRIP_GARDEN_POUR_PER_TICK`] cells per tick, sweeping across
+/// the whole terrace band at [`DRIP_GARDEN_POUR_Y`] (just above the top
+/// terrace) — the player sweeps water over the beds; droplets land on each
+/// terrace and wet its seeds. Water never evaporates, so the wet beds keep
+/// growing after the pour ends (and water does not dilute acid, §5).
 ///
-/// Each well is a single acid cell directly over a seed column `s` — the
-/// acid's down-neighbour scan hits the seed at (s, 31) first, so its bites
-/// land on the garden instead of the bed (measured: multi-cell clusters bite
-/// the bed sand far more than the plants, and a dense set of them eats the
-/// garden faster than watered growth can ramp). One well per seed column,
-/// spread across the bed: a moderate, readable seep.
-pub const DRIP_GARDEN_ACID_CLUSTERS: [i32; 26] = [
-    115, 125, 135, 145, 155, 165, 175, 185, 195, 205, 215, 225, 235, 245, 255, 265, 275, 285, 295,
-    305, 315, 325, 335, 345, 355, 365,
-];
-/// The bed's sand layer: y 28-30 (3 rows) over a rock base (y 16-27) — deep
-/// enough for the seeds' growth contact, shallow enough that a seep cluster
-/// cannot eat down through the whole bed.
-pub const DRIP_GARDEN_SAND_Y0: i32 = 28;
-pub const DRIP_GARDEN_SAND_Y1: i32 = 30;
-pub const DRIP_GARDEN_BASE_Y0: i32 = 16;
-pub const DRIP_GARDEN_BASE_Y1: i32 = 27;
-/// Water pour: [`DRIP_GARDEN_POUR_PER_TICK`] cells per tick, spreading across
-/// the garden band above the seeds at y 50 — below the spout floor (y 66), so
-/// the pour never lands in the hopper; falling water crosses the drip stream
-/// untouched (water does not dilute acid, §5). Water never evaporates, so an
-/// early dump leaves a persistent wet film that keeps growing the garden.
-pub const DRIP_GARDEN_POUR_Y: i32 = 35;
-pub const DRIP_GARDEN_POUR_PER_TICK: u32 = 8;
+/// The pour rate is deliberately brisk (the quota lands in ~10 ticks): water
+/// poured from this height takes several ticks to fall and spread onto the
+/// seed rows, and the acid seep eats during that ramp. A brisk sweep wets the
+/// beds fast enough that watered regrowth outpaces the seep before it can
+/// strip the garden below min_count (measured: pour 6/tick lost the run; 30
+/// wins it with margin).
+pub const DRIP_GARDEN_POUR_Y: i32 = 58;
+pub const DRIP_GARDEN_POUR_PER_TICK: u32 = 30;
 /// Tick budget for the water-the-garden script.
 pub const DRIP_GARDEN_MAX_TICKS: u32 = 800;
 
@@ -1411,15 +1415,15 @@ pub fn steam_and_stone_two_pour_run(
 // ---------------------------------------------------------------------------
 
 /// Run the Drip Garden winning script: pour the water quota
-/// ([`DRIP_GARDEN_POUR_PER_TICK`] cells per tick) spreading across the
-/// garden band ([`DRIP_GARDEN_POUR_Y`], x [`DRIP_GARDEN_SEED_X0`]..=
-/// [`DRIP_GARDEN_SEED_X1`]) until the quota is spent. Watered plants touch
-/// Water+Sand and grow into the air (§5), refilling the gaps the acid seep
-/// eats; the goal (KeepAlive Plant ≥ min_count) must hold Won until the
-/// goal's `until_tick` (within [`DRIP_GARDEN_MAX_TICKS`]).
+/// ([`DRIP_GARDEN_POUR_PER_TICK`] cells per tick) sweeping across the whole
+/// terrace band at [`DRIP_GARDEN_POUR_Y`] until the quota is spent. Water lands
+/// as droplets on each terrace bed; watered plants touch Water+Sand and grow UP
+/// into the air above their terrace (§5), refilling the gaps the acid seep
+/// eats. The goal (KeepAlive Plant ≥ min_count) must hold Won until the goal's
+/// `until_tick` (within [`DRIP_GARDEN_MAX_TICKS`]).
 ///
 /// The middle capture moment is 5 ticks after the first regrowth — the seep
-/// biting, the watered bed sprouting, the race visibly on.
+/// biting, the watered beds sprouting, the race visibly on.
 ///
 /// `stop_after`, when set, halts the script after that tick (the capture path
 /// uses it to reproduce the middle moment deterministically).
@@ -1442,15 +1446,15 @@ pub fn drip_garden_water_run(
     let mut lost: Option<String> = None;
     let mut plant_low = plant_start;
     let mut traj: Vec<String> = Vec::new();
-    let band = DRIP_GARDEN_SEED_X1 - DRIP_GARDEN_SEED_X0 + 1;
+    let band = DRIP_GARDEN_TERRACE_STEPS * DRIP_GARDEN_TERRACE_W;
     for tick in 0..=DRIP_GARDEN_MAX_TICKS {
-        // Water POUR_PER_TICK cells per tick, spreading across the band — the
-        // player dumps the water early to wet the whole bed (water persists,
-        // so the wet film outgrows the acid drip).
+        // Water POUR_PER_TICK cells per tick, sweeping across the whole terrace
+        // band — droplets land on each bed and wet its seeds (water persists,
+        // so the wet beds outgrow the acid seep).
         if poured < water_quota {
             for i in 0..DRIP_GARDEN_POUR_PER_TICK {
                 let idx = (tick * DRIP_GARDEN_POUR_PER_TICK + i) % band as u32;
-                let px = DRIP_GARDEN_SEED_X0 + idx as i32;
+                let px = DRIP_GARDEN_TERRACE_X0 + idx as i32;
                 world.spawn_at(px, DRIP_GARDEN_POUR_Y, ParticalType::Water);
                 poured += 1;
             }
@@ -1483,14 +1487,27 @@ pub fn drip_garden_water_run(
     }
     let plant_end = count_world(world, &ParticalType::Plant);
     let acid_left = count_world(world, &ParticalType::Acid);
+    // Visibility proof: the garden must read as a thicket climbing the
+    // terraces — count the plant rows and their vertical span at the settle.
+    let (p_rows, p_min, p_max) = type_row_span(world, &ParticalType::Plant);
+    let water = count_world(world, &ParticalType::Water);
+    let (w_rows, w_min, w_max) = type_row_span(world, &ParticalType::Water);
     let mut notes = format!(
-        "water poured {} of {}; plant {} → {} (low {}); acid left {}; [{}]",
+        "water poured {} of {}; plant {} → {} (low {}) across {} rows (y {}-{}); \
+         acid left {} (water {} across {} rows, y {}-{}); [{}]",
         poured,
         water_quota,
         plant_start,
         plant_end,
         plant_low,
+        p_rows,
+        p_min,
+        p_max,
         acid_left,
+        water,
+        w_rows,
+        w_min,
+        w_max,
         traj.join(" ")
     );
     if let Some(reason) = &lost {
