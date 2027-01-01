@@ -428,6 +428,12 @@ pub fn draw_star<T: RenderTarget>(
 pub use powder::game::layout::{HUD_BOTTOM_H, HUD_TOP_H};
 /// HUD text scale (glyphs are 8 px tall at scale 1 → 16 px here).
 const HUD_SCALE: i32 = 2;
+/// The campaign opening-pause hint, drawn under the PAUSED indicator while a
+/// campaign level sits paused before its first tick (the shell supplies it
+/// through [`HudState::hint`]). FONT8X8-only text — gated by
+/// `pause_hint_uses_only_font_covered_chars` below (the font has no em dash
+/// or arrow glyphs; an uncovered char would show as a gap).
+pub const PAUSE_HINT: &str = "Place now. Space starts.";
 /// Tints cycled across goal zones so multiple zones stay distinguishable.
 const ZONE_TINTS: [[u8; 3]; 4] = [
     [80, 200, 255],  // cyan
@@ -494,7 +500,9 @@ pub fn draw_zones<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
 }
 
 /// Top bar: level name (left), goal sentence (center, empty = no goal line,
-/// i.e. sandbox), tick counter + par (right), plus a PAUSED indicator.
+/// i.e. sandbox), tick counter + par (right), plus a PAUSED indicator — and,
+/// when the shell supplies one ([`HudState::hint`]: the campaign
+/// opening-pause placement hint), the hint line centred under it.
 pub fn draw_hud_top<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
     let w = map::WINDOW_WIDTH as i32;
     canvas.set_blend_mode(BlendMode::Blend);
@@ -564,6 +572,21 @@ pub fn draw_hud_top<T: RenderTarget>(canvas: &mut Canvas<T>, hud: &HudState) {
             Color::RGB(255, 255, 120),
             HUD_SCALE,
         );
+        // The campaign opening-pause hint (the shell supplies it only while
+        // a campaign level sits paused before its first tick — see
+        // [`HudState::hint`]): "place material now, Space starts the clock",
+        // centred under the PAUSED indicator.
+        if !hud.hint.is_empty() {
+            let hw = text_width(hud.hint, HUD_SCALE);
+            draw_text(
+                canvas,
+                hud.hint,
+                (w - hw) / 2,
+                HUD_TOP_H + 8 + 24,
+                Color::RGB(255, 220, 120),
+                HUD_SCALE,
+            );
+        }
     }
 }
 
@@ -899,6 +922,24 @@ mod tests {
         }
     }
 
+    /// The campaign opening-pause hint (PAUSE_HINT) must use only characters
+    /// FONT8X8 can draw — the same gate as the goal texts: an unmapped or
+    /// blank glyph (an em dash, say) would show as a gap inside the hint
+    /// itself, exactly the bug class `goal_texts_use_only_font_covered_chars`
+    /// exists to prevent.
+    #[test]
+    fn pause_hint_uses_only_font_covered_chars() {
+        for ch in PAUSE_HINT.chars() {
+            assert!(
+                glyph_renders(ch),
+                "PAUSE_HINT contains {:?} (U+{:04X}), which FONT8X8 cannot \n\
+                 render — replace it with a supported character (an \n                         em dash shows as a gap)",
+                ch,
+                ch as u32
+            );
+        }
+    }
+
     /// Drift gate (game side): the shell's campaign frame layout must be the
     /// shared layout contract powder-capture mirrors — the capture side's
     /// gate is powder-capture's `capture_matches_game_world_layout`. The
@@ -1030,8 +1071,11 @@ mod tests {
             // assertions below are pinned to the campaign mapping the world
             // texture uses, so a flip that drifts back to GRID_HEIGHT fails.
             view_h: 236,
-            paused: false,
+            // Paused with the campaign hint supplied: draw_hud_top then shows
+            // both the PAUSED indicator and the hint line (asserted below).
+            paused: true,
             brush_radius: 8,
+            hint: PAUSE_HINT,
         };
         draw_zones(&mut canvas, &hud);
         draw_hud_top(&mut canvas, &hud);
@@ -1093,6 +1137,17 @@ mod tests {
         let has_label = (414..442u32)
             .any(|x| (796..820u32).any(|y| surface_pixel_rgb(&surface, x, y) == label_px));
         assert!(has_label, "zone label not found inside the zone rect");
+
+        // Pause state (opaque glyphs, assertable on the white backdrop): the
+        // PAUSED indicator centred under the top bar — "PAUSED" is 6 chars *
+        // 16 px = 96 wide, so x starts at (2000 - 96) / 2 = 952, y =
+        // HUD_TOP_H + 8 = 56, scale 2. Its 'P' row 1 (0xF0 = cols 0-3) lights
+        // pixel (954, 58).
+        assert_eq!(surface_pixel_rgb(&surface, 954, 58), (255, 255, 120));
+        // The campaign placement hint (PAUSE_HINT: 24 chars * 16 px = 384
+        // wide, x from (2000 - 384) / 2 = 808; y = 56 + 24 = 80, scale 2,
+        // amber): its 'P' row 1 (0xF0 = cols 0-3) lights (810, 82).
+        assert_eq!(surface_pixel_rgb(&surface, 810, 82), (255, 220, 120));
 
         // --- win/lose overlay (B2): panel stars ---
         use crate::OverlayState;

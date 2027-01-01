@@ -183,7 +183,8 @@ crash.
 - Number keys **1–9, 0, -, =** select elements *directly* (replaces the
   current `1`-cycles-type behavior; cycle moves to `Tab`).
 - **R** restart level, **Esc** menu/pause, **Space** pause, **Enter** advance.
-- **Mouse wheel** cycles brush size (4 / 8 / 12 / 20 cells).
+- **Mouse wheel** cycles brush size (1 / 4 / 8 / 12 / 20 cells; campaign
+  levels open with the 1-cell brush selected).
 - **Right-click** erase (refund in campaign, free in sandbox).
 - Arrow-key panning stays (sandbox); campaign levels fit one viewport, so
   panning is optional there.

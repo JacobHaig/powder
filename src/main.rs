@@ -11,14 +11,16 @@
 //! ```
 //!
 //! Campaign rules (§4.2–§4.7): levels load from `levels/*.json` (sorted by
-//! chapter/name), painting decrements per-element quotas (blocked at 0),
-//! right-click erase refunds quota in campaign (free in sandbox), goals are
-//! evaluated every 10 ticks via the engine's [`powder::game::goals`], wins and
-//! losses freeze the sim behind an overlay, and stars/best-ticks/unlocks
-//! persist to `%APPDATA%/powder/save.json` (corrupt or missing ⇒ fresh start).
+//! chapter/name), campaign levels open paused with the one-cell brush
+//! selected (place material first; Space starts the clock), painting
+//! decrements per-element quotas (blocked at 0), right-click erase refunds
+//! quota in campaign (free in sandbox), goals are evaluated every 10 ticks
+//! via the engine's [`powder::game::goals`], wins and losses freeze the sim
+//! behind an overlay, and stars/best-ticks/unlocks persist to
+//! `%APPDATA%/powder/save.json` (corrupt or missing ⇒ fresh start).
 //!
 //! Input rebinds (§4.8): number keys 1–9/0/-/= select palette elements
-//! directly, Tab cycles, the wheel cycles brush size (4/8/12/20 cells), R
+//! directly, Tab cycles, the wheel cycles brush size (1/4/8/12/20 cells), R
 //! restarts, Space pauses (skips ticks, keeps rendering), Esc toggles the
 //! menu, Enter advances.
 //!
@@ -103,6 +105,11 @@ pub struct HudState<'a> {
     pub view_h: i32,
     pub paused: bool,
     pub brush_radius: i32,
+    /// On-screen hint line drawn under the PAUSED indicator while the level
+    /// is paused; empty = no hint. The campaign shell fills this with
+    /// [`render::PAUSE_HINT`] while a level sits paused before its first
+    /// tick (place material, then Space starts); sandbox never sets it.
+    pub hint: &'a str,
 }
 
 /// View state for the win/lose overlay panel.
@@ -122,10 +129,19 @@ pub struct OverlayState<'a> {
 // Input / palette constants (B3, game plan §4.8)
 // ---------------------------------------------------------------------------
 
-/// Brush radii in cells, cycled with the mouse wheel.
-const BRUSH_SIZES: [i32; 4] = [4, 8, 12, 20];
-/// Default brush index (radius 8).
-const DEFAULT_BRUSH: usize = 1;
+/// Brush radii in cells, cycled with the mouse wheel. The smallest entry
+/// (radius 1) paints exactly one cell — the precise-placement brush: level 3
+/// (Pyre) and level 6 (Powder Cache) hand out five Fire for five far-apart
+/// targets, which a radius-4 disc would waste in a single click.
+const BRUSH_SIZES: [i32; 5] = [1, 4, 8, 12, 20];
+/// Default brush index (radius 8) — the sandbox default and the index fresh
+/// saves start at.
+const DEFAULT_BRUSH: usize = 2;
+/// Brush index campaign levels start with: the one-cell brush, so one click
+/// places exactly one cell (one Fire on one pyre/cache). Reset on every
+/// campaign start/restart (see [`begin_level`]); not persisted — the saved
+/// brush stays the player's sandbox preference.
+const CAMPAIGN_BRUSH: usize = 0;
 
 /// Palette hotkeys in order: 1–9, 0, -, = (up to 12 elements — the v1 cap).
 const HOTKEYS: [Keycode; 12] = [
@@ -559,6 +575,14 @@ fn evaluate_goal(
 /// `Playing`, or a win/lose overlay when the goal settles immediately (e.g.
 /// a trivially-satisfiable test level). Falls back to `LevelSelect` if the
 /// level could not be started.
+///
+/// The level opens PAUSED with the one-cell brush selected: the sim runs on
+/// a fixed 100 Hz timestep, and levels like 3 (Pyre) / 6 (Powder Cache) /
+/// 10 would otherwise be decided within a few ticks of opening — before a
+/// human can react. Paused, the player places material at leisure (painting
+/// is not gated by `paused`; only the tick loop is) and Space starts the
+/// clock. The brush resets to [`CAMPAIGN_BRUSH`] on every campaign
+/// start/restart so each level begins with the precise one-cell brush.
 fn begin_level(
     world: &mut world::World,
     levels: &[Level],
@@ -566,6 +590,8 @@ fn begin_level(
     campaign: &mut Option<Campaign>,
     tick: &mut u64,
     selected: &mut usize,
+    paused: &mut bool,
+    brush: &mut usize,
     idx: usize,
 ) -> Mode {
     let mut camp = match start_level(world, levels, idx) {
@@ -574,6 +600,8 @@ fn begin_level(
     };
     *tick = 0;
     *selected = (*selected).min(levels[idx].palette.len().saturating_sub(1));
+    *paused = true;
+    *brush = CAMPAIGN_BRUSH;
     let settled = evaluate_goal(&mut camp, world, *tick, levels, save);
     *campaign = Some(camp);
     match settled {
@@ -659,6 +687,8 @@ pub fn main() {
                     &mut campaign,
                     &mut tick,
                     &mut selected,
+                    &mut paused,
+                    &mut brush,
                     idx,
                 );
             } else {
@@ -766,6 +796,8 @@ pub fn main() {
                     Keycode::Return => {
                         // Start the selected level if it exists and is unlocked.
                         if level_sel < levels.len() && level_sel <= save.unlocked {
+                            // begin_level opens the level paused (place first,
+                            // Space starts) with the one-cell brush selected.
                             mode = begin_level(
                                 &mut world,
                                 &levels,
@@ -773,9 +805,10 @@ pub fn main() {
                                 &mut campaign,
                                 &mut tick,
                                 &mut selected,
+                                &mut paused,
+                                &mut brush,
                                 level_sel,
                             );
-                            paused = false;
                             last = Instant::now();
                             accumulator = 0.0;
                         }
@@ -800,7 +833,8 @@ pub fn main() {
                         }
                     }
                     Keycode::R => {
-                        // Restart: same level, fresh board + quotas + ticks.
+                        // Restart: same level, fresh board + quotas + ticks
+                        // (begin_level re-opens it paused, one-cell brush).
                         if let Some(idx) = campaign.as_ref().map(|c| c.index) {
                             mode = begin_level(
                                 &mut world,
@@ -809,9 +843,10 @@ pub fn main() {
                                 &mut campaign,
                                 &mut tick,
                                 &mut selected,
+                                &mut paused,
+                                &mut brush,
                                 idx,
                             );
-                            paused = false;
                         }
                     }
                     Keycode::Space => {
@@ -833,9 +868,10 @@ pub fn main() {
                                             &mut campaign,
                                             &mut tick,
                                             &mut selected,
+                                            &mut paused,
+                                            &mut brush,
                                             next,
                                         );
-                                        paused = false;
                                     } else {
                                         mode = Mode::LevelSelect;
                                     }
@@ -850,9 +886,10 @@ pub fn main() {
                                         &mut campaign,
                                         &mut tick,
                                         &mut selected,
+                                        &mut paused,
+                                        &mut brush,
                                         idx,
                                     );
-                                    paused = false;
                                 }
                             }
                             _ => {}
@@ -897,7 +934,7 @@ pub fn main() {
         // Mouse wheel: in the sandbox it zooms (scroll toward the user = zoom
         // in, away = zoom out), anchored on the cursor so the point under it
         // stays put. Holding Ctrl turns the wheel back into the brush-size
-        // cycler (4/8/12/20 cells, persisted). Campaign keeps wheel = brush.
+        // cycler (1/4/8/12/20 cells, persisted). Campaign keeps wheel = brush.
         if input.wheel != 0 {
             let ctrl = input.is_held(Keycode::LCtrl) || input.is_held(Keycode::RCtrl);
             if mode == Mode::Sandbox && !ctrl {
@@ -1145,6 +1182,7 @@ pub fn main() {
                     view_h,
                     paused,
                     brush_radius: BRUSH_SIZES[brush],
+                    hint: "", // sandbox: no pause hint (unlimited paint, no goals)
                 };
                 render::draw_zones(&mut canvas, &hud);
                 render::draw_hud_top(&mut canvas, &hud);
@@ -1161,6 +1199,16 @@ pub fn main() {
                 );
                 if let Some(camp) = &campaign {
                     if let Some(level) = levels.get(camp.index) {
+                        // A campaign level opens paused (see [`begin_level`]):
+                        // while it sits paused before its first tick, show the
+                        // placement hint under the PAUSED indicator. Once the
+                        // clock has run (tick > 0) or the level is running, no
+                        // hint — a mid-level pause shows only PAUSED.
+                        let hint = if mode == Mode::Playing && paused && tick == 0 {
+                            render::PAUSE_HINT
+                        } else {
+                            ""
+                        };
                         // Every zone carries a visible label: the authored one
                         // when present, else the id title-cased (never blank,
                         // never the raw id) — `render::draw_zones` draws it on
@@ -1203,6 +1251,7 @@ pub fn main() {
                             view_h,
                             paused,
                             brush_radius: BRUSH_SIZES[brush],
+                            hint,
                         };
                         render::draw_zones(&mut canvas, &hud);
                         render::draw_hud_top(&mut canvas, &hud);
