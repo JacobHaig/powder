@@ -404,7 +404,10 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
         }
         Goal::GrowTo { element, need } => {
             if element_from_name(element).is_none() {
-                err(&mut r, format!("goal GrowTo: unknown element '{}'", element));
+                err(
+                    &mut r,
+                    format!("goal GrowTo: unknown element '{}'", element),
+                );
             }
             if *need == 0 {
                 err(&mut r, "goal GrowTo: need must be > 0".into());
@@ -412,7 +415,10 @@ pub fn validate(level: &LevelFile, source: &str) -> ValidationReport {
         }
         Goal::Transform { target, need } => {
             if element_from_name(target).is_none() {
-                err(&mut r, format!("goal Transform: unknown element '{}'", target));
+                err(
+                    &mut r,
+                    format!("goal Transform: unknown element '{}'", target),
+                );
             }
             if *need == 0 {
                 err(&mut r, "goal Transform: need must be > 0".into());
@@ -810,11 +816,9 @@ mod tests {
             element: "Moss".into(),
             need: 5,
         };
-        assert!(
-            errors_of(level)
-                .iter()
-                .any(|e| e.contains("unknown element 'Moss'"))
-        );
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("unknown element 'Moss'")));
         let mut level = sample();
         level.goal = Goal::GrowTo {
             element: "Plant".into(),
@@ -828,11 +832,9 @@ mod tests {
             target: "Glass".into(),
             need: 5,
         };
-        assert!(
-            errors_of(level)
-                .iter()
-                .any(|e| e.contains("unknown element 'Glass'"))
-        );
+        assert!(errors_of(level)
+            .iter()
+            .any(|e| e.contains("unknown element 'Glass'")));
         let mut level = sample();
         level.goal = Goal::Transform {
             target: "Rock".into(),
