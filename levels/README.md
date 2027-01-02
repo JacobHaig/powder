@@ -280,29 +280,42 @@ by efficient play.
 | Lvl | Level | par = 3★ | 2★ / 1★ | Playtest win | Palette (3★ needs ≤ 90 % spent) |
 |---|---|---|---|---|---|
 | L1 | First Rain | 300 | 450 / 600 | t66 | Water 60 + Sand 20 (pour peaks 49/60 in zone) |
-| L2 | The Grove | 1000 | 1100 / 1200 | t1000 (holds to the clock) | Water 25 (script spends 16) |
-| L3 | Pyre | 800 | 900 / 1000 | t290 | Fire 5 (all five used — coverage puzzle) |
+| L2 | The Grove | 1000 | 1100 / 1200 | t1000 (holds to the clock) | Water 25 (script spends 4; human line-play spends 22 → 12 % slack) |
+| L3 | Pyre | 800 | 900 / 1000 | t290 | Fire 40 (human line-play spends ~20 at rest → 50 % slack; sweep jitter up to ~37) |
 | L4 | The Dam | 800 | 900 / 1000 | t800 (holds to the clock) | Wood 40 + Rock 30 (plug uses ~25 rock) |
-| L5 | Oil Run | 400 | 600 / 800 | t158 | Oil 50 + Water 15 (50 oil poured) |
-| L6 | Powder Cache | 700 | 900 / 1100 | t2 (chain is instant) | Fire 5 (one fuse, whole cache) |
-| L7 | Steam and Stone | 500 | 700 / 900 | t116 | Lava 60 + Water 60 (44 rock made, need 30) |
-| L8 | The Oil Cache | 700 | 850 / 1000 | t700 (holds to the clock) | Rock 60 + Sand 20 (scripted berm: 12 rock) |
-| L9 | Acid Bath | 700 | 900 / 1100 | t322 | Acid 140 (script pours 91 → 35 % slack) |
-| L10 | The Drip Garden | 600 | 700 / 900 | t600 (holds to the clock) | Water 800 (all poured by t100) |
-| L11 | Sprouts | 500 | 700 / 900 | t94 | Water 800 (570 poured → 29 % slack) |
-| L12 | Blast the Ridge | 700 | 900 / 1100 | t470 | Gunpowder 30 + Fire 4 (charge + fuse) |
+| L5 | Oil Run | 400 | 600 / 800 | t219 | Oil 50 + Water 15 (50 oil poured) |
+| L6 | Powder Cache | 700 | 900 / 1100 | t2 (chain is instant) | Fire 36 (human line-play spends ~15; script lights 5 fuses) |
+| L7 | Steam and Stone | 500 | 700 / 900 | t158 | Lava 60 + Water 60 (30 rock made, need 30) |
+| L8 | The Oil Cache | 700 | 850 / 1000 | t700 (holds to the clock) | Rock 60 + Sand 20 (scripted berm: 30 rock) |
+| L9 | Acid Bath | 700 | 900 / 1100 | t254 | Acid 450 (script pours 255 → 43 % slack) |
+| L10 | The Drip Garden | 600 | 700 / 900 | t600 (holds to the clock) | Water 300 (all poured by t100) |
+| L11 | Sprouts | 500 | 700 / 900 | t134 | Water 300 (300 poured; the plant count at the win rates the stars) |
+| L12 | Blast the Ridge | 700 | 900 / 1100 | t154 | Gunpowder 30 + Fire 4 (charge + fuse) |
 
 Notes on the tighter spots:
 
-- **L3 Pyre** spends its whole Fire 5 quota by design (every pyre stack needs a
-  fire), so 3★ hinges on the tick bar alone — burn them all inside par 800
-  (script: t290). This is intentional: the coverage puzzle *is* the level.
+- **L3 Pyre** (round-5): the five-line play spends ~20 of the Fire 40 quota at
+  rest (four painted cells per pyre: the side-halo cell plus the three-cell
+  fire column), so 3★ has both the tick bar (burn inside par 800; script: t290)
+  and the ≥ 10 % unspent slack (50 % at rest). The sweep's 1-2-cell jitter
+  pushes some line cells onto air (measured: up to ~37 spent on a heavy slip),
+  which is why the quota sits at 40 — at 30 the jitter exhausted it in ~10 %
+  of variations. The coverage puzzle *is* the level: every stack needs its own
+  doubled fire.
 - **L10 The Drip Garden** wins *at* its `until_tick` (600 = par), so the tick
 rule always hands out 3★; the level carries `survival_stars` instead, rating
 the win by the garden still standing at t600 (the script's run ends at 92
 plant cells → 3★ on the 46/60/70 table).
 - **KeepAlive/Contain** levels (L2, L4, L8) win *at* their `until_tick`, which
 equals par — the clock is the challenge, and holding to it earns 3★ on ticks.
+L2 and L8 additionally carry `survival_stars`, rating the win by the element
+still standing (L2: 375 wood → 3★ on the 300/340/365 table; the human
+line-play snuffs every fire on its first tick, losing no wood).
+- **L6 Powder Cache** (round-5): the five-line play spends ~15 of the Fire 36
+quota (three painted cells per cache), so 3★ has the tick bar (the chain is
+instant: script t2) and generous slack; the quota covers the sweep jitter's
+extra paint (measured: the old full-width climb exhausted a 30-fire quota in
+~5 % of variations).
 
 ## Design notes — deviations from the original brief (all playtest-justified)
 
@@ -328,6 +341,18 @@ why:
   rule checks adjacency on the fire's own simulate tick), which is what the
   playtest script and any player do: paint the fire line's flanks first, then
   the cells the snuffed fires leave behind (adjacent to the centre fires).
+  Round-5 (the human-paced plans pass): the sand cell directly under each fire
+  is carved into a **snuff pocket** (y 6, the y=5 sand below it keeping resting
+  water in place). Water only rests where the cell below it is solid, so a
+  hand-drawn water line landing 1-2 cells low used to paint into solid sand and
+  snuff nothing (the robustness sweep measured 1/20 on single-click snuffs);
+  the pockets give the line a second stable resting height right under a fire.
+  The human plan draws a nine-cell water line across the gap and both fires at
+  the fire row plus a seven-cell line one row above per pair (22 of the 25
+  water): however the hand lands, water rests on a cardinal neighbour of every
+  fire of its pair — the sweep now measures 20/20. Losing the level takes both
+  threatened columns burning down (one column's slow burn lands wood ~325+,
+  clear of the 300 minimum); no water still loses (measured: Lost t377).
 - **L3 Pyre — five compact pyre stacks, not a lattice.** The brief's lattice
   (beams x 40–360, posts every 80 cells, ~2200 wood cells on 320-cell beams)
   cannot erase at all: fire spreads at 2 %/tick per wood neighbour, single-file
@@ -339,8 +364,19 @@ why:
   ticks). Single-file chains are unreliable in this engine, so the shipped
   level is **five solid pyre stacks** (11×6 wood blocks at x centres
   90/170/250/330/410, y 4–9): dense 2D spread burns each stack reliably from
-  its centre fire within par, and the five-fire quota still poses the coverage
-  puzzle — every stack needs a fire, misplace one and `EraseAll` fails.
+  its centre fire within par, and the coverage puzzle stands — every stack
+  needs its own fire, misplace one and `EraseAll` fails. Round-5 (the
+  human-paced plans pass): the Fire quota is 40 and the human plan lights each
+  pyre with a short hand-drawn line — a row across the stack at y 6 (wood
+  cells: no quota cost) plus one air cell past the east edge (the side-halo
+  source) and a three-cell diagonal climb to a fire column at the stack centre
+  (halo row y 10 plus two rows above). Whatever 1-2-cell slip the hand adds,
+  two fire cells land on the stack's halo (the centre column on the top halo
+  row, a row cell on a side halo cell) — the doubled fire also kills the ~3 %
+  single-fire expiry roll. The four painted cells per pyre spend ~20 of the 40
+  at rest; the sweep's jitter pushes some line cells onto air (measured: up to
+  ~37 spent on a heavy slip), which is why the quota sits at 40 — at 30 the
+  jitter exhausted it in ~10 % of variations. The sweep measures 20/20.
 - **L4 The Dam — a rock conduit, not a slope-side dam.** The brief's lake is
   sealed by full rock walls (x 20, x 150 up to y 44) with the water surface at
   y 40 — nothing can leak, so `Contain` is won with zero action. Adding a
@@ -432,10 +468,21 @@ supporting threat under a plant-cultivate core.
   pour across the basin mouth; now 44 rock at t116 (need 30). `Transform` counts
   world rock and the level starts with none (sand floor), so "create 30 rock"
   is purely the lava+water → rock transmute.
-- **L6 Powder Cache — gunpowder is inert until fired, then chains.** One fuse
-  chain-detonates all five caches (the blast fuses powder within radius 6 and
-  clears a cavity), so `EraseAll` Gunpowder completes by tick 2. No action never
-  wins — gunpowder needs fire or lava contact, never time.
+- **L6 Powder Cache — gunpowder is inert until fired, then chains.** A lit
+  cache chain-detonates its whole block (the blast fuses powder within radius 6
+  and clears a cavity), so `EraseAll` Gunpowder completes by tick 2. But the
+  five caches sit 90 cells apart — far beyond the fuse reach — so **each cache
+  needs its own fire** (the goal sentence says exactly that; one fire cannot
+  reach the next cache). Round-5 (the human-paced plans pass): the Fire quota
+  is 36 and the human plan draws one short line per cache while paused — a row
+  through the cache (gunpowder cells: no quota cost) dropping a three-cell fire
+  column at the cache centre through the top halo row (y 21) and two rows
+  above; whatever 1-2-cell slip the hand adds, a column cell lands on the top
+  halo and the cache detonates for sure (ignition by contact is deterministic
+  — no per-tick roll). The three painted cells per cache spend ~15 of the 36;
+  the sweep measures 20/20 (the old full-width climb exhausted a 30-fire quota
+  in ~5 % of variations under a two-cell-high slip). No action never wins —
+  gunpowder needs fire or lava contact, never time.
 - **L5 Oil Run — oil floats and runs; snuff the gate.** Oil floats on water and
   runs downhill into the brazier; a fire gate blocks the run until snuffed with
   water. ZoneFill Oil ≥ 30.
@@ -453,26 +500,27 @@ Update this table whenever a level's numbers change.
 
 | Level | Scenario | Result | Key numbers |
 |---|---|---|---|
-| L1 | pour-into-basin | **PASS** | engine ZoneFill won tick 66 (par 300); settled tick 229; peak 49/60 water |
-| L2 | no-water (losable) | **PASS** | Lost tick 521 — wood 375 → 299 < 300 |
-| L2 | water-spent (winnable) | **PASS** | 16/25 water; Won tick 1000 — wood 375 → 375 (zero loss) |
-| L3 | ignite-5-fires | **PASS** | all 330 wood burned by tick 290 (par 800) |
+| L1 | pour-into-outlet | **PASS** | engine ZoneFill won tick 66 (par 300); 60 water poured, 40 in the outlet at settle |
+| L2 | no-water (losable) | **PASS** | Lost tick 377 — wood 375 → 299 < 300 |
+| L2 | scripted-waterfight (winnable) | **PASS** | 4/25 water; Won tick 1000 — wood 375 → 375 (zero loss); deterministic (2 runs, same hash) |
+| L3 | ignite-5-pyres | **PASS** | all 330 wood burned by tick 290 (par 800); 5 fires lit |
+| L3 | no-action (unwinnable) | **PASS** | goal unsettled within 900 ticks |
 | L3 | spec-lattice baseline | report-only | 1592/2201 wood stranded after 6000 ticks — justifies the retune |
 | L4 | no-dam (losable) | **PASS** | Lost tick 712 — conduit overflow reached the zone (800 limit) |
-| L4 | scripted mouth plug (winnable) | **PASS** | Won tick 800 — water never entered the zone |
-| L5 | snuff-then-pour (winnable) | **PASS** | oil ZoneFill won tick 158 (par 400); peak 44/30 in brazier; 50 oil poured |
+| L4 | scripted mouth plug (winnable) | **PASS** | Won tick 800 — water never entered the zone; 25 rock plugged the mouth |
+| L5 | snuff-then-pour (winnable) | **PASS** | oil ZoneFill won tick 219 (par 400); 30 oil in brazier at settle; 50 oil poured |
 | L5 | no-action (unwinnable) | **PASS** | goal unsettled within 600 ticks |
-| L6 | ignite-5-caches (winnable) | **PASS** | all 270 gunpowder chain-detonated by tick 2 (par 700) |
+| L6 | ignite-5-caches (winnable) | **PASS** | all 270 gunpowder chain-detonated by tick 2 (par 700); 5 fuses lit |
 | L6 | no-action (unwinnable) | **PASS** | goal unsettled within 600 ticks |
-| L7 | pour-water-then-lava (winnable) | **PASS** | rock Transform won tick 116 (par 500); 44 rock made, need 30 |
+| L7 | pour-water-then-lava (winnable) | **PASS** | rock Transform won tick 158 (par 500); 150 poured (water+lava), 30 rock made, need 30 |
 | L7 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
-| L8 | no-defense (losable) | **PASS** | Lost tick 584 — oil 294 → 147 < 150 (lava reached the cache) |
-| L8 | scripted berm (winnable) | **PASS** | Won tick 700 — oil 294 → 294 (berm held the cascade) |
-| L9 | acid-on-bulkhead (winnable) | **PASS** | cistern ZoneFill won tick 322 (par 700); peak 62/45; 91 of 140 acid (3★ slack ok) |
+| L8 | no-defense (losable) | **PASS** | Lost tick 662 — oil 753 → 447 < 450 (lava reached the cache) |
+| L8 | scripted-berm (winnable) | **PASS** | Won tick 700 — oil 753 → 753 (berm held the cascade); 30 rock placed |
+| L9 | two-gate-cascade (winnable) | **PASS** | cistern ZoneFill won tick 254 (par 800); 255 of 450 acid poured; peak 47 water (3★ slack ok) |
 | L9 | no-action (unwinnable) | **PASS** | goal unsettled within 1000 ticks |
-| L10 | water-the-garden (winnable) | **PASS** | KeepAlive Plant won tick 600 (par 600); plant 57 → 92 (low 51 ≥ 46); 800 water poured; deterministic (2 runs, same hash) |
-| L10 | no-action (losable) | **PASS** | Lost tick 24 — plant 57 → 45 < 46 (the seep out-eats the garden) |
-| L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 94 (par 500); 60 → 120 plant cells, need 120; 570 of 800 water poured; deterministic (2 runs, same hash) |
+| L10 | water-the-garden (winnable) | **PASS** | KeepAlive Plant won tick 600 (par 600); plant 150 → 208 (low 124 ≥ 122); 300 water poured; deterministic (2 runs, same hash) |
+| L10 | no-action (losable) | **PASS** | Lost tick 17 — plant 121 < 122 (the seep out-eats the garden) |
+| L11 | water-seeds (winnable) | **PASS** | plant GrowTo won tick 134 (par 500); 150 → 240 plant cells, need 240; 300 water poured; deterministic (2 runs, same hash) |
 | L11 | no-action (unwinnable) | **PASS** | goal unsettled within 500 ticks |
-| L12 | charge-and-blast (winnable) | **PASS** | cistern ZoneFill won tick 470 (par 700); peak 61/50 |
+| L12 | charge-and-blast (winnable) | **PASS** | cistern ZoneFill won tick 154 (par 700); 20 gunpowder packed, fired; peak 50 water |
 | L12 | no-action (unwinnable) | **PASS** | goal unsettled within 700 ticks |
