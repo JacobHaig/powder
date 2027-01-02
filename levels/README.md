@@ -31,8 +31,8 @@ winning level *i* unlocks level *i+1* sequentially. Three chapters of four:
 | File | Level | Goal | Teaches |
 |---|---|---|---|
 | `09-acid-bath.json` | Acid Bath | `ZoneFill` cistern ← 45 Water | acid dissolves the wood bulkhead; dissolve-then-flow (dissolve verb) |
-| `10-the-green-clog.json` | The Drip Garden | `KeepAlive` Plant ≥ 46 to tick 600 | cultivate under a threat: an acid seep wells up through the garden; watered plants outgrow it (§5 growth rule) |
-| `11-sprouts.json` | Sprouts | `GrowTo` ≥ 120 Plant | visible cultivation: a dense sowing of 60 dry seeds; watered seeds sprout and spread until the garden doubles |
+| `10-the-green-clog.json` | The Drip Garden | `KeepAlive` Plant ≥ 122 to tick 600 | cultivate under a threat: an acid seep wells up through the terraced garden; watered plants outgrow it (§5 growth rule) |
+| `11-sprouts.json` | Sprouts | `GrowTo` ≥ 240 Plant | visible cultivation: a dense sowing of 150 dry seeds across fifteen sand terraces; watered seeds sprout upward until the garden grows past its sowing |
 | `12-blast-the-ridge.json` | Blast the Ridge | `ZoneFill` cistern ← 50 Water | gunpowder blast blows through the ridge; demolish-then-flow (mixed) |
 
 All twelve fit one 500×250 viewport (no scrolling). Seeds are fixed per level
@@ -99,8 +99,8 @@ names.
 element names (Phase 1 `Air/Sand/Rock/Water/Wood/Fire/Smoke` plus the Phase 2
 `Oil/Gunpowder/Lava/Acid/Plant`). `GrowTo` and `Transform` count cells anywhere
 in the loaded world, so a level that uses them keeps `need` **above** the
-starting count of that element (L11 starts with 60 Plant seeds and asks for
-120; L7 starts with no Rock and asks for 30) — otherwise the goal would be met
+starting count of that element (L11 starts with 150 Plant seeds and asks for
+240; L7 starts with no Rock and asks for 30) — otherwise the goal would be met
 with zero action. Neither element is placed in the palette, so the count can only
 rise by playing the level (cultivating / transmuting), not by painting the goal.
 
@@ -218,14 +218,14 @@ Properties checked (see `tools/levelgen/src/playtest.rs`):
 - **L9 Acid Bath** pour acid onto the wood bulkhead ⇒ it dissolves at the
   waterline, the reservoir drains into the cistern, `ZoneFill` ≥ 45 (winnable);
   no action ⇒ the bulkhead dams the pool, the cistern stays dry (unwinnable).
-- **L10 The Drip Garden** water the garden while the acid seep eats it ⇒
+- **L10 The Drip Garden** water the terraced garden while the acid seep eats it ⇒
   watered plants touch Water+Sand and grow into the air, refilling the gaps the
-  acid opens, `KeepAlive` Plant ≥ 46 to t600 (winnable); no action ⇒ the seep
-  out-eats the garden and it drops below 46 at t24 (losable).
+  acid opens, `KeepAlive` Plant ≥ 122 to t600 (winnable); no action ⇒ the seep
+  out-eats the garden and it drops below 122 at t17 (losable).
 - **L11 Sprouts** water the dense sowing ⇒ watered seeds touch Water+Sand and
-  sprout/spread into the air, `GrowTo` ≥ 120 Plant — the 60-seed garden visibly
-  doubles (winnable); no action ⇒ dry seeds never grow under the §5 rule
-  (unwinnable).
+  sprout upward into the air, `GrowTo` ≥ 240 Plant — the 150-seed garden
+  visibly grows past its sowing (winnable); no action ⇒ dry seeds never grow
+  under the §5 rule (unwinnable).
 - **L12 Blast the Ridge** pack gunpowder against the ridge's dry base and fire
   it ⇒ the blast cavity blows through the ridge, the reservoir drains into the
   cistern, `ZoneFill` ≥ 50 (winnable); no action ⇒ the ridge holds (unwinnable).
@@ -304,8 +304,8 @@ Notes on the tighter spots:
   doubled fire.
 - **L10 The Drip Garden** wins *at* its `until_tick` (600 = par), so the tick
 rule always hands out 3★; the level carries `survival_stars` instead, rating
-the win by the garden still standing at t600 (the script's run ends at 92
-plant cells → 3★ on the 46/60/70 table).
+the win by the garden still standing at t600 (the script's run ends at 208
+plant cells → 3★ on the 122/160/195 table).
 - **KeepAlive/Contain** levels (L2, L4, L8) win *at* their `until_tick`, which
 equals par — the clock is the challenge, and holding to it earns 3★ on ticks.
 L2 and L8 additionally carry `survival_stars`, rating the win by the element
@@ -448,6 +448,11 @@ supporting threat under a plant-cultivate core.
   5). Single wells directly over seeds (the acid's down-neighbour scan hits the
   seed first) put its bites on the garden at a rate growth can answer: no
   action ⇒ Lost t24; the script's run dips to 51 and recovers to 92.
+  Superseded by the terrace rework: the bed is now fifteen sand terraces rising
+  east (30 wide, 2 rise each), the sowing is 150 seeds, acid wells sit under
+  every fourth seed of each terrace, and the goal is `KeepAlive` Plant ≥ 122 to
+  t600 — no action loses at t17 (121 < 122) and the script's run dips to 124
+  and recovers to 208.
 - **L11 Sprouts — the growth must be visible (round-3 rework).** The round-2
   board had ten single-cell seeds and a win that needed four more plant cells —
   the player could hardly see anything grow. Staying inside the §5 rules, the
@@ -461,7 +466,10 @@ supporting threat under a plant-cultivate core.
   pour ends. The goal element is deliberately **not** in the palette: `GrowTo`
   counts world-wide Plant, so a Plant chip would let the player paint the goal
   instead of cultivating it. Water 800 quota; the script grows 60 → 120 by
-  t94 (570 water poured).
+  t94 (570 water poured). Superseded by the terrace rework: the sowing is now
+  150 seeds across fifteen terraces rising east, the goal is `GrowTo` Plant
+  ≥ 240, and the Water quota is 300 — the script grows 150 → 240 by t134 (300
+  poured) and the human plan wins at t90 (242 plants).
 - **L7 Steam and Stone — widened basin after a shielding failure.** A single-
   point pour let the first rock pile shield the pour point (measured: 22/30 rock,
   FAIL). Fixed by widening the basin (sand walls x 220 / x 280) and spreading the
