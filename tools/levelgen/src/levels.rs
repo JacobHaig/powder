@@ -704,9 +704,16 @@ pub fn steam_and_stone() -> LevelFile {
             "Make rock from water and lava. Pour water into the basin, then pour the lava into it."
                 .into(),
         ),
+        // Water 90 (not 60): the poured water spreads into a thin film across
+        // the 139-wide basin interior, and a 57-cell film leaves ~40 % of the
+        // columns dry — jittered lava then lands off-film and only 24-29 of
+        // the 30 rock form. A 90-cell film keeps ~65 % of the columns wet, so
+        // the lava band meets water wherever it slips (measured: 18-20/20).
+        // Lava stays the limiting element (60 < the 30-rock need is a 50 %
+        // efficiency ask), so the puzzle — pour both, transmute — is unchanged.
         palette: vec![
             PaletteEntry::new("Lava", 60),
-            PaletteEntry::new("Water", 60),
+            PaletteEntry::new("Water", 90),
         ],
         par_ticks: 500,
         stars: Stars {
@@ -798,6 +805,15 @@ pub fn oil_cache() -> LevelFile {
     for y in OIL_CACHE_TOP0 + 1..OIL_CACHE_TOP0 + 12 {
         g.set(OIL_CACHE_X0 - 4, y, ParticalType::Rock);
     }
+    // Footing lip for the defence berm on the step-9 tread (x 57-59, y 112-113):
+    // the player's berm is a rock wall the hand can slip 1-2 cells — a raised
+    // or shifted berm leaves a gap beneath it (or a leak column beside it) and
+    // the pool drains down the staircase toward the vault. The lip is a
+    // position-independent footing: any berm slipped up to two cells still
+    // stands on it, so the wall holds the pool whatever the placement.
+    let step9_x = OIL_CACHE_X0 + 9 * OIL_CACHE_STEP_W;
+    let step9_top = OIL_CACHE_TOP0 - 9 * OIL_CACHE_STEP_DROP;
+    g.fill_rect(step9_x, step9_top + 1, OIL_CACHE_STEP_W, 2, ParticalType::Rock);
     // Cantilevered ledge off the last tread (x 69–71, tread y 67): the flow
     // oozes off the tread, lands on the ledge, and drops off its right edge
     // (x 80) into the vault below.
@@ -1301,12 +1317,17 @@ pub fn blast_the_ridge() -> LevelFile {
         ParticalType::Water,
     );
 
-    // The ridge: four cells of rock (x 245–248, y 16–42) holding the water
+    // The ridge: four cells of rock (x 247–250, y 16–42) holding the water
     // back. Thin enough that one well-placed charge's radius-4 cavity blows
-    // through at its base.
+    // through at its base. The ridge sits two cells east of BLAST_RIDGE_X so
+    // the player's charge (rows packed at x 249–253) always loses its first
+    // cells to the ridge face under 1–2 cell placement jitter: the charge's
+    // effective west edge lands on x 251 whatever the slip, and a radius-4
+    // cavity from x 251 always clears the ridge's west face at x 247 — the
+    // breach opens for every jittered placement, never just the exact one.
     for y in BLAST_RIDGE_Y0..=BLAST_RIDGE_Y1 {
         for dx in 0..BLAST_RIDGE_W {
-            g.set(BLAST_RIDGE_X + dx, y, ParticalType::Rock);
+            g.set(BLAST_RIDGE_X + 2 + dx, y, ParticalType::Rock);
         }
     }
     // Cistern basin containment: a rock east wall (x 420–421) so the drained

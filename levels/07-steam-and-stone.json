@@ -753,7 +753,7 @@
     },
     {
       "element": "Water",
-      "quota": 60
+      "quota": 90
     }
   ],
   "par_ticks": 500,
