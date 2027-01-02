@@ -60,22 +60,24 @@ pub const FIRST_RAIN_MAX_TICKS: u32 = 600;
 //
 // Five wood columns (x 59–61, 129–131, 199–201, 269–271, 339–341, y 8–32)
 // stand on a sand floor (top y 6). Fires burn at the base of columns 2 and
-// 4: two-cell lines at y 7 flanking a centre gap under each column base —
-// (129, 7) + (131, 7) and (269, 7) + (271, 7). Water poured beside a fire
-// snuffs it (the extinguish rule); the gap cell is itself a cardinal
-// neighbour of BOTH flanking fires, so one water drop in the gap (or one per
-// side) snuffs a whole line — and because the sim checks the water before it
-// spreads, fires snuffed on their first tick never ignite the columns at all.
+// 4: two fires flanking a centre gap under each column base — (129, 7) +
+// (131, 7) and (269, 7) + (271, 7). Water poured beside a fire snuffs it (the
+// extinguish rule); the gap cell is itself a cardinal neighbour of BOTH
+// flanking fires, and because the sim checks the water before it spreads,
+// fires snuffed on their first tick never ignite the columns at all.
 //
-// Why the gap (the round-4 rework): the old three-cell lines put a live fire
-// directly under each column base with no water-reachable cell of its own —
-// the snuff had to be two-phase (ends first, then the emptied end cells), and
-// the centre fire's 2 %/tick ignition of the base during the player's
-// reaction window made the win a knife-edge: one column was sacrificed on
-// click timing, landing wood exactly on min_count. With the centre cell empty,
-// the intended play (water placed beside/below the fires in the opening
-// pause) snuffs every fire on its first tick — the grove is saved intact and
-// the win carries clear room over min_count. Doing nothing still loses: the
+// Why the pockets (the round-5 rework): the round-4 fires sat at y 7 on solid
+// sand, so a water line could only rest at the fire row — a hand that drew
+// the line 1-2 cells low painted into sand and no water landed at all (the
+// robustness sweep measured 1/20 on single-click snuffs). The sand cell
+// directly under each fire is now carved (the snuff pockets, y 6): water
+// drawn 1-2 cells low rests in a pocket on the y=5 sand, right under a fire,
+// and snuffs it on the first tick. The human plan (the proof harness) draws a
+// short water line across the gap and both fires at y 7 plus a shorter line
+// one row above — however the hand lands 1-2 cells off, water rests on a
+// cardinal neighbour of every fire of its pair. The scripted snuff below is
+// the tick-perfect form: one water cell beside each fire line, snuffing every
+// line on its first tick, losing no wood. Doing nothing still loses: the
 // flanking fires ignite the column bases and burn both threatened columns
 // down (the playtest's no-water scenario).
 //
@@ -104,13 +106,21 @@ pub const GROVE_MID_TICK: u32 = 10;
 // standing and EraseAll fails. The goal settles when the last wood cell
 // burns; the star rule is tick-based (a speed goal).
 //
-// The Fire quota is 8 — five for the pyres plus three spares (the round-4
-// rework). A fire lives 100–300 ticks and ignites wood at 2 %/tick, so a
-// single fire expires before its stack catches ~3 % of the time; with a
-// quota of exactly 5 one expired fire ended the attempt with no redo. The
-// spares let the player relight a dead stack (each relight is an independent
-// ~97 % shot), and the unspent spares also satisfy the 3★ slack rule (≥ 10 %
-// of the palette quota unspent: the canonical five-fire play leaves 3/8).
+// A fire lives 100–300 ticks and ignites wood at 2 %/tick, so a single fire
+// expires before its stack catches ~3 % of the time (the round-4 rework's
+// spare-fire rationale). The Fire quota is 40 (round-5): the human plan lights
+// each pyre with a short hand-drawn line — a row across the stack and a short
+// diagonal climb to a column of fire cells above the stack top — so whatever
+// 1-2-cell slip the hand adds, two fire cells land on the stack's ignition
+// halo (the centre column on the top halo row, a row cell on a side halo cell)
+// and the doubled fire burns the stack to ash; the cells inside the wood cost
+// no quota (paint only lands on Air), so the five-line play spends ~20 of the
+// 40 at rest and the unspent slack carries the 3★ rule and the sweep jitter's
+// extra paint (measured: a heavy slip spends ~37; at 30 the quota exhausted in
+// ~10 % of variations). The spare fires also let a player relight an expired
+// stack.
+// The script below is the tick-perfect form of the same solution: one fire
+// per stack.
 // ---------------------------------------------------------------------------
 
 /// Ignition points: the centre of each pyre stack — one fire per pyre.

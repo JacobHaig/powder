@@ -268,7 +268,7 @@
   "palette": [
     {
       "element": "Fire",
-      "quota": 8
+      "quota": 40
     }
   ],
   "par_ticks": 800,

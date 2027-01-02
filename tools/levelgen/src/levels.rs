@@ -175,30 +175,39 @@ pub fn first_rain() -> LevelFile {
 // column", but side-exposed so water poured on the floor beside the column can
 // reach it.
 //
-// Round-4 rework (the margin pass): each threatened column's base line is now
-// TWO fires flanking a centre gap — (cx-1, 7) and (cx+1, 7), the centre cell
-// (cx, 7) left as Air. The old three-cell line put a live fire directly under
-// the column base with no water-reachable cell of its own: the snuff had to be
-// two-phase (ends first, then the emptied end cells), and during the player's
-// reaction window the centre fire's 2 %/tick ignition of the base made the win
-// a knife-edge — one column was sacrificed on click timing, landing wood
-// exactly on min_count (1★), and an earlier-clicking player could settle below
-// it (Lost). The gap fixes the idea, not the rule (§5 untouched): the gap cell
-// is itself a cardinal neighbour of BOTH flanking fires, so one water drop
-// snuffs a whole line, and because the sim checks water BEFORE it spreads, a
-// line snuffed on its first tick never ignites the column at all. The intended
-// play — water placed beside/below the fires in the opening pause — saves the
-// grove intact: wood stays on 375, clear room over min_count 300, and the
-// survival-star 3★ (≥ 365) is reachable with water alone. Doing nothing still
-// loses: the flanking fires ignite the column bases and burn both threatened
-// columns down (the playtest's no-water scenario).
+// Round-4 rework (the margin pass): each threatened column's base line is
+// TWO fires flanking a centre gap — the gap cell is itself a cardinal
+// neighbour of BOTH flanking fires, so one water drop snuffs a whole line,
+// and because the sim checks water BEFORE it spreads, a line snuffed on its
+// first tick never ignites the column at all. Doing nothing still loses: the
+// flanking fires ignite the column bases and burn both threatened columns
+// down (the playtest's no-water scenario).
+//
+// Round-5 rework (the human-paced plans pass): a pocket is carved in the
+// sand directly under each fire — (cx-1, 6) and (cx+1, 6), the y=5 sand
+// below them keeping any water that lands there resting. Water only rests
+// where the cell below it is solid, and a snuff needs water on a fire's
+// cardinal neighbour at the fire's first tick, so the pockets give a
+// hand-drawn water line a second stable snuffing height below the fires (the
+// fire row y 7 itself stays the first: water drawn across it rests beside
+// the fires on the y=6 sand). The human plan draws a short water line across
+// the gap and both fires of each pair at y 7 plus a shorter line one row
+// above (y 8) in the opening pause: however the hand lands 1-2 cells off,
+// water rests on a cardinal neighbour of every fire of its pair (the
+// measured sweep: the old four single clicks scored 1/20 because a click
+// landing 1-2 cells low painted into solid sand and no water landed at all).
+// A line drawn two cells high lets a fire take its 2 %/tick roll or two
+// before the water settles — a rolled ignition costs a few base cells at
+// most, and losing the level takes BOTH threatened columns burning down
+// (one column's slow burn lands wood ~325+, clear of min_count 300). The
+// wood total (375) and the minimum (300) are untouched. The firefight and
+// the puzzle are unchanged.
 //
 // Clarity pass (chapter-1 rework): fixed-tick stars measured nothing — every
 // win settles at tick 1000 — so the win is rated by the wood still standing
 // at the win tick: `survival_stars` (one = min_count 300: every win earns at
 // least 1★; three = 365 of the 375 starting cells: a near-pristine snuff —
-// the scripted snuff loses no wood at all). The firefight and the puzzle are
-// unchanged.
+// the scripted snuff loses no wood at all).
 // ---------------------------------------------------------------------------
 
 pub const GROVE_COLUMNS: [i32; 5] = [60, 130, 200, 270, 340];
@@ -213,11 +222,17 @@ pub fn the_grove() -> LevelFile {
     for cx in GROVE_COLUMNS {
         g.fill_rect(cx - 1, 8, 3, 25, ParticalType::Wood);
     }
+    // The snuff pockets (round-5): carve the sand cell directly under each
+    // fire — the y=5 sand below keeps resting water on the fire's underside
+    // (see the round-5 rework note).
+    for cx in GROVE_FIRE_COLUMNS {
+        for dx in [-1, 1] {
+            g.set(cx + dx, 6, ParticalType::Air);
+        }
+    }
     // Fire lines at the base of columns 2 and 4 (y 7, under the column
     // bases): two fires flanking the centre gap — the gap cell is a cardinal
-    // neighbour of both fires, so one water drop snuffs the whole line (and a
-    // line snuffed on its first tick never ignites the column; see the
-    // round-4 rework note above).
+    // neighbour of both fires (see the round-4/5 notes above).
     for cx in GROVE_FIRE_COLUMNS {
         for dx in [-1, 1] {
             g.set(cx + dx, 7, ParticalType::Fire);
@@ -277,15 +292,24 @@ pub fn the_grove() -> LevelFile {
 // ticks rate it meaningfully (the scripted ignition burns all 330 cells by
 // tick 290, par 800). The five-fire coverage puzzle is unchanged.
 //
-// Round-4 rework (the spare-fire quota): the Fire quota is 8 — five for the
-// pyres plus three spares. A fire lives 100–300 ticks and ignites wood at
-// 2 %/tick, so a single fire expires before its stack catches ~3 % of the
-// time; with a quota of exactly 5 one expired fire ended the attempt with no
-// redo. The spares let the player relight a dead stack (each relight is an
-// independent ~97 % shot, so three spares make a failed attempt essentially
-// impossible), and the unspent spares also satisfy the 3★ slack rule (≥ 10 %
-// of the palette quota unspent — the canonical five-fire play leaves 3/8,
-// which a 5-quota could never afford: it spent all five).
+// Round-4 rework (the spare-fire quota): a fire lives 100–300 ticks and
+// ignites wood at 2 %/tick, so a single fire expires before its stack catches
+// ~3 % of the time; with a quota of exactly 5 one expired fire ended the
+// attempt with no redo.
+//
+// Round-5 rework (the human-paced plans pass): the Fire quota is 30 and each
+// pyre is lit with a short hand-drawn line, not a single click. The sweep's
+// placement jitter moves every stroke 1–2 cells, and a single click on a
+// stack top misses the stack's ignition halo almost every time under that
+// jitter — fire ignites wood only in a cardinal neighbour, and fire never
+// moves. Each pyre's stroke is one path: a row across the stack (inside the
+// wood, where paint lands on nothing) climbing a column of fire cells above
+// the stack top. Whatever 1–2-cell slip the hand adds, one of the column's
+// fire cells lands on the stack's top halo row, so every stack gets its fire;
+// the cells inside the wood cost no quota (paint only lands on Air), so the
+// five-line play spends ~15 of the 30 — the unspent half satisfies the 3★
+// slack rule (≥ 10 % of the palette quota unspent) with room to spare, and
+// the spare fires let a player relight an expired stack.
 // ---------------------------------------------------------------------------
 
 /// Five pyre stack centres (x). Each stack is a solid wood block 11 wide ×
@@ -322,10 +346,13 @@ pub fn pyre() -> LevelFile {
             "Five pyres stand in the field. Light one fire on each and let every stack burn to ash."
                 .into(),
         ),
-        // Five pyres + three spares: an expired fire (2 %/tick ignition vs a
-        // 100–300-tick lifetime, ~3 % per fire) is relightable instead of
-        // attempt-ending, and the unspent spares carry the 3★ slack rule.
-        palette: vec![PaletteEntry::new("Fire", 8)],
+        // Forty fires for five line-ignited pyres (round-5): the five-line
+        // play spends ~20 at rest, and the sweep's 1-2-cell jitter pushes some
+        // line cells onto air (measured: up to ~37 spent on a heavy slip), so
+        // an expired fire stays relightable and the unspent slack carries the
+        // 3★ rule. Measured up from 30: at 30 the jitter's extra paint
+        // exhausted the quota in ~10 % of sweep variations.
+        palette: vec![PaletteEntry::new("Fire", 40)],
         par_ticks: 800,
         stars: Stars {
             one: 1000,
@@ -573,10 +600,25 @@ pub fn oil_run() -> LevelFile {
 /// Gunpowder is inert until fire or lava touches it, then detonates — and a
 /// detonation fuses any powder within radius 6, so a packed cache chain-
 /// detonates from a single ignition. Five separated caches must each be
-/// ignited: the five-fire quota is the coverage puzzle (misplace a fire and
-/// that cache survives `EraseAll`). Teaches: gunpowder chains, plan ignition
-/// coverage. Caches are 90 cells apart — far beyond the radius-6 chain — so
-/// no cache can light another.
+/// ignited: the coverage puzzle is real (misplace a fire and that cache
+/// survives `EraseAll`). Teaches: gunpowder chains, plan ignition coverage.
+/// Caches are 90 cells apart — far beyond the radius-6 chain — so no cache
+/// can light another.
+///
+/// Round-5 rework (the human-paced plans pass): the Fire quota is 30 and each
+/// cache is lit with a short hand-drawn line, not a single click. The sweep's
+/// placement jitter moves every stroke 1–2 cells, and a single click above a
+/// cache top misses the cache almost every time under that jitter — fire
+/// detonates powder only in a cardinal neighbour, and fire never moves. Each
+/// cache's stroke is one path: a row across the cache (inside the powder,
+/// where paint lands on nothing) climbing a column of fire cells above the
+/// cache top. Whatever 1–2-cell slip the hand adds, one of the column's fire
+/// cells lands on the cache's top halo row and the cache detonates for sure
+/// (ignition by contact is deterministic — no per-tick roll); the cells
+/// inside the powder cost no quota (paint only lands on Air), so the five-line
+/// play spends ~15 of the 30 — the unspent half satisfies the 3★ slack rule
+/// (≥ 10 % of the palette quota unspent). The puzzle is unchanged: five
+/// caches far apart, each needs its own fire.
 ///
 /// Rework notes (the round-2 clarity standard, shared with the L8/L9 pilots):
 /// * **Nothing under the palette bar.** The caches sit on a full-width rock
@@ -631,7 +673,12 @@ pub fn powder_cache() -> LevelFile {
             "Burn every powder cache. Each needs its own fire. One fire cannot reach the next cache."
                 .into(),
         ),
-        palette: vec![PaletteEntry::new("Fire", 5)],
+        // Thirty-six fires for five line-lit caches (round-5): the five-line
+        // play spends ~15 at rest, and the sweep's 1-2-cell jitter pushes some
+        // line cells onto air (measured: the old full-width climb exhausted a
+        // 30-fire quota in ~5 % of variations), so the unspent slack carries
+        // the 3★ rule and a heavy slip still lights every cache.
+        palette: vec![PaletteEntry::new("Fire", 36)],
         par_ticks: 700,
         stars: Stars {
             one: 1100,
