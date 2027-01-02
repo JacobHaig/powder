@@ -141,6 +141,10 @@ struct Stroke {
 }
 
 impl Stroke {
+    /// A paused-phase click (the button goes down and up on one tick while
+    /// the level sits paused — one cell). Used by the plan-validation tests;
+    /// the round-5 plans draw paused line strokes instead.
+    #[allow(dead_code)]
     fn click(
         level: &Level,
         palette_idx: usize,
@@ -173,6 +177,10 @@ impl Stroke {
             label: label.to_string(),
         }
     }
+    /// A running-phase click (the button goes down and up on one tick).
+    /// Used by the click-rate test; the round-5 plans draw paused line
+    /// strokes instead, so no non-test caller remains.
+    #[allow(dead_code)]
     fn running_click(
         level: &Level,
         palette_idx: usize,
@@ -710,36 +718,74 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
             Stroke::running_drag(level, water(), b, 35, hline(50, 440, 470), "sweep 2"),
         ]),
         // L2 The Grove — the script snuffs the four flanking fire cells at
-        // tick 0 (runs::GROVE_SNUFF_SPOTS, single-phase since the margin
-        // rework). Each threatened column carries two fires flanking a centre
-        // gap ((129,7)+(131,7), (269,7)+(271,7)): the gap is a cardinal
-        // neighbour of BOTH fires, and the sim checks water before it spreads,
-        // so water placed at the outer spots on the fire's first tick saves
-        // the column intact — the grove survives at full margin (wood 375 vs
-        // min_count 300), 3-star reachable with water alone, and doing nothing
-        // still loses (a flanking fire burns its column down).
-        // Human translation: place the four snuff waters while paused (air
-        // cells beside the fires); Space. The old plan's two running inner
-        // clicks went with the rework — the centre fires they snuffed no
-        // longer exist (their cells are now fire/air no-ops).
+        // tick 0 (runs::GROVE_SNUFF_SPOTS). Each threatened column carries
+        // two fires flanking a centre gap ((129,7)+(131,7), (269,7)+(271,7));
+        // the round-5 snuff pockets (the sand cell carved directly under each
+        // fire, y 6) give a water line a second stable resting height below
+        // the fires. Human translation: draw two short water lines per pair
+        // while paused — a nine-cell line across the gap and both fires at the
+        // fire row (y 7, x cx-4..cx+4; water rests beside the fires on the
+        // y=6 sand and in the centre gap snuffs the whole line) plus a
+        // seven-cell line one row above (y 8, x cx-3..cx+3; water falls to
+        // the fire row, and drawn two cells low it lands in the pockets under
+        // the fires). 22 of the 25 water quota. Whatever 1-2-cell slip the
+        // hand adds, water rests on a cardinal neighbour of every fire of its
+        // pair (the measured sweep: the old four single clicks scored 1/20
+        // because a click landing 1-2 cells low painted into solid sand and
+        // no water landed at all).
         1 => HumanPlan::new(vec![
-            Stroke::click(level, water(), b, (128, 7), "outer snuff W1"),
-            Stroke::click(level, water(), b, (132, 7), "outer snuff E1"),
-            Stroke::click(level, water(), b, (268, 7), "outer snuff W2"),
-            Stroke::click(level, water(), b, (272, 7), "outer snuff E2"),
+            Stroke::paused_drag(level, water(), b, hline(7, 126, 134), "snuff line west"),
+            Stroke::paused_drag(level, water(), b, hline(8, 127, 133), "high line west"),
+            Stroke::paused_drag(level, water(), b, hline(7, 266, 274), "snuff line east"),
+            Stroke::paused_drag(level, water(), b, hline(8, 267, 273), "high line east"),
         ]),
         // L3 Pyre — the script lights one fire per stack centre (runs::
         // PYRE_FIRE_POINTS, inside the stacks via spawn_at). A human can only
-        // paint Fire into Air: the cell directly above each stack centre is
-        // the same coverage point, placeable while paused. One fire per stack,
-        // lit before the clock starts — no sub-second reaction needed.
-        2 => HumanPlan::new(vec![
-            Stroke::click(level, fire(), b, (90, 10), "pyre 1"),
-            Stroke::click(level, fire(), b, (170, 10), "pyre 2"),
-            Stroke::click(level, fire(), b, (250, 10), "pyre 3"),
-            Stroke::click(level, fire(), b, (330, 10), "pyre 4"),
-            Stroke::click(level, fire(), b, (410, 10), "pyre 5"),
-        ]),
+        // paint Fire into Air, and fire ignites wood only in a cardinal
+        // neighbour — a single click on a stack top misses the stack's
+        // ignition halo under the sweep's 1-2-cell placement jitter (a fire
+        // never moves, so a click landing above the halo row is dead). Human
+        // translation: one short line per pyre, drawn while paused — a row
+        // across the stack at y 6 reaching one cell past the stack's east
+        // edge (the row's wood cells cost no quota; the one air cell beside
+        // the stack is the stroke's only side-halo source) then a short
+        // diagonal climb — three wood cells at the drag's two-cell-per-tick
+        // limit — down to the fire column at the stack centre: the halo row
+        // (y 10) plus two rows above. Whatever 1-2-cell slip the hand adds,
+        // every offset lands two fire cells on the stack's halo — the centre
+        // column cell on the top halo row and a row cell on a side halo cell
+        // — so every stack gets a doubled fire (the measured sweep: single-fire
+        // offsets left a 3 % expiry roll per stack, and a seven-cell climb
+        // painting seven air cells under a two-cell-high slip exhausted the
+        // quota before the last pyre was lit); the four painted cells per
+        // stack keep the five-line play at ~20 of the 40-fire quota (slack
+        // for the 3-star rule and for the jitter's extra paint).
+        2 => {
+            let mut strokes = Vec::new();
+            for (i, cx) in [90i32, 170, 250, 330, 410].into_iter().enumerate() {
+                let mut cells: Vec<(i32, i32)> = Vec::new();
+                // The row across the stack, one cell past the east edge (the
+                // east-edge cell is the side-halo source; wood cells free).
+                cells.extend(hline(6, cx - 5, cx + 6));
+                // Diagonal climb to the column above the stack top (wood
+                // cells: free; two cells per tick is the drag's limit).
+                cells.push((cx + 4, 7));
+                cells.push((cx + 2, 8));
+                cells.push((cx, 9));
+                // The fire column: halo row y 10 plus two rows above.
+                cells.push((cx, 10));
+                cells.push((cx, 11));
+                cells.push((cx, 12));
+                strokes.push(Stroke::paused_drag(
+                    level,
+                    fire(),
+                    b,
+                    cells,
+                    &format!("pyre {}", i + 1),
+                ));
+            }
+            HumanPlan::new(strokes)
+        }
         // L4 The Dam — the script plugs the conduit mouth at tick 20 (runs::
         // dam_mouth_plug_run: rock fills x 150, y 4-28). Human translation:
         // the level opens paused with the lake frozen — place the whole plug
@@ -787,17 +833,53 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
         // L6 Powder Cache — the script lights all five fuses at tick 0
         // (runs::POWDER_CACHE_FIRE_POINTS) because a slumped cache sheds cells
         // beyond the fuse reach: prompt light is the only light that burns
-        // every cache. Human translation: the level opens paused — place all
-        // five fires above the cache tops before pressing Space. That is
-        // exactly the tick-0 prompt light the script encodes; no reaction
-        // race.
-        5 => HumanPlan::new(vec![
-            Stroke::click(level, fire(), b, (70, 21), "fuse 1"),
-            Stroke::click(level, fire(), b, (160, 21), "fuse 2"),
-            Stroke::click(level, fire(), b, (250, 21), "fuse 3"),
-            Stroke::click(level, fire(), b, (340, 21), "fuse 4"),
-            Stroke::click(level, fire(), b, (430, 21), "fuse 5"),
-        ]),
+        // every cache. A human can only paint Fire into Air, and fire
+        // detonates powder only in a cardinal neighbour — a single click above
+        // a cache top misses the cache under the sweep's 1-2-cell placement
+        // jitter (a fire never moves, so a click landing above the cache's top
+        // halo row is dead). Human translation: the level opens paused — draw
+        // one short line across each cache while paused: a row through the
+        // cache stopping two cells east of the centre (gunpowder cells: the
+        // paint lands on nothing, so it costs no quota) dropping a short fire
+        // column at the cache centre through the top halo row (y 21) and two
+        // rows above. Whatever 1-2-cell slip the hand adds, the centre column
+        // cell lands on the cache's top halo and the cache detonates for sure
+        // (ignition by contact is deterministic — no per-tick roll); the three
+        // painted cells per cache keep the five-line play at ~15 of the 36-fire
+        // quota — the measured sweep showed the old full-width climb painting
+        // five air cells under a two-cell-high slip and exhausting the quota
+        // before the last cache was lit. The puzzle is unchanged: five caches
+        // far apart, each needs its own fire.
+        5 => {
+            let mut strokes = Vec::new();
+            // Cache centres and half-widths (mirroring the level builder).
+            let caches = [(70i32, 5i32), (160, 6), (250, 4), (340, 7), (430, 5)];
+            for (i, (cx, hw)) in caches.into_iter().enumerate() {
+                let mut cells: Vec<(i32, i32)> = Vec::new();
+                // The row across the cache, stopping two cells east of the
+                // centre (gunpowder cells: free, no paint).
+                cells.extend(hline(18, cx - hw, cx + 2));
+                // Short climb: the three cells above the centre column are
+                // still gunpowder (free); a two-cell-high slip lifts them
+                // onto the halo row instead of painting five air cells.
+                cells.push((cx + 2, 19));
+                cells.push((cx + 1, 19));
+                cells.push((cx, 19));
+                cells.push((cx, 20));
+                // The fire column: halo row y 21 plus two rows above.
+                cells.push((cx, 21));
+                cells.push((cx, 22));
+                cells.push((cx, 23));
+                strokes.push(Stroke::paused_drag(
+                    level,
+                    fire(),
+                    b,
+                    cells,
+                    &format!("cache {}", i + 1),
+                ));
+            }
+            HumanPlan::new(strokes)
+        }
         // L7 Steam and Stone — the script pours the water quota across the
         // mixing band one cell per tick (runs::steam_and_stone_two_pour_run:
         // x 222-278 at y 35, ticks 0..60), then the lava quota one cell per
