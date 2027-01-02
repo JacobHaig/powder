@@ -250,6 +250,28 @@ fn vline(x: i32, y0: i32, y1: i32) -> Vec<(i32, i32)> {
     (lo..=hi).map(|y| (x, y)).collect()
 }
 
+/// A rigid back-and-forth path over the columns `xs` between rows `y0` and
+/// `y1` inclusive: up one column, one step across, down the next — the cells
+/// of a hand sweeping a fill back and forth. Consecutive cells are one step
+/// apart, so the path stays hand-drawable; drawn as ONE stroke it moves as a
+/// rigid block under the sweep's placement jitter (independent per-stroke
+/// jitter would tear a multi-column fill apart and let gaps open).
+fn serpentine(xs: std::ops::RangeInclusive<i32>, y0: i32, y1: i32) -> Vec<(i32, i32)> {
+    let (lo, hi) = (y0.min(y1), y0.max(y1));
+    let mut cells = Vec::new();
+    for (i, x) in xs.enumerate() {
+        let rows: Vec<i32> = if i % 2 == 0 {
+            (lo..=hi).collect()
+        } else {
+            (lo..=hi).rev().collect()
+        };
+        for y in rows {
+            cells.push((x, y));
+        }
+    }
+    cells
+}
+
 // ---------------------------------------------------------------------------
 // Plan validation — the human-speed constraints, checked before the run
 // ---------------------------------------------------------------------------
@@ -687,28 +709,24 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
             Stroke::running_drag(level, water(), b, 0, hline(50, 440, 470), "sweep 1"),
             Stroke::running_drag(level, water(), b, 35, hline(50, 440, 470), "sweep 2"),
         ]),
-        // L2 The Grove — the script snuffs the outer fire cells at tick 0
-        // (runs::GROVE_SNUFF_SPOTS), then the emptied end cells let water reach
-        // the centre fires (runs::GROVE_INNER_TICKS). Human translation: the
-        // four outer snuff spots are placeable while paused (air cells beside
-        // the fires); Space; then one running click per column on an inner end
-        // cell (129/269), spaced 25 ticks (the 4-clicks/s rate). Either inner
-        // cell of a column snuffs its centre fire.
-        //
-        // AUDIT NOTE (knife-edge): wood ignites at 2 %/tick from tick 0 (§5),
-        // so a post-Space click (~0.25 s+ reaction) cannot always beat the
-        // ignition — for seed 202 one column is always sacrificed, and the win
-        // lands on wood exactly min_count (300 = 375 - one column, zero
-        // margin) at the 26/51 click timing. The outcome is timing-sensitive:
-        // clicks at 10/35 settle wood 299 (Lost). The water path wins, but the
-        // grove is never preserved intact — see the audit report.
+        // L2 The Grove — the script snuffs the four flanking fire cells at
+        // tick 0 (runs::GROVE_SNUFF_SPOTS, single-phase since the margin
+        // rework). Each threatened column carries two fires flanking a centre
+        // gap ((129,7)+(131,7), (269,7)+(271,7)): the gap is a cardinal
+        // neighbour of BOTH fires, and the sim checks water before it spreads,
+        // so water placed at the outer spots on the fire's first tick saves
+        // the column intact — the grove survives at full margin (wood 375 vs
+        // min_count 300), 3-star reachable with water alone, and doing nothing
+        // still loses (a flanking fire burns its column down).
+        // Human translation: place the four snuff waters while paused (air
+        // cells beside the fires); Space. The old plan's two running inner
+        // clicks went with the rework — the centre fires they snuffed no
+        // longer exist (their cells are now fire/air no-ops).
         1 => HumanPlan::new(vec![
             Stroke::click(level, water(), b, (128, 7), "outer snuff W1"),
             Stroke::click(level, water(), b, (132, 7), "outer snuff E1"),
             Stroke::click(level, water(), b, (268, 7), "outer snuff W2"),
             Stroke::click(level, water(), b, (272, 7), "outer snuff E2"),
-            Stroke::running_click(level, water(), b, 26, (129, 7), "inner snuff col 2"),
-            Stroke::running_click(level, water(), b, 51, (269, 7), "inner snuff col 4"),
         ]),
         // L3 Pyre — the script lights one fire per stack centre (runs::
         // PYRE_FIRE_POINTS, inside the stacks via spawn_at). A human can only
@@ -725,25 +743,45 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
         // L4 The Dam — the script plugs the conduit mouth at tick 20 (runs::
         // dam_mouth_plug_run: rock fills x 150, y 4-28). Human translation:
         // the level opens paused with the lake frozen — place the whole plug
-        // (a 25-cell vertical drag) before pressing Space. The mouth is sealed
-        // before the first drop moves; strictly earlier than the script.
+        // before pressing Space. The mouth is sealed before the first drop
+        // moves; strictly earlier than the script. The mouth is a 1-cell slot,
+        // so a single-column plug has zero horizontal tolerance (one cell left
+        // and it lands in the lake painting nothing; one cell right and the
+        // mouth stays open): the plug is drawn as one rigid serpentine over
+        // x 148-152, a hand sweeping the whole plug in one motion. Any 1-2
+        // cell slip still covers the slot; the lake-side columns paint nothing
+        // (water cells) and cost no quota, and a slipped plug standing in the
+        // lake still blocks the floor flow the leak needs.
         3 => HumanPlan::new(vec![Stroke::paused_drag(
             level,
             rock(),
             b,
-            vline(150, 4, 28),
+            serpentine(148..=152, 4, 28),
             "plug the mouth",
         )]),
         // L5 Oil Run — the script snuffs the shaft fire at tick 0 (runs::
         // OIL_RUN_SNUFF_WEST/EAST) then pours the oil quota down the shaft
         // (runs::oil_run_snuff_and_pour_run). Human translation: snuff water
-        // placed while paused (air cells beside the fire); the oil quota
-        // placed as a column inside the shaft while paused — on Space it all
-        // falls past the (already snuffed) fire into the brazier. No running
-        // input at all: the whole solution fits the placement window.
+        // placed while paused; the oil quota placed as a column inside the
+        // shaft while paused — on Space it all falls past the (already
+        // snuffed) fire into the brazier. No running input at all: the whole
+        // solution fits the placement window. The snuff is three short water
+        // columns (x 105-107, y 99-103) around the fire at (106,100): water
+        // extinguishes fire only in a cardinal neighbour (and from directly
+        // above it), a single click has very few valid offsets under 1-2 cell
+        // jitter, while a column covers the fire's row and the cells above and
+        // below it across the whole jitter band. The fire's own cell paints
+        // nothing (occupied), so the columns fit the 15-cell water quota.
         4 => HumanPlan::new(vec![
-            Stroke::click(level, water(), b, (105, 100), "snuff west"),
-            Stroke::click(level, water(), b, (107, 100), "snuff east"),
+            Stroke::paused_drag(level, water(), b, vline(105, 99, 103), "snuff column west"),
+            Stroke::paused_drag(
+                level,
+                water(),
+                b,
+                vline(106, 99, 103),
+                "snuff column centre",
+            ),
+            Stroke::paused_drag(level, water(), b, vline(107, 99, 103), "snuff column east"),
             Stroke::paused_drag(level, oil(), b, vline(106, 200, 151), "oil column in shaft"),
         ]),
         // L6 Powder Cache — the script lights all five fuses at tick 0
@@ -770,44 +808,54 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
         // pool is established — every lava cell landing on water cools to
         // rock. A paused water sheet pools too narrowly for the lava to find
         // (measured: 17/30 rock); the script's staggered pour is the dynamics
-        // the level was balanced around.
+        // the level was balanced around. The water band is drawn wider than
+        // the lava band (x 214-289 vs x 222-281, 76 of the 90-cell water
+        // quota): the pool it forms then spans the lava band's whole 1-2 cell
+        // slip range, so every jittered lava cell still lands on water (a
+        // band-matched pool leaves the lava's edge columns off-film and only
+        // 24-29 of the 30 rock form — measured). The wider band delivers over
+        // ticks 0-75, so the lava pour starts at tick 80, after it.
         6 => HumanPlan::new(vec![
-            Stroke::running_drag(level, water(), b, 0, hline(35, 222, 281), "water band"),
-            Stroke::running_drag(level, lava(), b, 65, hline(35, 222, 281), "lava band"),
+            Stroke::running_drag(level, water(), b, 0, hline(35, 214, 289), "water band"),
+            Stroke::running_drag(level, lava(), b, 80, hline(35, 222, 281), "lava band"),
         ]),
         // L8 The Oil Cache — the script places the rock berm on the step-9
         // tread at tick 20 (runs::OIL_CACHE_BERM_*: x 57, y 112-141) while the
         // cascade is still on the upper treads. Human translation: the level
-        // opens paused with the cascade frozen — build the whole berm (a
-        // 30-cell vertical drag) before pressing Space. Strictly earlier than
-        // the script's tick-20 placement.
+        // opens paused with the cascade frozen — build the whole berm before
+        // pressing Space. Strictly earlier than the script's tick-20 placement.
+        // The berm is two columns wide, drawn as one rigid serpentine: a
+        // single-column berm leaks the cascade when the hand slips a cell
+        // sideways (measured: the oil drops below the 450 minimum), while a
+        // rigid two-column berm holds its thickness under 1-2 cell jitter.
+        // The tread cells under the berm's foot paint nothing (already rock),
+        // so it fits the 60-cell rock quota.
         7 => HumanPlan::new(vec![Stroke::paused_drag(
             level,
             rock(),
             b,
-            vline(57, 112, 141),
+            serpentine(57..=58, 112, 141),
             "the berm",
         )]),
         // L9 Acid Bath — the script pours acid above gate A until the reservoir
         // spills into the gap (runs::acid_bath_two_gate_run; the playtest wins
         // with gate A alone: 255 acid, gate B never touched). Human
-        // translation: fill the air column above gate A (x 331-334, y 191-236
-        // — the clickable ceiling) with acid while paused (four 46-cell
-        // vertical drags); on Space the acid rains onto the gate, dissolves it
-        // through, and the reservoir washes down into the cistern.
-        8 => {
-            let mut strokes = Vec::new();
-            for x in 331..=334 {
-                strokes.push(Stroke::paused_drag(
-                    level,
-                    acid(),
-                    b,
-                    vline(x, 191, 236),
-                    &format!("acid column x{}", x),
-                ));
-            }
-            HumanPlan::new(strokes)
-        }
+        // translation: fill the air above gate A (x 331-334, y 191-236 — the
+        // clickable ceiling) with acid while paused; on Space the acid rains
+        // onto the gate, dissolves it through, and the reservoir washes down
+        // into the cistern. The fill is drawn as one rigid serpentine over
+        // x 328-336: the water only passes where EVERY gate column (x 331-334)
+        // is dissolved through — four independently jittered columns overlap or
+        // drift off the gate and an undissolved column dams the spill even with
+        // acid to spare. One rigid stroke keeps all four columns covered for
+        // any 1-2 cell slip; the acid quota (450) covers the 414-cell band.
+        8 => HumanPlan::new(vec![Stroke::paused_drag(
+            level,
+            acid(),
+            b,
+            serpentine(331..=336, 191, 236),
+            "acid fill",
+        )]),
         // L10 The Drip Garden — the script pours 30 water/tick sweeping the
         // terrace band at y 58 until the 300 quota lands (runs::
         // drip_garden_water_run: the sweep covers x 40-339, the west ten
@@ -838,12 +886,20 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
         // the ridge's dry base at tick 10 and fires it at tick 15 (runs::
         // blast_the_ridge_charge_run: x 249-253, y 16-19; fire at (254, 18)).
         // Human translation: pack the charge while paused (four 5-cell
-        // horizontal drags) and place the fire against it while paused — on
+        // horizontal drags) and lay the fuse against it while paused — on
         // Space the fuse lights immediately (tick-0 prompt light, like L6) and
-        // the blast opens the breach.
+        // the blast opens the breach. Two tolerance tweaks for the 1-2 cell
+        // placement jitter: the charge rows and the fuse sit two cells higher
+        // than the board's floor top (y 15), so a slipped row or fuse no
+        // longer paints into solid rock (it falls the two cells onto the
+        // floor when the clock starts — the charge lands against the ridge
+        // base either way); and the fuse is a 2x2 fire block on the charge's
+        // dry-side face (the full fire quota) — fire ignites gunpowder only
+        // in a cardinal neighbour, and a block two columns wide meets the
+        // charge's right edge wherever the rows slipped.
         11 => {
             let mut strokes = Vec::new();
-            for y in 16..=19 {
+            for y in 18..=21 {
                 strokes.push(Stroke::paused_drag(
                     level,
                     gunpowder(),
@@ -852,7 +908,18 @@ fn plan_for(idx: usize, level: &Level) -> HumanPlan {
                     &format!("charge row y{}", y),
                 ));
             }
-            strokes.push(Stroke::click(level, fire(), b, (254, 18), "the fuse"));
+            // The fuse is a 2x2 fire block on the charge's dry-side face
+            // (the full fire quota): fire ignites gunpowder only in a
+            // cardinal neighbour, and a block two columns wide meets the
+            // charge's right edge wherever the rows slipped (the block, the
+            // column it stands on, and the column beside it all touch).
+            strokes.push(Stroke::paused_drag(
+                level,
+                fire(),
+                b,
+                vec![(254, 17), (255, 17), (255, 18), (254, 18)],
+                "the fuse",
+            ));
             HumanPlan::new(strokes)
         }
         _ => panic!("no human plan for level index {}", idx),
@@ -1406,7 +1473,6 @@ mod tests {
     use powder::game::campaign::Campaign;
     use powder::game::goals::{GoalSpec, StarThresholds, Zone};
     use powder::game::levels::{PaletteEntry, Terrain};
-    use powder::map::Partical;
 
     /// 64×32 synthetic level: rock floor, a walled basin (walls x 39 / x 49,
     /// rows y 1-8) holding the outlet zone, ZoneFill water 2, water quota 10 —
