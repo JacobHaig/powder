@@ -10,6 +10,13 @@
 //!       ↘ Sandbox (unlimited, no goals, Esc → Menu)
 //! ```
 //!
+//! Launch-folder independence: `levels/` is discovered relative to the working
+//! directory first, then by walking up from the executable's own directory
+//! ([`find_levels_root`]), so a double click on `powder.exe` works from any
+//! launch folder; the process working directory is then anchored to the
+//! discovered root ([`anchor_launch_dir`]) so `levels/*.json` and the
+//! `world/chunks/` sandbox cache both stay with the repo.
+//!
 //! Campaign rules (§4.2–§4.7): levels load from `levels/*.json` (sorted by
 //! chapter/name), campaign levels open paused with the one-cell brush
 //! selected (place material first; Space starts the clock), painting
@@ -41,7 +48,7 @@ use sdl3::pixels::{Color, PixelFormat};
 use sdl3::render::{ScaleMode, TextureAccess};
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::event::Input;
@@ -53,6 +60,12 @@ mod render;
 const TICK_SECS: f32 = 1.0 / 100.0;
 /// Cap catch-up ticks per frame so a slow frame cannot trigger a death spiral.
 const MAX_TICKS_PER_FRAME: usize = 5;
+
+/// Frames the headless boot check (`POWDER_SMOKE_BOOT_CHECK`) renders before
+/// printing its boot-ok line and exiting — enough to exercise window
+/// creation, texture setup, level loading and the tick/render loop without
+/// driving any input.
+const BOOT_CHECK_FRAMES: u32 = 10;
 
 /// Evaluate goals every N sim ticks (game plan §6: "goal evaluation every 10
 /// ticks via GoalEvaluator").
@@ -320,6 +333,108 @@ fn write_save(save: &SaveData) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Launch-time path resolution: the game must find its levels no matter where
+// it is started, so a double click on powder.exe works — today only a launch
+// from the repo folder (CWD containing levels/) finds them.
+// ---------------------------------------------------------------------------
+
+/// How far above the exe's own directory the levels search walks: the exe dir
+/// itself plus this many ancestors. The release exe ships two levels below
+/// the repo root (`<repo>/target/release/powder.exe`), so two steps cover the
+/// standard layout; the extra steps cover dev builds (`target/debug`) and
+/// slightly relocated exes, while keeping the search an explicit bounded walk
+/// instead of a filesystem crawl.
+const EXE_LEVELS_WALK_DEPTH: usize = 5;
+
+/// True when `levels` holds at least one `.json` file — the same bar
+/// [`campaign::load_campaign`] applies when it scans the folder, so a lone
+/// `README.md` (the shipped `levels/README.md`) or an empty folder never
+/// masquerades as a level set.
+fn levels_dir_is_usable(levels: &Path) -> bool {
+    std::fs::read_dir(levels)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        })
+        .unwrap_or(false)
+}
+
+/// Pure levels-root discovery, factored out for tests (see the tests below
+/// and [`anchor_launch_dir`]).
+///
+/// Candidate order:
+/// 1. the launch folder (`cwd`) — launching from the repo root (or any folder
+///    containing `levels/*.json`) keeps working exactly as before;
+/// 2. `exe_dir/levels`, then bounded ancestors of the executable's own
+///    directory — `exe_dir/../levels`, `exe_dir/../../levels`, … up to
+///    [`EXE_LEVELS_WALK_DEPTH`] steps — the double-click case, where the CWD
+///    has nothing to do with the repo.
+///
+/// Returns the first directory whose `levels/` child holds at least one
+/// `.json`, or `None` when no candidate qualifies.
+fn find_levels_root(cwd: &Path, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if levels_dir_is_usable(&cwd.join("levels")) {
+        return Some(cwd.to_path_buf());
+    }
+    let mut dir = exe_dir?.to_path_buf();
+    for _ in 0..=EXE_LEVELS_WALK_DEPTH {
+        if levels_dir_is_usable(&dir.join("levels")) {
+            return Some(dir);
+        }
+        dir = dir.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Anchor the process working directory before anything touches a relative
+/// path, so every CWD-relative runtime path resolves against one place no
+/// matter where the game was started:
+///
+/// * levels found at the CWD (the repo-root launch) ⇒ nothing changes — the
+///   behaviour is byte for byte what it was;
+/// * levels found via the exe walk (double click / shortcut from elsewhere)
+///   ⇒ the CWD moves to the levels root, so `campaign::load_campaign` finds
+///   `levels/*.json` and the `world/chunks/` sandbox cache stays in the
+///   gitignored repo location it always used — old caches keep working, and
+///   nothing is scattered into the launch folder;
+/// * no levels anywhere ⇒ the CWD moves onto the exe's own directory, so a
+///   broken install keeps its chunk cache next to the executable instead of
+///   dropping files into whatever folder the game happened to be started
+///   from. (The game boots level-less — the level-select screen shows the
+///   existing "NO LEVELS FOUND" state.)
+///
+/// A failure to change directory is warned about and non-fatal: the game
+/// continues from the launch folder exactly as it does today.
+fn anchor_launch_dir() {
+    let Ok(cwd) = std::env::current_dir() else {
+        return;
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()));
+    match find_levels_root(&cwd, exe_dir.as_deref()) {
+        Some(root) => {
+            if root != cwd && std::env::set_current_dir(&root).is_err() {
+                eprintln!(
+                    "powder: found the levels root at {} but could not change into it; \
+                     continuing from {}",
+                    root.display(),
+                    cwd.display()
+                );
+            }
+        }
+        None => {
+            if let Some(dir) = exe_dir {
+                if dir != cwd {
+                    let _ = std::env::set_current_dir(&dir);
+                }
+            }
+        }
+    }
+}
+
 // The campaign loader lives in the library: powder::game::campaign::
 // load_campaign — the shell and the headless proof harness share the exact
 // level order (index = sorted campaign position).
@@ -428,6 +543,12 @@ fn begin_level(
 }
 
 pub fn main() {
+    // Launch-folder independence: find levels/ from wherever the game is
+    // started and anchor the working directory to its root (see
+    // find_levels_root / anchor_launch_dir) before anything reads a relative
+    // path.
+    anchor_launch_dir();
+
     let sdl_context = sdl3::init().unwrap();
     let video_subsystem = sdl_context.video().unwrap();
 
@@ -493,6 +614,13 @@ pub fn main() {
     //   POWDER_SMOKE_LEVELSELECT=1  start directly in the level-select screen
     //   POWDER_SMOKE_ZOOM=<i>   sandbox at zoom level <i> (a ZOOM_LEVELS index),
     //                           seeded with a test pattern for headless checks
+    //   POWDER_SMOKE_BOOT_CHECK=1  headless boot smoke: render a few frames,
+    //                              then print a boot-ok line (levels found)
+    //                              and exit — launch-folder verification with
+    //                              SDL_VIDEODRIVER=dummy: no window, no input,
+    //                              no process kill needed.
+    let boot_check = std::env::var_os("POWDER_SMOKE_BOOT_CHECK").is_some();
+    let mut boot_frames: u32 = 0;
     if let Ok(n) = std::env::var("POWDER_SMOKE_LEVEL") {
         if let Ok(idx) = n.parse::<usize>() {
             if idx < levels.len() {
@@ -1091,6 +1219,20 @@ pub fn main() {
 
         canvas.present();
 
+        // Headless boot check: a fixed number of frames, then a self-terminating
+        // success line (see the hook docs above).
+        if boot_check {
+            boot_frames += 1;
+            if boot_frames >= BOOT_CHECK_FRAMES {
+                eprintln!(
+                    "powder: boot check ok: {} level(s) loaded, {} frame(s) rendered",
+                    levels.len(),
+                    boot_frames
+                );
+                break 'running;
+            }
+        }
+
         input.keys.clear();
         input.wheel = 0;
 
@@ -1347,3 +1489,130 @@ fn reset_sandbox(world: &mut world::World) {
 // The painting primitives live in the library: powder::game::paint::{
 // paint_circle, erase_circle} — imported above; the sandbox and campaign
 // branches above call them directly.
+
+// ---------------------------------------------------------------------------
+// Tests — launch-time path resolution (levels discovery from any launch
+// folder). The helpers under test are pure (cwd + exe dir in, levels root
+// out), so they are exercised here with temporary directory layouts instead
+// of touching the process working directory.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// A unique scratch directory under %TEMP% for one test (test threads run
+    /// in parallel: tag + pid + nanos keep the names apart).
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "powder-levels-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn rm_rf(path: &Path) {
+        let _ = fs::remove_dir_all(path);
+    }
+
+    /// Seed `<root>/levels/` with the given file names.
+    fn seed_levels(root: &Path, names: &[&str]) {
+        let dir = root.join("levels");
+        fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            fs::write(dir.join(name), "{}").unwrap();
+        }
+    }
+
+    #[test]
+    fn cwd_levels_root_wins_over_the_exe_walk() {
+        // Launching from a folder that has levels/ keeps the CWD hit even
+        // when the exe's own ancestry has one too — the repo-root launch
+        // behaves exactly as before.
+        let cwd = scratch_dir("cwd-wins");
+        let exe_dir = scratch_dir("cwd-wins-exe");
+        seed_levels(&cwd, &["01-cwd.json"]);
+        seed_levels(&exe_dir, &["01-exe.json"]);
+        assert_eq!(find_levels_root(&cwd, Some(&exe_dir)), Some(cwd.clone()));
+        rm_rf(&cwd);
+        rm_rf(&exe_dir);
+    }
+
+    #[test]
+    fn exe_ancestor_walk_finds_the_repo_root() {
+        // Fake install layout: <repo>/target/release/powder.exe launched from
+        // an unrelated folder (the double-click / shortcut case): the walk
+        // goes exe_dir -> target -> repo and finds the repo's levels/.
+        let repo = scratch_dir("exe-walk-repo");
+        seed_levels(&repo, &["01-first-rain.json", "02-the-grove.json"]);
+        let exe_dir = repo.join("target").join("release");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let launch_cwd = scratch_dir("exe-walk-launch");
+        assert_eq!(
+            find_levels_root(&launch_cwd, Some(&exe_dir)),
+            Some(repo.clone())
+        );
+        rm_rf(&repo);
+        rm_rf(&launch_cwd);
+    }
+
+    #[test]
+    fn levels_dir_without_json_is_not_usable() {
+        // A levels/ holding only a README (the shipped levels/README.md case)
+        // or nothing at all must not be accepted as a level set.
+        let readme_only = scratch_dir("readme-only");
+        fs::create_dir_all(readme_only.join("levels")).unwrap();
+        fs::write(
+            readme_only.join("levels").join("README.md"),
+            "levels live here",
+        )
+        .unwrap();
+        assert_eq!(find_levels_root(&readme_only, None), None);
+        let empty = scratch_dir("empty-levels");
+        fs::create_dir_all(empty.join("levels")).unwrap();
+        assert_eq!(find_levels_root(&empty, None), None);
+        rm_rf(&readme_only);
+        rm_rf(&empty);
+    }
+
+    #[test]
+    fn walk_is_bounded_and_tolerates_a_missing_exe_dir() {
+        // A deep chain with no levels anywhere: the bounded walk must stop
+        // and return None (no runaway, no panic); with no exe dir at all
+        // (current_exe unavailable) only the CWD is searched.
+        let root = scratch_dir("bounded");
+        let exe_dir = root
+            .join("a")
+            .join("b")
+            .join("c")
+            .join("d")
+            .join("e")
+            .join("f");
+        fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(find_levels_root(&root, Some(&exe_dir)), None);
+        assert_eq!(find_levels_root(&root, None), None);
+        rm_rf(&root);
+    }
+
+    #[test]
+    fn shipped_repo_levels_are_discoverable_from_the_crate_root() {
+        // The real repo layout (levels/ with the shipped JSONs + README.md)
+        // is a levels root when launched from the crate root — the CWD-first
+        // path cargo and `make run` use.
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(levels_dir_is_usable(&crate_root.join("levels")));
+        assert_eq!(
+            find_levels_root(crate_root, None),
+            Some(crate_root.to_path_buf())
+        );
+    }
+}
